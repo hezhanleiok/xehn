@@ -156,7 +156,14 @@ func BuildConfig(o Options) (string, error) {
 		"ipv6":          false,
 		"listen":        "0.0.0.0:0",
 		"enhanced-mode": "redir-host",
-		"nameserver":    []string{"tcp://1.1.1.1", "tcp://8.8.8.8"},
+		// **必须用 443 端口的 DoH**，不能用 `tcp://1.1.1.1`（53）。
+		//
+		// 真机 2026-11-14 00:47：`[DNS Server] Exchange ... failed: context deadline
+		// exceeded` 刷满日志，端到端验证报
+		// `lookup www.gstatic.com: no such host` —— 因为 TCP 53 经节点基本都被拦，
+		// 而哪些节点允许 53 完全不可控。DoH 走 443，是所有节点都会放行的端口。
+		// 这些查询会进 tun → MATCH → 节点 → 境外解析，出口与解析器同国，不泄漏。
+		"nameserver": []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
 		// **不要 fallback / fallback-filter**：`fallback-filter.geoip: true`
 		// 会要求加载 GeoIP 数据库，而 mihomo 在 tun 起来之前就去下载
 		// `geoip.metadb`，那条请求走 UDP DNS → 必然超时 →

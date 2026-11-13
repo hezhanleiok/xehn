@@ -521,8 +521,18 @@ func startPsiphon(ctx context.Context, o PsiphonOptions, underlaySocks string, r
 	o.report("启动 Psiphon（进程内）…")
 	// 第四个参数 useDeviceBinder=true：Psiphon 的 socket 必须被排除出系统 VPN。
 	// 后两个 false：不使用 IPv6 合成器与 IPv6 路由探测。
-	if err := psi.Start(cfgJSON, "", "", provider, true, false, false); err != nil {
-		return nil, fmt.Errorf("启动 Psiphon 失败: %w", err)
+	startErr := psi.Start(cfgJSON, "", "", provider, true, false, false)
+	if startErr != nil && strings.Contains(startErr.Error(), "already started") {
+		// psi 是**进程级单例**：上一次会话的 Stop 还没走完就重连，Start 会直接
+		// 拒绝（真机 2026-11-14 00:47：`启动 Psiphon 失败: already started`，
+		// 用户看到的就是「赛风出口再也连不上」）。
+		// 停掉再上一次，给它一点时间释放端口和 controller。
+		psi.Stop()
+		time.Sleep(400 * time.Millisecond)
+		startErr = psi.Start(cfgJSON, "", "", provider, true, false, false)
+	}
+	if startErr != nil {
+		return nil, fmt.Errorf("启动 Psiphon 失败: %w", startErr)
 	}
 	// 这里**不要** ClaimTunFD：Psiphon 的 packet tunnel 是 dup 一份 fd 自己用
 	// （psiphon/common/tun/tun_unix.go:fileFromFD），原 fd 始终留在我们手上。
