@@ -168,5 +168,29 @@ try {
 }
 
 $size = [math]::Round((Get-Item $out).Length / 1MB, 2)
+
+# so 体积校验：漏掉 `-ldflags=-w -s` 时 gomobile **退出码依然是 0**，
+# 但 libgojni.so 会从 ~91 MB 涨到 ~173 MB（符号表 + DWARF 全留着），
+# APK 直接从 94 MB 涨到 176 MB。2026-11-29 就这样白打了一个 52.7 MB 的 aar：
+# 手工调 gomobile bind 时忘了带 -ldflags，脚本里的核对一项都没覆盖到体积。
+# 这里按 so 定上限，比看 aar 总大小可靠（aar 还受 jni/其它 ABI 影响）。
+$sizeProbe = Join-Path $env:TEMP ("aar-so-" + [Guid]::NewGuid().ToString('N'))
+try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($out, $sizeProbe)
+    $so = Get-ChildItem $sizeProbe -Recurse -Filter 'libgojni.so' -ErrorAction SilentlyContinue |
+          Sort-Object Length -Descending | Select-Object -First 1
+    if ($so) {
+        $soMB = [math]::Round($so.Length / 1MB, 2)
+        Write-Host "libgojni.so: $soMB MB" -ForegroundColor Cyan
+        if ($so.Length -gt (120 * 1MB)) {
+            throw ("libgojni.so 有 $soMB MB（正常约 91 MB）：多半是漏了 -ldflags=-w -s，" +
+                   "gomobile 不会因此报错。请用本脚本构建，不要手工调 gomobile bind。")
+        }
+    }
+} finally {
+    if (Test-Path $sizeProbe) { Remove-Item $sizeProbe -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 Write-Host "完成：$out ($size MB)" -ForegroundColor Green
 Write-Host '接着： .\gradlew.bat :app:assembleDebug' -ForegroundColor Green
