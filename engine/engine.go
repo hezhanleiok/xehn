@@ -160,13 +160,112 @@ type Engine struct {
 // 恢复的是过期值，正在建的系统 VPN 会被覆盖；真机日志（2026-11-14）里同一个
 // 38 节点测速被连续触发 3 次、awg 上游「握手成功但数据面不通」刷屏，就是这么来的。
 // UI 层已有防抖，这里再兜一层：引擎只放行一个，其余立刻回「忙」，不排队等几分钟。
-var longTaskMu sync.Mutex
+//
+// 用 channel 当令牌而不是 sync.Mutex：需要「拿不到时按时间判卡死并强制接管」，
+// 用 Mutex 做这件事必须先 Lock 再改标志，而 Lock 本身就会阻塞 —— 那就是死锁。
+var longTaskToken = make(chan struct{}, 1)
 
+// longTaskState 保护「谁持有、从什么时候开始持有」这两个字段。
+var longTaskState struct {
+	mu     sync.Mutex
+	heldAt time.Time
+	gen    uint64
+}
+
+// longTaskStuckAfter 是「判为卡死」的阈值。
+//
+// 比最长的合法长任务预算（3 分钟）短，否则用户早就手动重启了；又远大于单次
+// 节点测速（12s），不会误伤正常任务。
+//
+// 用变量而不是常量：单元测试要把阈值调到毫秒级才能验证「卡住会被接管」这条
+// 逻辑（生产值 90s 没法在测试里等）。
+var longTaskStuckAfter = 90 * time.Second
+
+// tryLongTask 尝试开始一个长任务；返回的 release 必须在任务结束时调用。
 func tryLongTask() (func(), bool) {
-	if !longTaskMu.TryLock() {
+	return (&Engine{}).tryLongTaskCtx(context.Background())
+}
+
+// tryLongTaskCtx 尝试开始一个长任务。ctx 取消后「忙」不再持续。
+//
+// 为什么需要「按时间判卡死」：原先解锁完全依赖那个 goroutine 走到 defer，
+// 而长任务内部有不响应 ctx 的阻塞调用（DNS、net.LookupIP、底层 socket）。
+// 只要有一次卡在里面，之后的刷新/测速就永远回「已有任务在进行」—— 用户看到
+// 的就是「点了没反应」，只能重启 App（2026-11-29 现场）。
+//
+// 两条兜底：
+//  1. ctx 取消 → 立刻归还令牌（用户点了停止，界面必须马上能再操作）；
+//  2. 持有时长超阈值 → 强制接管（goroutine 卡死不响应取消时）。
+func (e *Engine) tryLongTaskCtx(ctx context.Context) (func(), bool) {
+	select {
+	case longTaskToken <- struct{}{}:
+		// 拿到令牌。
+		longTaskState.mu.Lock()
+		longTaskState.gen++
+		gen := longTaskState.gen
+		longTaskState.heldAt = time.Now()
+		longTaskState.mu.Unlock()
+		// ctx 取消就归还：不等 goroutine 走到 defer。
+		if ctx.Done() != nil {
+			go func() {
+				<-ctx.Done()
+				releaseLongTaskGen(gen)
+			}()
+		}
+		return func() { releaseLongTaskGen(gen) }, false
+	default:
+	}
+	// 拿不到：要么真有人在跑，要么上一个卡死了。按持有时长判断。
+	longTaskState.mu.Lock()
+	stuck := !longTaskState.heldAt.IsZero() && time.Since(longTaskState.heldAt) > longTaskStuckAfter
+	if !stuck {
+		longTaskState.mu.Unlock()
 		return nil, true
 	}
-	return longTaskMu.Unlock, false
+	// 强制接管：把令牌从卡住的那一代手里抢过来（它回来时 release 会因代数
+	// 不匹配而 no-op），然后当作自己持有的一代继续。
+	longTaskState.gen++
+	gen := longTaskState.gen
+	longTaskState.heldAt = time.Now()
+	longTaskState.mu.Unlock()
+	if e != nil && e.sess != nil {
+		e.sess.logf("[engine] 上一个长任务已卡住超过 %s，强制接管（否则界面点不动）", longTaskStuckAfter)
+	}
+	if ctx.Done() != nil {
+		go func() {
+			<-ctx.Done()
+			releaseLongTaskGen(gen)
+		}()
+	}
+	return func() { releaseLongTaskGen(gen) }, false
+}
+
+// releaseLongTaskGen 只在「令牌还属于自己这一代」时归还，避免卡住的任务
+// 回来时把后来者的锁误释放。
+func releaseLongTaskGen(gen uint64) {
+	longTaskState.mu.Lock()
+	if longTaskState.gen != gen {
+		longTaskState.mu.Unlock()
+		return // 已经被接管，令牌不归自己了
+	}
+	longTaskState.heldAt = time.Time{}
+	longTaskState.mu.Unlock()
+	select {
+	case <-longTaskToken:
+	default:
+	}
+}
+
+// forceReleaseLongTask 清空持锁状态（仅测试与极端收尾使用）。
+func (e *Engine) forceReleaseLongTask() {
+	longTaskState.mu.Lock()
+	longTaskState.gen++
+	longTaskState.heldAt = time.Time{}
+	longTaskState.mu.Unlock()
+	select {
+	case <-longTaskToken:
+	default:
+	}
 }
 
 // registerLongTask keeps the cancel handle of the running long task so the UI
@@ -184,6 +283,11 @@ func (e *Engine) registerLongTask(cancel context.CancelFunc) func() {
 
 // CancelLongTask cancels the running node probe or refresh. It is a no-op when
 // nothing is running. Keep the doc comment ASCII (gomobile copies it to Java).
+//
+// 取消之后「忙」会立刻消失：令牌由 tryLongTaskCtx 里挂的 ctx.Done() 监听归还
+// （微秒级）。这是必须的 —— 被取消的 goroutine 可能卡在不响应 ctx 的阻塞调用里
+// （DNS / 底层 socket），要等它走到 defer 才释放，那几百毫秒里用户再点「测速」
+// 得到的还是「已有任务在进行」，观感就是「点了没反应」（2026-11-29 现场）。
 func (e *Engine) CancelLongTask() {
 	e.mu.Lock()
 	c := e.longTaskCancel
@@ -371,13 +475,15 @@ func (e *Engine) RefreshPsiphonRegions(subMode bool) string {
 	if wb == nil {
 		return `{"ok":false,"error":"引擎未安装"}`
 	}
-	release, busy := tryLongTask()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	// 先有 ctx 再取令牌：取消时要靠 ctx 归还令牌，否则用户点了停止、
+	// 而任务卡在不响应 ctx 的调用里，界面就永远「点了没反应」。
+	release, busy := e.tryLongTaskCtx(ctx)
 	if busy {
 		return `{"ok":false,"error":"已有刷新或测速任务在进行，请等它结束再试"}`
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	unregister := e.registerLongTask(cancel)
 	defer unregister()
 	if subMode {
@@ -411,19 +517,19 @@ func (e *Engine) ProbePsiphonRegions(regionsCSV string, subMode bool) string {
 	if wb == nil {
 		return `{"ok":false,"error":"引擎未安装"}`
 	}
-	release, busy := tryLongTask()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+	release, busy := e.tryLongTaskCtx(ctx)
 	if busy {
 		return `{"ok":false,"error":"已有刷新或测速任务在进行，请等它结束再试"}`
 	}
 	defer release()
+	unregister := e.registerLongTask(cancel)
+	defer unregister()
 	regions := splitCSV(regionsCSV)
 	if len(regions) == 0 {
 		return `{"ok":false,"error":"没有要测试的地区"}`
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
-	defer cancel()
-	unregister := e.registerLongTask(cancel)
-	defer unregister()
 	if subMode {
 		e.sess.logf("[engine] 开始赛风地区测延迟：%d 个地区（经订阅节点前置，只测延迟）", len(regions))
 	} else {
@@ -484,11 +590,6 @@ func (e *Engine) TestOpenVPNNodes(idsCSV string, subMode bool) string {
 	if wb == nil {
 		return `{"ok":false,"error":"引擎未安装"}`
 	}
-	release, busy := tryLongTask()
-	if busy {
-		return `{"ok":false,"error":"已有节点刷新或测速任务在进行，请等它结束再试"}`
-	}
-	defer release()
 	ids := splitCSV(idsCSV)
 	if len(ids) == 0 {
 		return `{"ok":false,"error":"没有要测试的节点"}`
@@ -505,8 +606,14 @@ func (e *Engine) TestOpenVPNNodes(idsCSV string, subMode bool) string {
 	if timeout > 15*time.Minute {
 		timeout = 15 * time.Minute
 	}
+	// ctx 必须先于取令牌建好：取消要用它归还令牌（见 tryLongTaskCtx）。
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	release, busy := e.tryLongTaskCtx(ctx)
+	if busy {
+		return `{"ok":false,"error":"已有节点刷新或测速任务在进行，请等它结束再试"}`
+	}
+	defer release()
 	unregister := e.registerLongTask(cancel)
 	defer unregister()
 	if subMode {
@@ -574,16 +681,16 @@ func (e *Engine) RefreshVPNGateNodes(subMode bool) string {
 	if wb == nil {
 		return "引擎未安装"
 	}
-	release, busy := tryLongTask()
-	if busy {
-		return "刷新失败：已有节点刷新或测速任务在进行，请等它结束再试"
-	}
-	defer release()
 	// 5 分钟：内部有「用户协议 → awg → wg → masque → masque-h2」回退（总上限
 	// 75s），全失败还会重置 WARP 账号**再抓一次**，再加上 90+ 个 IP 的分类补证。
 	// 3 分钟会在第二轮抓到一半时被掐断，节点列表只剩旧数据。
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	release, busy := e.tryLongTaskCtx(ctx)
+	if busy {
+		return "刷新失败：已有节点刷新或测速任务在进行，请等它结束再试"
+	}
+	defer release()
 	unregister := e.registerLongTask(cancel)
 	defer unregister()
 	n, err := wb.RefreshVPNGateNodes(ctx, subMode, func(s string) { e.sess.logf("[vpngate] %s", s) })

@@ -50,7 +50,7 @@ func TestReselectFrontNeverBlocksOnLiveProbe(t *testing.T) {
 	start := time.Now()
 	done := make(chan struct{})
 	go func() {
-		b.reselectFrontByBandwidth(1, 1, nodes, log.add)
+		b.reselectFrontByBandwidth(1, 1, nodes, "", log.add)
 		close(done)
 	}()
 	select {
@@ -70,10 +70,10 @@ func TestReselectFrontNeverBlocksOnLiveProbe(t *testing.T) {
 // TestReselectFrontEmptyNodesIsNoop 没有候选时不该 panic、也不该去打内核。
 func TestReselectFrontEmptyNodesIsNoop(t *testing.T) {
 	b := newWarpBackend(t.TempDir())
-	if b.reselectFrontByBandwidth(1, 1, nil, func(string) {}) {
+	if b.reselectFrontByBandwidth(1, 1, nil, "", func(string) {}) {
 		t.Fatal("没有节点时不该报告「换了前置」")
 	}
-	if b.reselectFrontByBandwidth(1, 1, []map[string]any{{}}, func(string) {}) {
+	if b.reselectFrontByBandwidth(1, 1, []map[string]any{{}}, "", func(string) {}) {
 		t.Fatal("节点没有 name 时不该报告「换了前置」")
 	}
 }

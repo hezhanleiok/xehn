@@ -782,7 +782,7 @@ func DialOpenVPN(ctx context.Context, o OpenVPNOptions) (*Session, error) {
 	return sess, nil
 }
 
-// lastGoodUnderlay 记住「上一次真正建成上游的协议」，下一轮先试它。
+// lastGoodUnderlay 记住「上一次真正建成上游的协议」，下一轮优先考虑它。
 //
 // 为什么值得记（2026-11-25 真机，两份日志都有）：
 //
@@ -795,10 +795,54 @@ func DialOpenVPN(ctx context.Context, o OpenVPNOptions) (*Session, error) {
 // 用户看到的就是「什么都很慢」。记住上次成功的协议，把 80s 变成 ~2s。
 var lastGoodUnderlay atomic.Value // string
 
+// lastFastProtoFail 是「wg/awg 这类快协议最近一次失败的时刻」。
+//
+// **这是 2026-11-29 真机「WARP 模式只有几十 KB/s」的根因修正。**
+//
+// 原先只用 lastGoodUnderlay 一个变量：谁最后建成了就永远排第一。于是出现过
+// 一次「awg 被封、masque 通了」之后，masque 就被钉死在第一顺位，之后每一轮都先试
+// 它，wg/awg 再没机会上。用户网络里这两类协议差一个数量级 —— 同一个韩国节点：
+//
+//	订阅模式（不经 WARP）     ≈19059 KB/s
+//	WARP 模式（masque 前置）  ≈90 KB/s
+//
+// 日志里那句话就是证据：`上游协议：上次 masque 成功，本轮先试它`。
+//
+// 所以「上次成功」不等于「下次优先」：masque/masque-h2 是**用户态 HTTP/3**，
+// 天生比内核态 WireGuard 慢，它的定位是逃生通道（wg/awg 被封时唯一能过的路）。
+// 只有当快协议**刚刚**失败过（30 分钟内）才该让它先上，省掉那 60s+20s；
+// 过了这个窗口必须重新试快协议 —— 用户可能已经换了 Wi-Fi / 换了运营商。
+var lastFastProtoFail atomic.Value // time.Time
+
+// fastProtoFailedWindow 是「快协议失败」记忆的有效期。
+//
+// 太短：刚失败完下一轮又白烧 60s+20s。
+// 太长：换了网络还一直不试 wg/awg，等于永久降级到 masque（就是本次的 bug）。
+//
+// 定 5 分钟：够覆盖「刷新节点 / 测速 / 连接」这一串连续操作（它们通常在一两分钟
+// 内跑完），又不至于让用户在被封的那一小段时间之后还长跑 masque —— 用户实测
+// masque 比 wg/awg 慢一个数量级，30 分钟挂在 masque 上是不可接受的。
+const fastProtoFailedWindow = 5 * time.Minute
+
 func rememberUnderlayProto(proto string) {
 	if proto != "" {
 		lastGoodUnderlay.Store(proto)
 	}
+}
+
+// rememberFastProtoFail 记下「wg/awg 刚刚失败」，供 orderUnderlayProtos 决策。
+func rememberFastProtoFail() {
+	lastFastProtoFail.Store(time.Now())
+}
+
+// fastProtoFailedRecently 报告 failedAt 是否落在有效窗口内。
+//
+// 抽成纯函数是为了能单测：窗口边界直接决定「下次先试谁」。
+func fastProtoFailedRecently(failedAt, now time.Time) bool {
+	if failedAt.IsZero() {
+		return false
+	}
+	return now.Sub(failedAt) < fastProtoFailedWindow
 }
 
 // rememberUnderlayHint 返回「下次优先试哪个协议」（空 = 没有记忆）。
@@ -807,6 +851,72 @@ func rememberUnderlayHint() string {
 		return v
 	}
 	return ""
+}
+
+// fastFailedNow 报告「wg/awg 是否刚刚失败过」（见 fastProtoFailedWindow）。
+func fastFailedNow() bool {
+	v, _ := lastFastProtoFail.Load().(time.Time)
+	return fastProtoFailedRecently(v, time.Now())
+}
+
+// isFastProto 报告 p 是不是内核态 WireGuard 系（wg / awg）。
+//
+// 这两条是「快协议」：加解密在内核/接近内核的路径上，单流吞吐远高于
+// 用户态 HTTP/3 的 masque。用户实测同一节点两者差一个数量级。
+func isFastProto(p string) bool {
+	return p == protoWG || p == protoAWG
+}
+
+// orderUnderlayProtos 决定「本轮按什么顺序试上游协议」。
+//
+// 规则（2026-11-29 真机）：快协议（wg/awg）默认优先，masque 只在两种情况下
+// 抢到第一位 ——
+//
+//	① hint 是 masque 且快协议**刚刚**失败过（窗口内），这时先试它省时间；
+//	② 用户显式选了 masque（pref 就是它）。
+//
+// 其余情况一律把快协议放前面：它是这条链路上唯一能给到几十兆的传输，
+// masque 只保留在回退位，不能因为「上次它成功了」就长期占坑。
+//
+// 返回的列表**永远包含四个协议**且无重复：任何一个都可能是唯一能过的那条路。
+func orderUnderlayProtos(pref, hint string, fastFailed bool) []string {
+	if pref == "" {
+		pref = protoAWG
+	}
+	out := make([]string, 0, 4)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		for _, x := range out {
+			if x == p {
+				return
+			}
+		}
+		out = append(out, p)
+	}
+
+	// masque 系只有在「用户点名」或「快协议刚趴下」时才排第一位。
+	masqueFirst := isMasqueProto(pref) ||
+		(isMasqueProto(hint) && isFastProto(pref) && fastFailed)
+
+	if masqueFirst {
+		add(hint)
+		add(pref)
+	}
+
+	add(pref)
+	// hint 只在它确实是快协议时提前 —— masque 的 hint 在这里被忽略，
+	// 它已经由上面的 masqueFirst 分支处理过了。
+	if isFastProto(hint) {
+		add(hint)
+	}
+	add(protoAWG)
+	add(protoWG)
+	add(protoMASQUE)
+	// masque-h2 走 TCP/443：运营商整体封 UDP 时，只有它有机会通。
+	add(protoMASQUEH2)
+	return out
 }
 
 // OpenUnderlay 起一条「只当外层载体」的 WARP 隧道（系统 tun fd 不参与）。
@@ -870,19 +980,12 @@ func OpenUnderlayWithFallback(ctx context.Context, o OpenVPNOptions) (*Session, 
 	if o.UnderlayProto == "" {
 		o.UnderlayProto = protoAWG
 	}
-	protos := protoFallbacks(o.UnderlayProto)
-	// 上一次成功建起上游的协议排到最前（见 lastGoodUnderlay）：这条网络里
-	// awg 常常「28 个端点握手成功、数据面全不通」，而 masque 一次就通。
-	// 不这么做，每一轮都要先烧 60s+20s 才轮到它。
-	if hint := rememberUnderlayHint(); hint != "" && len(protos) > 1 && protos[0] != hint {
-		reordered := []string{hint}
-		for _, p := range protos {
-			if p != hint {
-				reordered = append(reordered, p)
-			}
-		}
-		protos = reordered
-		o.report(fmt.Sprintf("上游协议：上次 %s 成功，本轮先试它", hint))
+	protos := orderUnderlayProtos(o.UnderlayProto, rememberUnderlayHint(), fastFailedNow())
+	// 快协议刚失败过、而 hint 是 masque 时，orderUnderlayProtos 已经把 masque
+	// 排到第一位了（省掉白烧的 60s+20s）。这里只把决策结果说清楚。
+	if len(protos) > 0 && isMasqueProto(protos[0]) && isFastProto(o.UnderlayProto) {
+		o.report(fmt.Sprintf("上游协议：%s 刚失败过，这轮先试 %s（省时间，稍后会再试 %s）",
+			o.UnderlayProto, protos[0], o.UnderlayProto))
 	}
 	const upstreamCap = 120 * time.Second
 	started := time.Now()
@@ -926,6 +1029,11 @@ func OpenUnderlayWithFallback(ctx context.Context, o OpenVPNOptions) (*Session, 
 		}
 		lastErr = err
 		o.report(fmt.Sprintf("测速上游 %s 失败：%v", proto, err))
+		// 快协议失败要记时刻：下一轮据此决定「先试 masque 省时间」还是
+		// 「回来再试 wg/awg」（见 orderUnderlayProtos）。
+		if isFastProto(proto) {
+			rememberFastProtoFail()
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("没有可用的上游协议")

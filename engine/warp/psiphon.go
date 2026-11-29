@@ -944,33 +944,10 @@ func resetSeededPsiphonData(dataDir string) bool {
 // 都起不来，而同一时刻 awg 是通的。不自动退的话，用户看到的就是「赛风永远连
 // 不上」，还得自己去猜要换协议 —— 这不该由用户来猜。
 func underlayProtos(proto string) []string {
-	if proto == "" {
-		proto = protoAWG
-	}
-	out := make([]string, 0, 4)
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		for _, x := range out {
-			if x == p {
-				return
-			}
-		}
-		out = append(out, p)
-	}
-	// 上次成功建起上游的协议先试（见 lastGoodUnderlay）：2026-11-25 真机里
-	// awg 的 28 个候选全部「握手成功、数据面不通」，而 masque 一次就通。
-	// 不排在最前，每次连 Psiphon 都要白烧 60s 才轮到能用的那条路。
-	add(rememberUnderlayHint())
-	add(proto)
-	// 其余协议补齐（以前只到 awg 就结束）：masque / masque-h2 在这张网里
-	// 经常是唯一能过的，只试 [用户协议, awg] 会让 Psiphon 在 awg 数据面死掉时
-	// 彻底连不上。总时长仍由 psiphonTotalBudget 封顶。
-	add(protoAWG)
-	add(protoMASQUE)
-	add(protoMASQUEH2)
-	return out
+	// 「谁该排第一」的决策统一在 orderUnderlayProtos 里（2026-11-29 修正）：
+	// masque 只在快协议刚失败过时才抢到首位，不能因为「上次它成功了」就长期
+	// 占坑 —— 用户网络里 masque 比 wg/awg 慢一个数量级。
+	return orderUnderlayProtos(proto, rememberUnderlayHint(), fastFailedNow())
 }
 
 // DialPsiphon establishes "underlay tunnel + in-process Psiphon exit" and makes
@@ -1143,10 +1120,24 @@ func dialPsiphonOnceImpl(
 	under, err := Dial(ctx, dialOpts)
 	if err == nil && !o.RegionsOnly && o.UnderlayEndpoint == "" && masqueChecked != nil && !*masqueChecked &&
 		(underlayProto == protoAWG || underlayProto == protoWG) && under.tn != nil && under.tn.stack() != nil {
-		baseBps := measureUnderlaySingleBps(ctx, under.tn.stack())
+		// **必须用多流量，不能用单流**（2026-11-29 真机根因）。
+		//
+		// 这里原先用 measureUnderlaySingleBps：1 条流、1 秒窗口。在「手机 →
+		// WARP → 跨境」这条 RTT≈250ms 的链路上，1 秒只够 4 个往返，量到的
+		// 是 min(rcv窗口, cwnd)/RTT 而不是带宽。真机日志里同一时刻、同一条 awg：
+		//
+		//	[psiphon] 8.6.112.86:2408 上游实测 ≈4877 KB/s，达标   ← 4 流（MinSpeedBps 那次）
+		//	[tunnel] 当前 awg 上游单流 ≈164 KB/s（偏慢），自动对比 masque 提速… ← 1 流
+		//
+		// 于是 39 Mbps 的 awg 被判成「偏慢」，换成了 2 Mbps 的 masque。用户看到
+		// 的就是「WARP 模式什么协议都只有一两兆，订阅模式同一节点三十多兆」。
+		//
+		// 多流、500ms 预热、1.2s 窗口（measureUnderlayBps 的口径）才和下面
+		// 用户实际用 speedtest 量到的数字同量级。
+		baseBps := measureUnderlayBps(ctx, under.tn, 4, 8*time.Second)
 		if baseBps > 0 && baseBps < 500*1024 {
 			*masqueChecked = true
-			o.report(fmt.Sprintf("当前 %s 上游单流 ≈%d KB/s（偏慢），自动对比 masque 提速…", underlayProto, baseBps/1024))
+			o.report(fmt.Sprintf("当前 %s 上游多流 ≈%d KB/s（偏慢），自动对比 masque 提速…", underlayProto, baseBps/1024))
 			mBudget := 15 * time.Second
 			if remaining > 0 && remaining/2 < mBudget {
 				mBudget = remaining / 2
@@ -1157,16 +1148,16 @@ func dialPsiphonOnceImpl(
 			mOpts.Skip = ""
 			mOpts.Budget = mBudget
 			if mSess, merr := Dial(ctx, mOpts); merr == nil && mSess.SocksAddr() != "" {
-				mBps := measureUnderlaySingleBps(ctx, mSess.tn.stack())
+				mBps := measureUnderlayBps(ctx, mSess.tn, 4, 8*time.Second)
 				if mBps >= 500*1024 || mBps > baseBps*3/2 {
-					o.report(fmt.Sprintf("masque 单流 ≈%d KB/s（快于 %s ≈%d KB/s），切换为当前上游",
+					o.report(fmt.Sprintf("masque 多流 ≈%d KB/s（快于 %s ≈%d KB/s），切换为当前上游",
 						mBps/1024, underlayProto, baseBps/1024))
 					under.Close()
 					under = mSess
 					underlayProto = protoMASQUE
 				} else {
 					mSess.Close()
-					o.report(fmt.Sprintf("masque 单流 ≈%d KB/s 未明显优于 %s，保持当前上游", mBps/1024, underlayProto))
+					o.report(fmt.Sprintf("masque 多流 ≈%d KB/s 未明显优于 %s，保持当前上游", mBps/1024, underlayProto))
 				}
 			}
 		}
@@ -1303,6 +1294,9 @@ func OpenPsiphonUnderlayWithFallback(ctx context.Context, o PsiphonOptions) (*Se
 		}
 		lastErr = err
 		o.report(fmt.Sprintf("地区测速上游 %s 失败：%v", proto, err))
+		if isFastProto(proto) {
+			rememberFastProtoFail()
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("没有可用的 WARP 上游协议")

@@ -733,19 +733,12 @@ func dialFetchUnderlay(ctx context.Context, o VPNGateFetchOptions) (*Session, er
 	if handshake <= 0 {
 		handshake = 3 * time.Second
 	}
-	protos := protoFallbacks(o.UnderlayProto)
-	// 上次成功建起上游的协议排到最前（见 lastGoodUnderlay）：这条网络里 awg
-	// 常常整批「握手成功、数据面不通」，而 masque 一次就通。不这么排，每一轮
-	// 刷新节点都要先烧 30s+15s 才轮到它。
-	if hint := rememberUnderlayHint(); hint != "" && len(protos) > 1 && protos[0] != hint {
-		reordered := []string{hint}
-		for _, p := range protos {
-			if p != hint {
-				reordered = append(reordered, p)
-			}
-		}
-		protos = reordered
-		o.report(fmt.Sprintf("抓取上游：上次 %s 成功，本轮先试它", hint))
+	protos := orderUnderlayProtos(o.UnderlayProto, rememberUnderlayHint(), fastFailedNow())
+	// 快协议刚失败、这轮先走 masque 时留一行日志：用户看到的协议名字会变，
+	// 不写清楚就成了「莫名其妙变成 masque 了」（本次 bug 的原始现象）。
+	if len(protos) > 0 && isMasqueProto(protos[0]) && isFastProto(o.UnderlayProto) {
+		o.report(fmt.Sprintf("抓取上游：%s 刚失败过，这轮先试 %s（稍后会再试 %s）",
+			o.UnderlayProto, protos[0], o.UnderlayProto))
 	}
 	var lastErr error
 	for i, proto := range protos {
@@ -797,6 +790,11 @@ func dialFetchUnderlay(ctx context.Context, o VPNGateFetchOptions) (*Session, er
 		}
 		lastErr = err
 		o.report(fmt.Sprintf("%s 上游失败：%v", proto, err))
+		// 快协议失败要记时刻（见 orderUnderlayProtos）：下一轮据此决定
+		// 「先试 masque 省时间」还是「回来再试 wg/awg」。
+		if isFastProto(proto) {
+			rememberFastProtoFail()
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("没有可用的上游协议")
@@ -805,26 +803,11 @@ func dialFetchUnderlay(ctx context.Context, o VPNGateFetchOptions) (*Session, er
 }
 
 // protoFallbacks 给出「从首选协议开始」的尝试顺序（去重）。
+//
+// 保留这个名字是因为它对「用户点名的协议优先」这件事仍然准确；真正的
+// 「谁该排第一」的决策在 orderUnderlayProtos 里（2026-11-29 修正）。
 func protoFallbacks(preferred string) []string {
-	out := make([]string, 0, 4)
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		for _, x := range out {
-			if x == p {
-				return
-			}
-		}
-		out = append(out, p)
-	}
-	add(preferred)
-	add(protoAWG)
-	add(protoWG)
-	add(protoMASQUE)
-	// masque-h2 走 TCP/443：运营商整体封 UDP 时，只有它有机会通。
-	add(protoMASQUEH2)
-	return out
+	return orderUnderlayProtos(preferred, "", false)
 }
 
 // remainingBudget 返回「总上限 cap 与 ctx 截止时间」里剩下的那个。

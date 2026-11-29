@@ -2051,7 +2051,7 @@ func (b *warpBackend) StartSubMode(
 		//
 		// 优先用已有的下载测速结果（缓存里就有），没有再实测 —— 实测 6 个节点
 		// 要十几秒，命中缓存时没必要让用户等。
-		b.reselectFrontByBandwidth(apiPort, mixedPort, nodes, report)
+		b.reselectFrontByBandwidth(apiPort, mixedPort, nodes, egress, report)
 		switch egress {
 		case "psiphon":
 			b.mu.Lock()
@@ -3234,7 +3234,7 @@ func highestBpsNode(nodes []map[string]any, ranked []subout.RankResult) (string,
 //
 // 先看已有的下载测速结果（rank 缓存，测过一次就有），没有再现场测几个：
 // 现场测 6 个节点要十几秒，而这是「点连接」阻塞路径上的一步。
-func (b *warpBackend) reselectFrontByBandwidth(apiPort, mixedPort int, nodes []map[string]any, report func(string)) bool {
+func (b *warpBackend) reselectFrontByBandwidth(apiPort, mixedPort int, nodes []map[string]any, egress string, report func(string)) bool {
 	names := subNames(nodes)
 	if len(names) == 0 {
 		return false
@@ -3280,7 +3280,29 @@ func (b *warpBackend) reselectFrontByBandwidth(apiPort, mixedPort int, nodes []m
 	// **后台那条路绝不能清连接**（见 probeFrontInBackground 里的说明）：出口
 	// （赛风 / OpenVPN）的载体就是一条经 mihomo 建立的长连接，`DELETE /connections`
 	// 会把它一起掐断 —— 表现是「连上几分钟后突然全断」。
-	if apiPort > 0 && mixedPort > 0 && len(names) > 1 {
+	// **后台复核在出口模式下必须关掉**（2026-11-29 真机根因）。
+	//
+	// 上面那行「出口模式下 rankSubExit 是不跑的（它测速会跟出口抢带宽）」和这里
+	// 曾经是矛盾的：0.2.86 为了让「按带宽挑前置」用上多流精确值，在这条路径上加
+	// 了 go probeFrontInBackground。可出口（赛风 / OpenVPN）此时**已经就绪**，
+	// 后台那 6 个候选 × 8 条流就是在跟用户的实际流量抢同一条前置隧道。
+	//
+	// 真机日志（订阅 + OpenVPN，新加坡/KR 家宽）：
+	//
+	//	[subout] 订阅模式 + OpenVPN 已启动（前置 5 个订阅节点，出口 KR 128.134.220.216）
+	//	[session] connecting -> connected
+	//	[mihomo] [TCP] 127.0.0.1:33882 --> proof.ovh.net:443 …[JP-vless 2]   ← 16 条并发
+	//	[mihomo] [TCP] 127.0.0.1:33888 --> proof.ovh.net:443 …[SG-vless]     ← 抢同一条出口
+	//	[mihomo] Closing outdated proxy [KR-trojan] …
+	//	[subout] 出口前置：后台实测后换成「JP-trojan」，原来是「KR-trojan」
+	//
+	// 用户看到的就是「连上、用一下就断，网页打不开」：既是带宽被抢，也是出口
+	// 载体那条长连接下面挂的前置被换掉（新建连接走新节点，旧连接还挂在旧的上面，
+	// 而 OpenVPN 的载体正是旧的那条）。
+	//
+	// 前置带宽该在**连接前**按 rank 缓存选（reselectFrontByBandwidth ① 已经做了），
+	// 或者整条链路稳定后由用户在设置里手动换。会话期间不动它。
+	if apiPort > 0 && mixedPort > 0 && len(names) > 1 && egress == "" {
 		report("出口前置：后台再用多流精确测速复核一次（历史值是单流短窗口，绝对值不可信）")
 		go b.probeFrontInBackground(apiPort, mixedPort, nodes, current, report)
 	}

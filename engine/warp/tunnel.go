@@ -528,26 +528,23 @@ func (s *ipStack) fetchHTTPSFallback(ctx context.Context, probeHostIP string) (i
 	return "", "", false
 }
 
-// measureUnderlaySingleBps measures a quick (~1.8s) 1-stream downstream sample
-// over the underlay netstack to detect severely throttled WARP paths.
-func measureUnderlaySingleBps(ctx context.Context, stack *ipStack) int64 {
-	if stack == nil || stack.tnet == nil {
-		return 0
-	}
-	mctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
-	defer cancel()
-	ip := lookupProbeSpeedIP()
-	open := func(dctx context.Context) (net.Conn, error) {
-		addr := net.JoinHostPort(probeSpeedHost, "443")
-		if ip != "" {
-			addr = net.JoinHostPort(ip, "443")
-		}
-		return stack.tnet.DialContext(dctx, "tcp", addr)
-	}
-	bps, _ := speedProbeViaTO(mctx, open, probeSpeedHost, 1,
-		500*time.Millisecond, 1000*time.Millisecond, 2000*time.Millisecond)
-	return bps
-}
+// measureUnderlaySingleBps 已删除（2026-11-29）。
+//
+// 它是「1 条流、500ms 预热、1s 窗口」的快速采样，曾用来判断「当前上游是不是
+// 被限速了，要不要换 masque」。这个用途是错的：在 RTT≈250ms 的跨境链路上，
+// 1 秒只够 4 个往返，量到的是 min(rcv窗口, cwnd)/RTT，不是带宽。
+//
+// 真机证据（同一时刻、同一条 awg 上游）：
+//
+//	[psiphon] 8.6.112.86:2408 上游实测 ≈4877 KB/s，达标          ← 4 流，正确
+//	[tunnel] 当前 awg 上游单流 ≈164 KB/s（偏慢），自动对比 masque 提速… ← 1 流，误判
+//	[tunnel] masque 单流 ≈247 KB/s（快于 awg ≈164 KB/s），切换为当前上游
+//
+// 结果是 39 Mbps 的 awg 被判成「偏慢」，换成了 2 Mbps 的 masque。用户看到的就是
+// 「WARP 模式什么协议都只有一两兆」。
+//
+// 需要「这条上游能给多少带宽」一律用 measureUnderlayBps（4 流、500ms 预热、
+// 1.2s 窗口）。需要「这个端点通不通」用 egressProbeReasonStrict，不要顺手测速。
 
 func (s *ipStack) speedTest(ctx context.Context) (float64, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, speedTimeout)

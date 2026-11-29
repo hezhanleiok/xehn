@@ -77,7 +77,7 @@ func TestReselectFrontNoChangeWhenBestAlreadyFirst(t *testing.T) {
 
 	// 端口 0：一旦走到 SwitchGroup 就会失败。返回 false 说明它认为「不用动」。
 	b := &warpBackend{}
-	if changed := b.reselectFrontByBandwidth(0, 0, nodes, func(string) {}); changed {
+	if changed := b.reselectFrontByBandwidth(0, 0, nodes, "", func(string) {}); changed {
 		t.Fatal("带宽最大的已经在第一顺位，不该再切一次")
 	}
 }
