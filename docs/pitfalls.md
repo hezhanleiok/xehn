@@ -3136,3 +3136,111 @@ XEHN_LIVE=1 go test ./subout/ -run TestLiveRealTraffic -v
 注意「延迟测试通过」不等于「数据能搬」：延迟只证明 WS 握手能过。**能传数据
 才算修好**，所以必须跑 `TestLiveRealTraffic`（`DisableKeepAlives: true`，
 每次都是全新握手，正好覆盖抽签场景）。
+
+---
+
+## 55. 「连上几分钟后全断」与「只有几兆」：两个都出在自己人手上
+
+标记：`订阅+出口` / `underlying conn is closed` / `CloseAllConnections` / 单流测速
+
+### 55.1 后台换前置把出口隧道掐断了
+
+日志形状（0.2.85 真机）：
+
+```
+[psiphon] Psiphon 数据面通道已建立（tun@psiphon.ca），系统 tun 开始转发
+[psiphon] 出口 178.128.53.5 (SG)，前置：订阅节点
+…（几秒后）
+[psiphon] Warning: operate tunnel error: xLqJVS7T: underlying conn is closed
+[psiphon] Warning: tunnel failed: xLqJVS7T
+[psiphon] Tunnels {"count":0}
+```
+
+`underlying conn is closed` 是**我们自己关的**。
+
+0.2.84 在 `probeFrontInBackground`（连上之后跑的「后台带宽实测换前置」）末尾
+加了一次 `DELETE /connections`，本意是让「换节点后旧连接别挂在死节点上」。
+但出口（赛风 / OpenVPN）的载体**就是一条经 mihomo 建的长连接** ——
+一起被清掉，隧道随之 `tunnel failed`。
+
+**规矩**：`CloseAllConnections` 只能用在「还没有隧道连接」的时刻
+（出口启动之前）。会话已经连上之后的任何后台优化都不许清连接。
+
+判据很好记：**用户没点任何东西、网络却突然全断，先查有没有人替他清了连接。**
+
+反过来也能用来验证：用户说「切到 WARP 同一节点就正常」，而 WARP 前置不经过
+mihomo —— 这就是「清连接」这个动作的特征。
+
+### 55.2 单流 1.5 秒测出来的是 TCP 窗口，不是带宽
+
+日志里这一行是全部答案：
+
+```
+[subout] 出口前置：「SG-trojan」已是最快（≈236 KB/s），不用换
+```
+
+链路 RTT ≈ 250ms，1.5 秒只够 6 个往返，TCP 还在慢启动的 10→20→40 MSS 上爬，
+平均窗口约 50 MSS：
+
+```
+50 × 1460 B / 250 ms ≈ 292 KB/s
+```
+
+实测 236 KB/s。同一节点多流：
+
+```
+1 流    3.4 MB/s  ( 27.8 Mbps)
+2 流    6.8 MB/s  ( 55.5 Mbps)
+4 流   13.6 MB/s  (111.1 Mbps)
+8 流   27.1 MB/s  (221.9 Mbps)
+```
+
+**完美线性** —— 单流被窗口钉死，跟节点带宽无关。用它挑前置等于随机挑。
+
+**规矩**：凡是拿来做「关键决策」（选出口前置、判断节点能不能用）的带宽测量，
+必须 **多流 + 预热 + 按实际耗时算**。单流短窗口只适合排相对顺序。
+
+三个坑一起记：
+
+1. **必须预热**（≥400ms）。不预热的话建连、首字节、慢启动全算进平均值。
+2. **必须按实际耗时算分母**。10 MB 文件在 200 Mbps 上 0.4 秒就读完，
+   固定除以 3 秒窗口会把快节点算成慢节点。
+3. **预热阶段就读完的流不能判 0**。`time.Since` 在极快链路上会给出 0，
+   `el > 0` 判断会失败 —— 结果是「越快越测不出来」。给个 10ms 地板。
+
+### 55.3 测速源会失效，而且失效时「看起来正常」
+
+同一条订阅、同一个节点逐源实测：
+
+| 源 | 结果 |
+|---|---|
+| `cachefly.cachefly.net/10mb.test` | **HTTP 200，读到 0 字节** |
+| `speedtest.tele2.net/10MB.zip` | 超时 |
+| `speed.cloudflare.com/__down` | **EOF**（TLS 就被断） |
+| `proof.ovh.net/files/10Mb.dat` | 正常，单流 3.4 MB/s |
+
+`downloadBps` 按顺序回退，三个源全 0 → 所有节点 Bps 都是 0 → 排序里等于
+「这个节点不能用」。**表面上没报错，实际上整条决策链已经废了。**
+
+**规矩**：测速源列表要定期用真机复核，而且**第一位必须是当前实测可用的那个**。
+`TestSpeedURLsPreferWorkingSource` 钉住这一点。
+
+排查手法：`XEHN_LIVE=1 go test ./subout/ -run TestLiveSpeedTargets -v`
+会把每个源的 HTTP 状态码和实际字节数打出来。
+
+### 55.4 「下行满速、上行几兆」的排查顺序
+
+先分清「我们慢」还是「链路慢」：
+
+1. 看日志里 `隧道 UDP socket 缓冲 rcv=…KB snd=…KB`（0.2.86 起）。
+   snd 很小 = `SetWriteBuffer` 一档都没设上（Android 的 `net.core.wmem_max`
+   常常只有 1 MB 上下），而 100 Mbps × 250ms RTT 要在途 3 MB。
+2. 在桌面上用 netstack 模式跑 `TestLiveThroughput`。本机实测
+   下行 333 Mbps / 上行 145 Mbps —— **上行正常**，说明瓶颈在 Android 的
+   fd 模式特有路径，不在加密或 netstack。
+3. 已排除的假设（别再重走一遍）：
+   - AWG 的 `Jc=6` 垃圾包：只在 `SendHandshakeInitiation` 里发，不在数据路径；
+   - 加解密协程数：两者都是 `runtime.NumCPU()`，对称；
+   - `deviceBind.BatchSize()` 太小：实测改成 16 后**更慢**（下行 333→200、
+     上行 145→112），已回滚；
+   - MTU 不一致：日志里 WARP 1280 / OpenVPN 1160 / 赛风 1500，都对。

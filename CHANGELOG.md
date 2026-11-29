@@ -5,6 +5,106 @@
 
 ---
 
+## 0.2.86
+
+0.2.85(88) 真机日志（2026-11-29 03:09 / 03:16 / 11:00）里的速度与断流问题。
+这一版只动了两个根因 + 一处诊断，没有改用户没提的地方。
+
+### 订阅 + 出口（赛风/OpenVPN）：连上几分钟后突然全断
+
+日志铁证（L1 1900-1910 行）：
+
+```
+[psiphon] Psiphon 数据面通道已建立（tun@psiphon.ca），系统 tun 开始转发
+[psiphon] 出口 178.128.53.5 (SG)，前置：订阅节点
+…（几秒后）
+[psiphon] Warning: operate tunnel error: xLqJVS7T: underlying conn is closed
+[psiphon] Warning: tunnel failed: xLqJVS7T
+[psiphon] Tunnels {"count":0}
+```
+
+`underlying conn is closed` 是**我们自己关的**。0.2.84 在
+`probeFrontInBackground`（连接建立后跑的「后台带宽实测换前置」）末尾加了一次
+`CloseAllConnections`（`DELETE /connections`），而出口（赛风/OpenVPN）的载体
+就是一条经 mihomo 建的长连接 —— 一起被清掉了。
+
+用户描述「切换 WARP 同一节点还可以正常使用」正好印证：WARP 前置不经过
+mihomo，清连接碰不到它。
+
+→ 后台换前置**不再清连接**。select 组切换只影响新建连接，已建立的连接继续
+走旧节点直到自然结束，下一次重连自然用上新节点。出口启动**之前**那次切换
+（`reselectFrontByBandwidth` ①）仍然清 —— 那时还没有隧道连接可断。
+
+### 订阅 + 出口：只有几兆 / 几十 B（同一个根因的下半段）
+
+日志里这一行就是全部答案：
+
+```
+[subout] 出口前置：「SG-trojan」已是最快（≈236 KB/s），不用换
+```
+
+出口自己不产生带宽：整条链路的上限就是这个前置节点的单流速度。而 236 KB/s
+是**测速方法本身失真**量出来的，不是节点带宽：
+
+| 环节 | 问题 |
+|---|---|
+| 测速源 | 三个源在真机上全灭：cachefly 返回 200 但读到 0 字节、tele2 超时、cloudflare TLS 直接 EOF。`downloadBps` 于是全返回 0 |
+| 单流 | 链路 RTT ≈ 250ms，1.5 秒窗口只够 6 个往返，TCP 还在慢启动的 10→20→40 MSS 上爬 —— 量到的是「窗口/RTT」 |
+| 无预热 | 建连 + 首字节 + 慢启动全算进平均值 |
+
+本机实测（同一条订阅、同一个节点，`proof.ovh.net` 10 MB）：
+
+```
+1 流    3.4 MB/s  ( 27.8 Mbps)
+2 流    6.8 MB/s  ( 55.5 Mbps)
+4 流   13.6 MB/s  (111.1 Mbps)
+8 流   27.1 MB/s  (221.9 Mbps)
+```
+
+完美线性 —— 单流完全被窗口钉死，跟节点带宽无关。
+
+→ 三处一起改：
+1. `proof.ovh.net` 提到 `speedURLs` 第一位（实测唯一可用的源）；
+2. `PickByBandwidth` 改用 **8 流 + 500ms 预热 + 3s 窗口**；
+3. 计时口径改成「各流实际耗时取最长」，不再固定除以窗口长度 ——
+   10 MB 文件在 200 Mbps 上 0.4 秒就读完，固定除会把它算成慢节点。
+
+本机实测 `PickByBandwidth` 4 个候选（16.7 秒，跑在后台）：
+
+```
+SG-vless 2   46994 KB/s（385.0 Mbps）
+HK-vless     38524 KB/s（315.6 Mbps）
+SG-vless     38039 KB/s（311.6 Mbps）
+JP-vless     16928 KB/s（138.7 Mbps）
+```
+
+从 236 KB/s 到 385 Mbps，节点之间终于能真正排序。界面上的「测延迟」列表
+仍走快速模式（20 个节点不能等 70 秒）。
+
+### OpenVPN 出口：TCP 载体补 TCP_NODELAY
+
+日志里节点是 `tcp/AES-128-CBC`（TCP 载体）。整个 openvpn 包里没有任何
+`SetNoDelay` —— Nagle 会把「2 字节长度 + 包」里的小帧（PING / ACK / 重协商）
+压住等 ACK。官方 openvpn 客户端在 TCP 模式下同样开这个选项。
+
+> 注意：OpenVPN over TCP 本身有 TCP-over-TCP 的性能上限（内外层重传叠加），
+> 同样条件下 UDP 节点会明显更快。这一条只能消掉「我们自己的」那部分损耗。
+
+### 诊断：隧道 UDP socket 的实际缓冲进日志
+
+「下行 700 兆、上行几兆」如果伴随 `snd` 很小，说明 `SetWriteBuffer` 一档都没
+设上（Android 的 `net.core.wmem_max` 常常只有 1 MB 上下），而不是加密或
+netstack 慢。现在连接成功时会打一行：
+
+```
+[engine] 隧道 UDP socket 缓冲 rcv=8192KB snd=4096KB
+```
+
+同时给 `SetReadBuffer` / `SetWriteBuffer` 补了 512K / 256K 两档 —— 原来只试
+4M / 1M，两个都失败就一个字节都没设上。
+
+---
+
 ## 0.2.85
 
 0.2.84(87) 真机日志（2026-11-29 01:00）里的两个问题，其实是**同一个根因**：
