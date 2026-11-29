@@ -3,8 +3,10 @@ package warp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"strings"
 	"time"
 )
@@ -46,16 +48,98 @@ func egressProbe(ctx context.Context, tn tunnel, timeout time.Duration) (string,
 
 // egressProbeReason 与 egressProbe 相同，额外返回失败原因（写进日志用）。
 func egressProbeReason(ctx context.Context, tn tunnel, timeout time.Duration) (string, string, bool) {
+	return egressProbeReasonStrict(ctx, tn, timeout, false)
+}
+
+// egressProbeReasonStrict 是 egressProbeReason 的严格版：strict=true 时，
+// 「TCP 连上了但 HTTPS 没有响应」**不算通过**。
+//
+// 为什么需要两种口径：宽松口径是为了不误杀慢端点（见 ipStack.fetchReason），
+// 但把「只通了 TCP」的端点当上游载体时，赛风/抓取会在后面几十秒里全部超时，
+// 而且日志里看不出是上游的问题（真机 2026-11-28：27 个地区全
+// "no active tunnels"、刷新 VPN Gate 连试 3 次 deadline exceeded）。
+func egressProbeReasonStrict(ctx context.Context, tn tunnel, timeout time.Duration, strict bool) (string, string, bool) {
 	if st := tn.stack(); st != nil {
-		return st.fetchReason(ctx, timeout)
+		return st.fetchReasonOpt(ctx, timeout, strict)
 	}
-	if body, ok := fetchViaSystem(ctx, timeout); ok {
+	// fd 模式的验证完全押在「宿主栈会被系统路由进 tun」这一个前提上。
+	//
+	// 进程被 VpnService 排除（excludeSelf）或分流规则没覆盖验证端点时，这条请求
+	// 走的是物理网卡：直连成功 → 把「本机 IP」当成出口 IP（假阳性，界面开始骗人）；
+	// 直连被墙 → 把一个好端点判成「数据面不通」（假阴性）。两种都比不验证更坏，
+	// 所以先看一眼源地址，把这件事说清楚。
+	tunLocal := netip.MustParseAddr(warpTunLocalV4)
+	if !hostStackInTun(tunLocal) {
+		return "", fmt.Sprintf("宿主栈没被路由进隧道（发往 %s 的源地址是 %s，tun 是 %s：进程被 VpnService 排除或分流规则没覆盖验证端点）",
+			routeProbeEndpoint, hostRouteSourceString(), tunLocal), true
+	}
+	if body, ok := fetchExitViaSystem(ctx, timeout); ok {
 		return body, "", true
 	}
 	if ctx.Err() != nil {
 		return "", "系统网络请求超时", false
 	}
-	return "", "系统网络请求失败（DNS 或被拒）", false
+	return "", "系统网络请求失败（数据面不通）", false
+}
+
+// fetchExitViaSystem 只做「IP 字面量」的出口验证。
+//
+// 数据面真通时 1-2 秒就返回；不通时最多 2.5 秒就判失败，能立刻换下一个端点。
+// 这里**不再试 DNS 档**：节点拦 DNS 不代表数据面死，但等 DNS 超时会把每个死端点
+// 拖到 8-10 秒 —— 真机日志里 awg 的 30s 预算只来得及试 3 个端点，只能一路回退
+// 到 masque（再注册 + 15s），这就是「更新节点要一分多钟」的直接原因。
+func fetchExitViaSystem(ctx context.Context, timeout time.Duration) (string, bool) {
+	if timeout <= 0 || timeout > 2500*time.Millisecond {
+		timeout = 2500 * time.Millisecond
+	}
+	deadline := time.Now().Add(timeout)
+	first := timeout / 2
+	if first < 800*time.Millisecond {
+		first = timeout
+	}
+	if body, ok := fetchMetaViaLiteral(ctx, first, "tcp4"); ok {
+		return body, true
+	}
+	left := time.Until(deadline)
+	if left < 300*time.Millisecond {
+		return "", false
+	}
+	return fetchMetaViaLiteral(ctx, left, "")
+}
+
+// freshTransport 返回一个**不复用连接**的 Transport（network 为空 = 双栈）。
+//
+// 为什么必须每次新建连接：不带 Transport 的 http.Client 用 http.DefaultTransport，
+// 它的连接池里可能有一条**系统 VPN 建立之前**就建好的连接（例如首页「本机 IP」
+// 那次探测）。复用它 = 绕过隧道，于是「隧道在转发流量」这个结论变成假阳性
+// （出口 IP 显示成本机 IP），正是 0.2.75 之前那种「连上了、出口却不对」的形态。
+func freshTransport(timeout time.Duration, network string) *http.Transport {
+	tr := &http.Transport{
+		DisableKeepAlives:   true,
+		TLSHandshakeTimeout: timeout,
+	}
+	if network != "" {
+		dialer := &net.Dialer{Timeout: timeout}
+		tr.DialContext = func(dctx context.Context, _, addr string) (net.Conn, error) {
+			return dialer.DialContext(dctx, network, addr)
+		}
+	}
+	return tr
+}
+
+// fetchMetaViaLiteral 只走 IP 字面量（traceIPURLs 全是 IP，不触发解析）。
+func fetchMetaViaLiteral(ctx context.Context, timeout time.Duration, network string) (string, bool) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := &http.Client{Timeout: timeout, Transport: freshTransport(timeout, network)}
+	for _, u := range traceIPURLs {
+		if body, ok := fetchMeta(reqCtx, client, u); ok {
+			if ip, _ := parseExitIPCountry(body); ip != "" {
+				return body, true
+			}
+		}
+	}
+	return "", false
 }
 
 // fetchViaSystem fetches the exit metadata over the normal network stack.
@@ -73,28 +157,48 @@ func fetchViaSystem(ctx context.Context, timeout time.Duration) (string, bool) {
 
 // fetchMetaVia 用指定 network（"tcp4" 或空=双栈）取一次出口元数据。
 func fetchMetaVia(ctx context.Context, timeout time.Duration, network string) (string, bool) {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	client := &http.Client{Timeout: timeout}
-	if network != "" {
-		dialer := &net.Dialer{Timeout: timeout}
-		client.Transport = &http.Transport{
-			DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
-				return dialer.DialContext(dctx, network, addr)
-			},
-			ForceAttemptHTTP2:   true,
-			TLSHandshakeTimeout: timeout,
+	// 同样用不复用连接的 Transport：这条路径既是「本机 IP」也是出口信息，
+	// 复用一条建隧道之前的连接会一直报旧的出口（见 freshTransport 的说明）。
+	client := &http.Client{Timeout: timeout, Transport: freshTransport(timeout, network)}
+	// **先试 IP 字面量，并且每档独立超时**。
+	//
+	// 以前顺序是 metaURL → traceURL → IP 字面量，三档共用一个 reqCtx。DNS 被墙
+	// 或节点不放行 53 时，前两档会把整个 timeout 吃光，IP 字面量永远没机会跑 ——
+	// 真机日志里成片的「握手成功…数据面不通（隧道内请求超时）」就是这么来的，
+	// 而同一批端点其实数据面是通的。IP 字面量不需要 DNS，1-2 秒就能证明通不通，
+	// 失败也能更快换下一个端点。
+	deadline := time.Now().Add(timeout)
+	per := timeout / 2
+	if per < 2*time.Second {
+		per = 2 * time.Second
+	}
+	if per > 4*time.Second {
+		per = 4 * time.Second
+	}
+	try := func(u string) (string, bool) {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return "", false
+		}
+		d := per
+		if d > left {
+			d = left
+		}
+		if d < 500*time.Millisecond {
+			return "", false
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, d)
+		defer cancel()
+		return fetchMeta(reqCtx, client, u)
+	}
+	for _, u := range traceIPURLs {
+		if body, ok := try(u); ok {
+			return body, true
 		}
 	}
-	if body, ok := fetchMeta(reqCtx, client, metaURL); ok {
-		return body, true
-	}
-	if body, ok := fetchMeta(reqCtx, client, traceURL); ok {
-		return body, true
-	}
-	// 最后一档：IP 字面量。上面两档都要 DNS，DNS 不通不代表隧道不通。
-	for _, u := range traceIPURLs {
-		if body, ok := fetchMeta(reqCtx, client, u); ok {
+	// 剩余预算再给 DNS 档：meta 字段最全，trace 是轻量兜底。
+	for _, u := range []string{metaURL, traceURL} {
+		if body, ok := try(u); ok {
 			return body, true
 		}
 	}
@@ -109,6 +213,49 @@ func traceValue(body, key string) string {
 		}
 	}
 	return ""
+}
+
+// parseExitIPCountry extracts an exit IP and country code from Cloudflare trace,
+// /meta JSON, ip-api JSON, or ipinfo/ipify JSON responses.
+func parseExitIPCountry(body string) (ip, country string) {
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return "", ""
+	}
+	if strings.HasPrefix(body, "{") {
+		var m struct {
+			ClientIP    string `json:"clientIp"`
+			IP          string `json:"ip"`
+			Query       string `json:"query"`
+			Country     string `json:"country"`
+			CountryCode string `json:"countryCode"`
+			Colo        struct {
+				CCA2 string `json:"cca2"`
+			} `json:"colo"`
+		}
+		if json.Unmarshal([]byte(body), &m) == nil {
+			ip = m.ClientIP
+			if ip == "" {
+				ip = m.IP
+			}
+			if ip == "" {
+				ip = m.Query
+			}
+			country = m.Country
+			if country == "" {
+				country = m.CountryCode
+			}
+			if country == "" {
+				country = m.Colo.CCA2
+			}
+			if ip != "" || country != "" {
+				return strings.TrimSpace(ip), strings.TrimSpace(country)
+			}
+		}
+	}
+	ip = traceValue(body, "ip")
+	country = traceValue(body, "loc")
+	return strings.TrimSpace(ip), strings.TrimSpace(country)
 }
 
 // latencyTarget is a Cloudflare anycast address: it is one hop from any WARP
@@ -137,6 +284,18 @@ func ProbeLatency(ctx context.Context, timeout time.Duration) (int64, bool) {
 	return time.Since(start).Milliseconds(), true
 }
 
+// DataPlaneFailReason 报告出口数据面通道「确定建不起来」的原因（没有则为空）。
+//
+// 只有 Psiphon packet tunnel 会有这种失败形态：tun 的承载通道是隧道之上另开的
+// 一条 SSH 通道，失败后 tunnel-core 永不重试（见 psiphon.go 里 waitDataPlane 的
+// 长注释）。其它出口要么没有这条通道，要么失败就是整个会话失败，不会走到这里。
+func (s *Session) DataPlaneFailReason() string {
+	if s == nil || s.psiphon == nil {
+		return ""
+	}
+	return s.psiphon.dataPlaneError()
+}
+
 // Counters reports cumulative (tx, rx) bytes of the data plane since the session
 // was created. Zeros when the tunnel has no OS device to count.
 func (s *Session) Counters() (tx, rx uint64) {
@@ -147,6 +306,23 @@ func (s *Session) Counters() (tx, rx uint64) {
 	// 界面上看到的「上下行流量」不是一回事；直接数 tun 与节点之间的 IP 包更准。
 	if s.ovpn != nil {
 		return s.ovpn.counters()
+	}
+	// Psiphon packet tunnel 独占系统 tun：没有 netstack 也没有 OpenVPN 泵，
+	// 只能从那张网卡的统计里读（见 tunstat.go 的说明）。
+	// 以前这里直接落到下面的 tn == nil 分支返回 (0,0)，于是「订阅 + 赛风」
+	// 首页永远显示上下行 0 —— 用户据此以为没流量，其实数据在走。
+	if s.psiphon != nil {
+		// 网卡名的解析放在 psiphonExit 里（内部用 atomic 缓存，可并发调用）：
+		// Counters 由采样协程每 2 秒调一次，不在这里改 Session 字段就不会有竞态。
+		if iface := s.psiphon.tunIfaceForCounters(); iface != "" {
+			if rx, tx, ok := tunIfaceCounters(iface); ok {
+				// 口径与其它出口对齐：tx = 手机上传，rx = 手机下载。
+				return tx, rx
+			}
+		}
+		if rx, tx, ok := anyTunIfaceCounters(); ok {
+			return tx, rx
+		}
 	}
 	if s.tn == nil {
 		return 0, 0

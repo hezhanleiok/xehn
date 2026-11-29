@@ -1,7 +1,9 @@
 package warp
 
 import (
+	"encoding/binary"
 	"net/netip"
+	"sort"
 	"strings"
 )
 
@@ -37,10 +39,16 @@ type rule struct {
 	prefix netip.Prefix // CIDR
 }
 
-// RuleSet 是「策略 + 自定义规则 + 内置表」的组合，只读，可并发使用。
+type v4Range struct {
+	start uint32
+	end   uint32
+}
+
+// RuleSet 是「策略 + 自定义规则 + 内置表 + 下载 CN CIDR 表」的组合，只读，可并发使用。
 type RuleSet struct {
-	policy RoutePolicy
-	custom []rule
+	policy   RoutePolicy
+	custom   []rule
+	cnRanges []v4Range
 }
 
 // NormalizePolicy 把 UI/配置里的字符串规整成三种之一，未知值退回全局。
@@ -66,7 +74,15 @@ func NormalizePolicy(p string) RoutePolicy {
 //
 // 空行和 # 开头的行是注释；动作只认 direct / proxy。
 func NewRuleSet(policy, text string) (*RuleSet, int) {
-	rs := &RuleSet{policy: NormalizePolicy(policy)}
+	return NewRuleSetWithCIDRs(policy, text, nil)
+}
+
+// NewRuleSetWithCIDRs builds a rule set including optional IPv4 CN CIDR prefixes for bypass-cn.
+func NewRuleSetWithCIDRs(policy, text string, cnCIDRs []string) (*RuleSet, int) {
+	rs := &RuleSet{
+		policy:   NormalizePolicy(policy),
+		cnRanges: compileV4Ranges(cnCIDRs),
+	}
 	skipped := 0
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSpace(raw)
@@ -157,11 +173,9 @@ func (r *RuleSet) Decide(host string, ip netip.Addr) RuleAction {
 
 	switch r.policy {
 	case PolicyBypassCN:
-		if isChinaDomain(host) {
+		if isChinaDomain(host) || (ip.IsValid() && r.containsCNIP(ip)) {
 			return ActionDirect
 		}
-		// IP 级大陆判定要完整的 CN CIDR 表（见 docs 第 4 节第 3 步），
-		// 这一版还没有，所以 IP 目标一律走隧道 —— 宁可多走一点，也不误判直连。
 		return ActionProxy
 	case PolicyBlacklist:
 		// 黑名单模式：只有规则里明确写 proxy 的才走隧道。
@@ -169,6 +183,68 @@ func (r *RuleSet) Decide(host string, ip netip.Addr) RuleAction {
 	default:
 		return ActionProxy
 	}
+}
+
+// BuiltinCNDomains returns a copy of built-in mainland domain suffixes for shared rule builders.
+func BuiltinCNDomains() []string {
+	out := make([]string, len(builtinCNDomains))
+	copy(out, builtinCNDomains)
+	return out
+}
+
+func compileV4Ranges(cidrs []string) []v4Range {
+	if len(cidrs) == 0 {
+		return nil
+	}
+	raw := make([]v4Range, 0, len(cidrs))
+	for _, s := range cidrs {
+		p, err := netip.ParsePrefix(strings.TrimSpace(s))
+		if err != nil || !p.Addr().Is4() {
+			continue
+		}
+		p = p.Masked()
+		b := p.Addr().As4()
+		start := binary.BigEndian.Uint32(b[:])
+		var end uint32
+		if p.Bits() == 0 {
+			end = ^uint32(0)
+		} else {
+			hostMask := (uint32(1) << (32 - p.Bits())) - 1
+			end = start | hostMask
+		}
+		raw = append(raw, v4Range{start: start, end: end})
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	sort.Slice(raw, func(i, j int) bool {
+		if raw[i].start != raw[j].start {
+			return raw[i].start < raw[j].start
+		}
+		return raw[i].end < raw[j].end
+	})
+	merged := raw[:0]
+	for _, cur := range raw {
+		n := len(merged)
+		if n == 0 || cur.start > merged[n-1].end && !(merged[n-1].end != ^uint32(0) && cur.start == merged[n-1].end+1) {
+			merged = append(merged, cur)
+		} else if cur.end > merged[n-1].end {
+			merged[n-1].end = cur.end
+		}
+	}
+	return merged
+}
+
+func (r *RuleSet) containsCNIP(ip netip.Addr) bool {
+	if r == nil || len(r.cnRanges) == 0 || !ip.Is4() {
+		return false
+	}
+	b := ip.As4()
+	v := binary.BigEndian.Uint32(b[:])
+	i := sort.Search(len(r.cnRanges), func(idx int) bool {
+		return r.cnRanges[idx].end >= v
+	})
+	return i < len(r.cnRanges) && r.cnRanges[i].start <= v
 }
 
 func (ru rule) matches(host string, ip netip.Addr) bool {

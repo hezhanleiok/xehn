@@ -27,8 +27,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xhwarp/android-engine/subout"
@@ -141,6 +143,68 @@ type Engine struct {
 	tunProvider TunProvider
 	// 地区测速的逐条回调（可空）。见 RegionProbeSink。
 	regionSink RegionProbeSink
+	// 订阅出口出口信息查询的代数：断开/重连后，旧查询结果不能写回新会话。
+	subExitGen atomic.Int64
+	// 当前「刷新节点 / 真握手测速」长任务的 cancel，供 UI 的「停止」按钮调用。
+	longTaskCancel context.CancelFunc
+	// 正在跑的「订阅出口启动」的 cancel。StopSubExit / 新一轮启动先取消它：
+	// gomobile 的阻塞调用靠 cancel 协程停不下来，两轮各起一个 mihomo 会抢同一个
+	// tun（真机日志：fd 217 与 fd 211 两个 Tun adapter 并存，DoH 全超时）。
+	subExitCancel   context.CancelFunc
+	subExitStartGen atomic.Int64
+}
+
+// longTaskMu 串行化「刷新节点 / 真握手测速」这类长任务。
+//
+// 这些任务都会临时把 warp 包的全局 tunFD 清 0 再恢复（netstack 模式）。并发跑时
+// 恢复的是过期值，正在建的系统 VPN 会被覆盖；真机日志（2026-11-14）里同一个
+// 38 节点测速被连续触发 3 次、awg 上游「握手成功但数据面不通」刷屏，就是这么来的。
+// UI 层已有防抖，这里再兜一层：引擎只放行一个，其余立刻回「忙」，不排队等几分钟。
+var longTaskMu sync.Mutex
+
+func tryLongTask() (func(), bool) {
+	if !longTaskMu.TryLock() {
+		return nil, true
+	}
+	return longTaskMu.Unlock, false
+}
+
+// registerLongTask keeps the cancel handle of the running long task so the UI
+// can stop it. The returned function unregisters it when the task finishes.
+func (e *Engine) registerLongTask(cancel context.CancelFunc) func() {
+	e.mu.Lock()
+	e.longTaskCancel = cancel
+	e.mu.Unlock()
+	return func() {
+		e.mu.Lock()
+		e.longTaskCancel = nil
+		e.mu.Unlock()
+	}
+}
+
+// CancelLongTask cancels the running node probe or refresh. It is a no-op when
+// nothing is running. Keep the doc comment ASCII (gomobile copies it to Java).
+func (e *Engine) CancelLongTask() {
+	e.mu.Lock()
+	c := e.longTaskCancel
+	e.mu.Unlock()
+	if c != nil {
+		c()
+	}
+}
+
+// LongTaskRunning reports whether a node refresh / handshake probe is still running.
+//
+// 界面靠它避免「引擎忙、UI 却以为空闲」：用户反复点「测速」时，引擎每次都回
+// 「已有任务在进行」，而旧界面照样把进度清零并写一行「本轮 0/N 个已测」——
+// 真机日志里这行刷了十几次，看起来像测速一直失败。
+//
+// Keep the doc comment ASCII (gomobile copies it into generated Java).
+func (e *Engine) LongTaskRunning() bool {
+	e.mu.Lock()
+	c := e.longTaskCancel
+	e.mu.Unlock()
+	return c != nil
 }
 
 // statsInterval is how often the data plane is sampled for the home screen's
@@ -295,19 +359,33 @@ func (e *Engine) SetOpenVPNExit(idsCSV, label, country string) {
 	e.sess.logf("[engine] OpenVPN 出口 = %s（%s），候选 %d 个", label, country, len(kept))
 }
 
-// RefreshPsiphonRegions 通过 WARP 前置重新获取 Psiphon 可用出口地区。
+// RefreshPsiphonRegions 重新获取 Psiphon 可用出口地区。
 //
-// BLOCKING：要起一条 WARP 上游再启动 Psiphon，通常 10–40 秒。
+// subMode=true（订阅模式）时前置是**订阅节点**（临时内核的 mixed-port），
+// 不建 WARP；否则经 WARP 前置。用户明确要求过「订阅模式只能走订阅节点」。
+//
+// BLOCKING：通常 10–60 秒。
 // Returns JSON: {"ok":true,"regions":["JP","US",…]} 或 {"ok":false,"error":"…"}
-func (e *Engine) RefreshPsiphonRegions() string {
+func (e *Engine) RefreshPsiphonRegions(subMode bool) string {
 	wb := e.warpBackendOf()
 	if wb == nil {
 		return `{"ok":false,"error":"引擎未安装"}`
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	release, busy := tryLongTask()
+	if busy {
+		return `{"ok":false,"error":"已有刷新或测速任务在进行，请等它结束再试"}`
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	e.sess.logf("[engine] 更新 Psiphon 地区列表（经 WARP 前置）…")
-	list, err := wb.RefreshPsiphonRegions(ctx, func(s string) { e.sess.logf("[psiphon] %s", s) })
+	unregister := e.registerLongTask(cancel)
+	defer unregister()
+	if subMode {
+		e.sess.logf("[engine] 更新 Psiphon 地区列表（经订阅节点前置，不建 WARP）…")
+	} else {
+		e.sess.logf("[engine] 更新 Psiphon 地区列表（经 WARP 前置）…")
+	}
+	list, err := wb.RefreshPsiphonRegions(ctx, subMode, func(s string) { e.sess.logf("[psiphon] %s", s) })
 	payload := map[string]any{"ok": err == nil, "regions": list}
 	if err != nil {
 		payload["error"] = err.Error()
@@ -319,23 +397,38 @@ func (e *Engine) RefreshPsiphonRegions() string {
 	return string(b)
 }
 
-// ProbePsiphonRegions 实测**全部**地区的赛风速度与延迟（经 WARP 前置）。
+// ProbePsiphonRegions 实测**全部**地区的赛风延迟（只测延迟，不测下载）。
 //
-// BLOCKING：并发 4 路，每路「隧道就绪 2–6s + 多流测速 3s」，27 个地区通常
-// 1 分钟内跑完（0.2.29 之前是串行，2 分钟只够测前 10 个）。必须在后台线程调用。
-// Returns JSON: {"ok":true,"results":[{region,ms,bps,ok,error}]}
-func (e *Engine) ProbePsiphonRegions(regionsCSV string) string {
+// subMode=true（订阅模式）时前置是**订阅节点**（临时内核的 mixed-port），
+// 不建 WARP；否则经 WARP 前置。与 RefreshPsiphonRegions 同一约定 ——
+// 用户要求过四次「订阅模式只能走订阅节点」。
+//
+// BLOCKING：并发 4 路，每路「隧道就绪 5–20s + 一次 TCP 往返」，24 个地区通常
+// 1–2 分钟内跑完（0.2.29 之前是串行，2 分钟只够测前 10 个）。必须在后台线程调用。
+// Returns JSON: {"ok":true,"results":[{region,ms,readyMs,bps,ok,error}]}
+func (e *Engine) ProbePsiphonRegions(regionsCSV string, subMode bool) string {
 	wb := e.warpBackendOf()
 	if wb == nil {
 		return `{"ok":false,"error":"引擎未安装"}`
 	}
+	release, busy := tryLongTask()
+	if busy {
+		return `{"ok":false,"error":"已有刷新或测速任务在进行，请等它结束再试"}`
+	}
+	defer release()
 	regions := splitCSV(regionsCSV)
 	if len(regions) == 0 {
 		return `{"ok":false,"error":"没有要测试的地区"}`
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
-	e.sess.logf("[engine] 开始赛风地区测速：%d 个地区（经 WARP 前置）", len(regions))
+	unregister := e.registerLongTask(cancel)
+	defer unregister()
+	if subMode {
+		e.sess.logf("[engine] 开始赛风地区测延迟：%d 个地区（经订阅节点前置，只测延迟）", len(regions))
+	} else {
+		e.sess.logf("[engine] 开始赛风地区测延迟：%d 个地区（经 WARP 前置，只测延迟）", len(regions))
+	}
 	e.mu.Lock()
 	rs := e.regionSink
 	e.mu.Unlock()
@@ -345,7 +438,7 @@ func (e *Engine) ProbePsiphonRegions(regionsCSV string) string {
 			rs.OnRegionProbe(p.Region, p.MS, p.Bps, p.OK, p.Error)
 		}
 	}
-	results := wb.ProbePsiphonRegions(ctx, regions,
+	results := wb.ProbePsiphonRegions(ctx, regions, subMode,
 		func(s string) { e.sess.logf("[psiphon] %s", s) }, cb)
 	b, _ := json.Marshal(map[string]any{"ok": true, "results": results})
 	return string(b)
@@ -386,30 +479,59 @@ func (e *Engine) PrepareAccounts(proto string) string {
 // Call it from a background thread, never from the UI thread.
 //
 // Returns JSON: {"ok":true,"results":[{"id":"..","ms":123,"ok":true,"error":""}]}
-func (e *Engine) TestOpenVPNNodes(idsCSV string) string {
+func (e *Engine) TestOpenVPNNodes(idsCSV string, subMode bool) string {
 	wb := e.warpBackendOf()
 	if wb == nil {
 		return `{"ok":false,"error":"引擎未安装"}`
 	}
+	release, busy := tryLongTask()
+	if busy {
+		return `{"ok":false,"error":"已有节点刷新或测速任务在进行，请等它结束再试"}`
+	}
+	defer release()
 	ids := splitCSV(idsCSV)
 	if len(ids) == 0 {
 		return `{"ok":false,"error":"没有要测试的节点"}`
 	}
-	// 全量 97 个节点：握手并发 8（单节点最多 10s）+ 测速并发 3（单节点最多 6s），
-	// 最坏约 97×10/8 + 60×6/3 ≈ 4 分钟。给 10 分钟余量，避免跑一半被 ctx 掐断
-	//（掐断的表现和「卡住不动」一模一样，很难区分）。
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// 预算按节点数算，不能拍一个固定值：
+	//   上游最多 120s + 每节点最坏 22s（握手 10s + 测速 12s）/ 8 并发 + 2 分钟余量。
+	// 0.2.60 曾把这里压成固定 4 分钟，结果 38 个节点勉强、97 个节点必然被掐断，
+	// 用户看到的就是「为什么停止，还有很多没完成」。全量 97 个约 8.5 分钟。
+	// 「不卡死」靠的是每节点进度日志 + 随时可停止，不是靠缩短预算。
+	timeout := 120*time.Second + time.Duration(len(ids))*22*time.Second/8 + 2*time.Minute
+	if timeout < 5*time.Minute {
+		timeout = 5 * time.Minute
+	}
+	if timeout > 15*time.Minute {
+		timeout = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	e.sess.logf("[engine] 开始真实握手测速：%d 个节点（只握手，不建系统 VPN）", len(ids))
-	probes, err := wb.TestOpenVPNNodes(ctx, ids, "", 0, func(s string) {
+	unregister := e.registerLongTask(cancel)
+	defer unregister()
+	if subMode {
+		e.sess.logf("[engine] 开始真实握手测速：%d 个节点（只握手，前置=订阅节点，本轮预算 %s）",
+			len(ids), timeout)
+	} else {
+		e.sess.logf("[engine] 开始真实握手测速：%d 个节点（只握手，不建系统 VPN），本轮预算 %s",
+			len(ids), timeout)
+	}
+	probes, err := wb.TestOpenVPNNodes(ctx, ids, "", 0, subMode, func(s string) {
 		e.sess.logf("[probe] %s", s)
 	})
 	if err != nil {
+		if ctx.Err() != nil {
+			e.sess.logf("[engine] 测速已停止：%v", ctx.Err())
+			return `{"ok":false,"error":"测速已停止"}`
+		}
 		b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
 		e.sess.logf("[engine] 握手测速失败：%v", err)
 		return string(b)
 	}
-	payload := map[string]any{"ok": true, "results": probes}
+	if ctx.Err() != nil {
+		e.sess.logf("[engine] 测速已停止，保留已完成的 %d 条结果", len(probes))
+	}
+	payload := map[string]any{"ok": true, "results": probes, "stopped": ctx.Err() != nil}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		return `{"ok":false,"error":"结果编码失败"}`
@@ -443,17 +565,33 @@ func (e *Engine) VPNGateNodesJSON() string {
 }
 
 // RefreshVPNGateNodes fetches a fresh node list. BLOCKING: call it from a
-// background thread. It may take tens of seconds because the API is blocked on
-// some networks and the fallback establishes a temporary WARP tunnel.
-func (e *Engine) RefreshVPNGateNodes() string {
+// background thread.
+//
+// subMode=true（订阅模式）时前置是**订阅节点**（临时内核 mixed-port），不建
+// WARP；否则才建一条临时 WARP 隧道。用户要求过：订阅模式只能走订阅节点。
+func (e *Engine) RefreshVPNGateNodes(subMode bool) string {
 	wb := e.warpBackendOf()
 	if wb == nil {
 		return "引擎未安装"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	release, busy := tryLongTask()
+	if busy {
+		return "刷新失败：已有节点刷新或测速任务在进行，请等它结束再试"
+	}
+	defer release()
+	// 5 分钟：内部有「用户协议 → awg → wg → masque → masque-h2」回退（总上限
+	// 75s），全失败还会重置 WARP 账号**再抓一次**，再加上 90+ 个 IP 的分类补证。
+	// 3 分钟会在第二轮抓到一半时被掐断，节点列表只剩旧数据。
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	n, err := wb.RefreshVPNGateNodes(ctx, func(s string) { e.sess.logf("[vpngate] %s", s) })
+	unregister := e.registerLongTask(cancel)
+	defer unregister()
+	n, err := wb.RefreshVPNGateNodes(ctx, subMode, func(s string) { e.sess.logf("[vpngate] %s", s) })
 	if err != nil {
+		if ctx.Err() != nil {
+			e.sess.logf("[engine] 刷新节点已停止：%v", ctx.Err())
+			return "刷新已停止"
+		}
 		e.sess.logf("[engine] 刷新节点失败: %v", err)
 		return "刷新失败：" + err.Error()
 	}
@@ -496,30 +634,176 @@ func (e *Engine) SubExitRunning() bool {
 	return subout.Running()
 }
 
-// StartSubExit 打开订阅出口（BLOCKING，UI 放后台线程）。
+// SubNodeCacheInfo reports the cached tested-node set for a subscription.
+// subURLs is the raw multi-line subscription URL string from the settings.
+// Returns JSON: {"ok":bool,"count":int,"savedAt":string,"ageSec":int64,
+// "stale":bool,"ttlSec":int64}. Keep the doc comment ASCII: gomobile copies
+// it into generated Java sources.
+func (e *Engine) SubNodeCacheInfo(subURLs string) string {
+	return subout.NodeCacheInfo(subout.NodeCacheKey("sub", subURLs))
+}
+
+// RefreshSubNodeCache refreshes the tested-node cache with a real speed test
+// (direct connection, no WARP, no system VPN - only call while disconnected).
+// BLOCKING: call it from a background thread. Returns {"ok":true,"count":N}
+// or {"ok":false,"error":"..."}. Keep the doc comment ASCII for gomobile.
+func (e *Engine) RefreshSubNodeCache(subURLs, iface string) string {
+	wb := e.warpBackendOf()
+	if wb == nil {
+		return `{"ok":false,"error":"引擎未就绪"}`
+	}
+	st := e.sess.snapshot().State
+	if st == StateConnecting || st == StateStopping {
+		return `{"ok":false,"error":"连接正在进行，稍后再更新节点缓存"}`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 210*time.Second)
+	defer cancel()
+	n, err := wb.RefreshSubNodeCache(ctx, subURLs, iface,
+		func(s string) { e.sess.logf("[subout] %s", s) })
+	if err != nil {
+		b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+		return string(b)
+	}
+	b, _ := json.Marshal(map[string]any{"ok": true, "count": n})
+	return string(b)
+}
+
+// PrepareSubNodes 直连拉取全部订阅并解析节点。**必须在建立系统 VPN 之前调用**
+// （VPN 一开，本进程的直连 socket 会被自己的 tun 抓走，拉订阅就死了）。
+// 成功后节点暂存在引擎里，等 StartSubMode 使用。BLOCKING：后台线程调用。
+// 返回 JSON {"ok":true,"count":N,"summary":"..."} 或 {"ok":false,"error":"..."}。
+func (e *Engine) PrepareSubNodes(subURLs string) string {
+	return e.prepareSubNodesMode(subURLs, false)
+}
+
+// PrepareSubNodesFull 同 PrepareSubNodes，但**一定拉全量订阅**。
 //
-// 参数：当前协议（wg/awg/masque…）、系统 tun fd、国家码（JP/US…）、自定义订阅
-// （空 = 用内置分片）、物理网卡名（wlan0/rmnet_data0，用于绕开 VPN 路由）。
+// 用于需要完整节点清单的界面操作（测延迟、节点选择器）：缓存里只有最快的
+// 5 个，拿它去测延迟会让用户看到「只有 5 个节点」。
+// Keep the doc comment ASCII: gomobile copies it into generated Java sources.
+func (e *Engine) PrepareSubNodesFull(subURLs string) string {
+	return e.prepareSubNodesMode(subURLs, true)
+}
+
+func (e *Engine) prepareSubNodesMode(subURLs string, fullList bool) string {
+	wb := e.warpBackendOf()
+	if wb == nil {
+		return `{"ok":false,"error":"引擎未就绪"}`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	subout.SetLogf(func(s string) { e.sess.logf("%s", s) })
+	nodes, summary, err := wb.prepareSubNodes(ctx, subURLs, fullList,
+		func(s string) { e.sess.logf("[subout] %s", s) })
+	if err != nil {
+		e.sess.logf("[subout] 订阅准备失败：%v", err)
+		b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+		return string(b)
+	}
+	b, _ := json.Marshal(map[string]any{"ok": true, "count": len(nodes), "summary": summary})
+	return string(b)
+}
+
+// StartSubMode 启动订阅模式（直连，不经 WARP；BLOCKING，后台线程调用）。
+//
+// 前置条件：PrepareSubNodes 已在建 VPN 之前成功。参数：系统 tun fd、物理网卡名
+// （内核直连节点要绑它）、手选节点名（空 = 自动：用缓存里最快的）。
 // 返回值直接给界面看（成功/失败原因）。
-func (e *Engine) StartSubExit(proto string, tunFD int, country, customURL, iface string) string {
+func (e *Engine) StartSubMode(tunFD int, iface, selected, egress string) string {
 	wb := e.warpBackendOf()
 	if wb == nil {
 		return "引擎未就绪"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 130*time.Second)
+	// 用户点连接时，正在跑的「刷新节点 / 测速 / 赛风地区」必须让路：
+	// 它们会起一个临时内核并**一直占着** subCacheMu（进程里只有一个 mihomo
+	// 实例），不取消的话连接会卡到测速结束（最长十几分钟）。
+	// 取消后它们会在几秒内退出并释放锁。
+	if e.LongTaskRunning() {
+		e.sess.logf("[engine] 连接优先：正在跑的刷新/测速已请求停止，等它释放内核…")
+		e.CancelLongTask()
+	}
+	// 240 秒硬上限。缓存命中时通常十几秒。不靠掐预算防卡死，靠 Kotlin 侧
+	// 每 10 秒的进度日志与「点断开随时取消」。
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
 	defer cancel()
+	// 让 StopSubExit（断开、换 tun、新一轮启动）能立刻中断这次阻塞调用。
+	// 用代数标记：旧一轮收尾时不能把新一轮刚注册的 cancel 清掉。
+	startGen := e.subExitStartGen.Add(1)
+	e.mu.Lock()
+	e.subExitCancel = cancel
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		if e.subExitStartGen.Load() == startGen {
+			e.subExitCancel = nil
+		}
+		e.mu.Unlock()
+	}()
 	// 内核自己的日志接到 UI：tun 起不来、节点连不上都不返回 error，只能靠日志。
 	subout.SetLogf(func(s string) { e.sess.logf("%s", s) })
-	err := wb.StartSubExit(ctx, proto, tunFD, country, customURL, iface,
+	err := wb.StartSubMode(ctx, tunFD, iface, selected, egress,
 		func(s string) { e.sess.logf("[subout] %s", s) })
 	if err != nil {
-		return "订阅出口失败：" + err.Error()
+		return "订阅模式失败：" + err.Error()
 	}
-	return "订阅出口已启动"
+	return "订阅模式已启动"
+}
+
+// SubNodeList 返回当前订阅里可手选的节点列表（JSON 数组：
+// [{"name":"日本01","bps":123456}, ...]，bps>0 表示测过真实下载速度）。
+// 数据来自最近一次 PrepareSubNodes；没准备过返回空数组。
+func (e *Engine) SubNodeList() string {
+	wb := e.warpBackendOf()
+	if wb == nil {
+		return "[]"
+	}
+	return wb.subNodeListJSON()
+}
+
+// TestSubNodeDelays 对当前订阅里的**全部节点**做一次并发延迟测试（mihomo 的
+// /group/{group}/delay 一次下发所有名字，由内核并发探测，与 Clash 客户端一致）。
+//
+// 不连接也能测：起一个 TUNFD=0 的临时内核（绑物理网卡直连节点）。若还没
+// PrepareSubNodes，会先直连拉一次订阅。BLOCKING：UI 放后台线程。
+//
+// 返回 JSON 数组 [{"name":"日本01","delayMs":123,"ok":true}, ...]；
+// ok=false 表示测过但超时/失败（界面显示「超时」而不是空白）。
+func (e *Engine) TestSubNodeDelays(subSources, iface string) string {
+	wb := e.warpBackendOf()
+	if wb == nil {
+		return `{"ok":false,"error":"引擎未就绪"}`
+	}
+	wb.mu.Lock()
+	prepared := len(wb.subPrepared)
+	wb.mu.Unlock()
+	if prepared == 0 && strings.TrimSpace(subSources) == "" {
+		return `{"ok":false,"error":"还没有订阅：先在「模式 → 订阅管理」里添加订阅"}`
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	subout.SetLogf(func(s string) { e.sess.logf("%s", s) })
+	res, err := wb.testSubNodeDelays(ctx, subSources, iface,
+		func(s string) { e.sess.logf("[subout] %s", s) })
+	if err != nil {
+		b, _ := json.Marshal(map[string]any{"ok": false, "error": err.Error()})
+		return string(b)
+	}
+	b, _ := json.Marshal(map[string]any{"ok": true, "nodes": res})
+	return string(b)
 }
 
 // StopSubExit 关闭订阅出口。
 func (e *Engine) StopSubExit() {
+	// 先让正在跑的 StartSubExit 失效并取消：它在 gomobile 里是阻塞调用，
+	// 不取消会继续 subout.Start()，与断开/新一轮抢同一个 tun。
+	e.subExitStartGen.Add(1)
+	e.mu.Lock()
+	cancel := e.subExitCancel
+	e.subExitCancel = nil
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if wb := e.warpBackendOf(); wb != nil {
 		wb.StopSubExit()
 	}
@@ -530,31 +814,174 @@ func (e *Engine) StopSubExit() {
 // 订阅出口要建 WARP 上游 + 拉订阅（十几秒），这段时间首页必须显示「连接中」——
 // 否则点完按钮一直停在「未连接」，用户以为按钮没反应。
 func (e *Engine) MarkSubExitConnecting() {
+	e.subExitGen.Add(1) // 上一轮的出口查询结果作废
+	e.sess.clearExitInfo()
+	e.sess.clearNeedsRecover()
 	switch e.sess.snapshot().State {
 	case StateIdle, StateError:
-		_ = e.sess.transition(StateConnecting, nil)
+		// Proto 必须标成 sub：closeTun() 每次都调 MarkSubExitStopped，只有
+		// Proto=="sub" 才是订阅出口自己的会话（见那边的守卫）。
+		_ = e.sess.transition(StateConnecting, func(s *Snapshot) {
+			s.Proto, s.Endpoint, s.Message = "sub", "订阅出口", "订阅出口连接中…"
+			s.ExitIP, s.Country, s.SinceMS = "", "", 0
+		})
 	}
 }
 
-// MarkSubExitConnected 把会话状态置成「已连接」。
+// MarkSubExitConnected 把会话状态置成「已连接」，并立刻开始查真实出口信息。
 //
-// 订阅出口不经过 Connect（数据面由 mihomo 接管），如果不显式转状态，首页会一直
-// 停在「未连接」—— 用户看到的就是「点了按钮没反应，只有日志在动」。
+// 订阅出口不经过 Connect（数据面由 mihomo 接管），以前这里只写了空 ExitIP +
+// 用户选的国家：首页就永远显示「获取中…」，而 Country 还只是设置值不是实测属地。
+// 现在连上后经内核 mixed-port 真查一次出口 IP / 属地 / 运营商 / 线路类型。
 func (e *Engine) MarkSubExitConnected(country string) {
 	switch e.sess.snapshot().State {
 	case StateIdle, StateError:
 		_ = e.sess.transition(StateConnecting, nil)
 	}
-	_ = e.sess.transition(StateConnected, nil)
-	e.sess.setExit("sub", "订阅出口", "", country)
+	if err := e.sess.transition(StateConnected, func(s *Snapshot) {
+		s.Proto, s.Endpoint, s.Message = "sub", "订阅出口", "已连接"
+		s.ExitIP = ""
+		s.Country = country
+		s.Egress = "sub"
+		s.SinceMS = time.Now().UnixMilli()
+		s.ExitOrg, s.ExitType, s.ExitColo = "", "", ""
+		s.ExitInfoState = "pending"
+	}); err != nil {
+		// 已经 connected（例如重连时重复调用）：不重复写状态，只把信息标成查询中。
+		e.sess.setExitInfoState("pending")
+	}
+	// 订阅出口不走 Engine.Connect，所以以前采样器从来没启动：首页速率/延迟恒 0，
+	// needRecover 也永远不会置位（节点死了不会自动重连）。这里补上：
+	//   · 延迟：ProbeLatency 走系统 tun → mihomo → 节点，是真实链路；
+	//   · 速率：dataCounters 改问内核 /connections；
+	//   · 健康守护：连续探测失败且无流量 → needRecover → 看门狗重连。
+	e.stopStats() // 先收掉上一轮可能残留的采样器
+	e.startStats()
+	e.refreshSubExitInfo()
+}
+
+// fetchExitMeta 只补出口的运营商 / 线路类型 / 边缘节点，不改 IP。
+// proxyPort 为 0 时走系统栈（fd 模式下系统栈就是当前隧道）。
+//
+// 普通连接（WARP / Psiphon / OpenVPN）的自己已经有 ExitIP，但没人查过机房还是
+// 家宽、运营商是谁 —— 用户要的那行「机房 · 商网」信息因此一直空着。
+func (e *Engine) fetchExitMeta(proxyPort int) {
+	info, err := subout.FetchEgressInfo(proxyPort, 8*time.Second)
+	if err != nil {
+		e.sess.logf("[engine] 出口附加信息查询失败（不影响连接）：%v", err)
+		return
+	}
+	if e.sess.snapshot().State != StateConnected {
+		return
+	}
+	e.sess.setExitMeta(info.Org, info.Kind, info.Colo)
+	if info.Org != "" || info.Kind != "" {
+		e.sess.logf("[engine] 出口信息：%s · %s · %s", info.Org, info.Kind, info.Colo)
+	}
+}
+
+// RefreshSubExitInfo retries the exit information probe. It is a no-op unless
+// the subscription exit is connected.
+//
+// Keep the doc comment ASCII: gomobile copies it into generated Java sources.
+func (e *Engine) RefreshSubExitInfo() {
+	if e.sess.snapshot().State != StateConnected {
+		return
+	}
+	e.sess.setExitInfoState("pending")
+	e.refreshSubExitInfo()
+}
+
+// refreshSubExitInfo 查一次订阅模式的出口信息并写回快照。
+//
+// 两种模式两条路：
+//   - 订阅 + 赛风/OpenVPN：出口是出口隧道，直接用它在隧道内实测的 SubEgressInfo
+//     （经 mixed-port 查只会拿到前置订阅节点的 IP，真机显示成 Cloudflare WARP SG）；
+//   - 纯订阅节点：经内核 mixed-port 查，失败重试 3 次（2s / 4s 间隔），三次都不行
+//     就把状态标成 failed，让首页显示「获取失败」而不是一直转圈。
+func (e *Engine) refreshSubExitInfo() {
+	wb := e.warpBackendOf()
+	if wb == nil {
+		e.sess.setExitInfoState("failed")
+		return
+	}
+	// 订阅模式 + 赛风 / OpenVPN：出口是**出口隧道**，不是前置订阅节点。
+	//
+	// 以前统一经 mixed-port 查，而那条路走的是前置节点 —— 真机日志里首页显示
+	// 104.28.156.124 (SG) · Cloudflare WARP（前置节点的出口），而 OpenVPN 的真实
+	// 出口是 112.150.223.49 (KR)。用户看到 WARP 就以为「订阅模式还在拿 WARP 做前置」。
+	// 出口会话自己已经在隧道内验证过出口，直接用它的结果。
+	if ip, cc := wb.SubEgressInfo(); ip != "" {
+		e.subExitGen.Add(1)
+		e.sess.setExitInfo(ip, cc, "", "", "", "ok")
+		e.sess.logf("[subout] 出口信息：%s (%s)（出口隧道实测，不是前置节点）", ip, cc)
+		return
+	}
+	port := wb.subExitMixedPort()
+	if port <= 0 {
+		e.sess.logf("[subout] 出口信息：内核 mixed-port 不可用，暂时查不到出口")
+		e.sess.setExitInfoState("failed")
+		return
+	}
+	gen := e.subExitGen.Add(1)
+	e.sess.logf("[subout] 出口信息：经订阅节点查询 IP / 属地 / 运营商…")
+	go func() {
+		var lastErr error
+		for i := 0; i < 3; i++ {
+			if gen != e.subExitGen.Load() || e.sess.snapshot().State != StateConnected {
+				return
+			}
+			info, err := subout.FetchEgressInfo(port, 8*time.Second)
+			if err == nil && info.IP != "" {
+				if gen != e.subExitGen.Load() || e.sess.snapshot().State != StateConnected {
+					return
+				}
+				e.sess.setExitInfo(info.IP, info.Country, info.Org, info.Kind, info.Colo, "ok")
+				e.sess.logf("[subout] 出口信息：%s (%s) · %s · %s · %s",
+					info.IP, info.Country, info.Org, info.Kind, info.Colo)
+				return
+			}
+			lastErr = err
+			if i < 2 {
+				time.Sleep(time.Duration(i+1) * 2 * time.Second)
+			}
+		}
+		if gen != e.subExitGen.Load() || e.sess.snapshot().State != StateConnected {
+			return
+		}
+		e.sess.setExitInfoState("failed")
+		e.sess.logf("[subout] 出口信息获取失败：%v（首页可点「重新获取」重试）", lastErr)
+	}()
 }
 
 // MarkSubExitStopped 把会话状态收回 idle（关闭订阅出口 / 启动失败时调用）。
+//
+// 重要：Kotlin 的 closeTun() **每次换 tun 都会调这里**（普通连接、Psiphon、
+// OpenVPN 建立新 tun 前都要先关旧的）。那些会话的 Proto 是 awg/wg/…，不是 sub，
+// 绝不能把它们的 connecting 打回 idle —— 否则 Connect 的结果到达时会被状态守卫
+// 判定为「会话已结束」而丢弃。0.2.63 真机日志正是这样：
+//
+//	[vpn] 系统 VPN 已启用（tun fd=223）
+//	[session] connecting -> stopping / stopping -> idle
+//	[engine] 连接结果到达时会话已结束，丢弃结果
+//
+// 表现为「赛风/OpenVPN 明明建好了系统 VPN，却报连接失败」。
 func (e *Engine) MarkSubExitStopped() {
-	switch e.sess.snapshot().State {
+	snap := e.sess.snapshot()
+	if snap.Proto != "sub" {
+		// 非订阅出口：closeTun 只是换 fd，不动会话状态。
+		return
+	}
+	e.subExitGen.Add(1) // 作废旧查询，别把旧 IP 写回新会话
+	e.stopStats()       // 订阅出口的采样器随会话一起停
+	e.sess.clearExitInfo()
+	switch snap.State {
 	case StateConnected, StateConnecting, StateError:
 		_ = e.sess.transition(StateStopping, nil)
-		_ = e.sess.transition(StateIdle, nil)
+		_ = e.sess.transition(StateIdle, func(s *Snapshot) {
+			s.Message = "未连接"
+			s.ExitIP, s.Country, s.SinceMS, s.Proto, s.Endpoint, s.Egress = "", "", 0, "", "", ""
+		})
 	}
 }
 
@@ -736,6 +1163,22 @@ func (e *Engine) dataCounters() (uint64, uint64) {
 	backend := e.backend
 	e.mu.Unlock()
 	if wb, ok := backend.(*warpBackend); ok {
+		// 订阅出口的数据面在 mihomo 里（它直接读写 tun fd），引擎 Session 的
+		// 计数器恒为 0。先问内核的 /connections，有数就用它 —— 否则首页的
+		// 上下行速率永远是 0 B/s，健康守护也判断不了「数据是否在流动」。
+		// 必须限定会话是订阅出口：缓存定时刷新也会起一个临时内核，普通连接
+		// 时读它的 /connections 会把首页速率写成刷新任务的流量。
+		//
+		// **出口叠加（赛风 / OpenVPN）时不能走这条路**：那时 mihomo 只是前置
+		// SOCKS，/connections 记的是「出口 → 前置」这段加密隧道，既不是手机上
+		// 真实的上下行，也会在出口已经断流时继续有数字 —— 拿它当读数比显示 0
+		// 更糟：界面看着正常、看门狗也以为数据在流动。这种会话的计数由
+		// Session.Counters() 从 tun 网卡统计里读（见 warp/tunstat.go）。
+		if e.sess.snapshot().Egress == "sub" && wb.SubEgressKind() == "" {
+			if tx, rx := wb.SubExitTraffic(); tx > 0 || rx > 0 {
+				return tx, rx
+			}
+		}
 		return wb.Counters()
 	}
 	return 0, 0
@@ -760,7 +1203,17 @@ func (e *Engine) startStats() {
 	// never enters the tunnel and we would be measuring the phone's own uplink
 	// while labelling it "connection latency".
 	throughVPN := e.tunFD > 0
+	// 还有第二个必要条件：本进程的 socket 要真的被系统路由进 tun。
+	//
+	// 订阅模式（进程内 mihomo 必须直连节点）会把自身包名排除出 VPN，此时
+	// ProbeLatency 走的是物理网卡 —— 墙内直连 1.1.1.1 必超时，连续 5 次后
+	// 就会把一条**正常**的隧道标成「出口已不可达」，看门狗随即断开重连。
+	// 判据放在 warp 包里（源地址 == tun 本机地址），不用猜设置。
+	hostProbe := throughVPN && warp.HostStackProbeInTunnel()
 	e.mu.Unlock()
+	if throughVPN && !hostProbe {
+		e.sess.logf("[engine] 本进程的 socket 不进隧道（排除自身/分流未覆盖）：延迟探测不参与健康判断，只用隧道流量")
+	}
 
 	// 探测参数。判「出口不可达」必须慢、且必须有旁证，否则会把「刚连上还在
 	// 预热」「探测包被丢」写成断线 —— 现场就是这样：连上 6s 就报不可达，而
@@ -786,6 +1239,15 @@ func (e *Engine) startStats() {
 		// 免得日志被刷屏）。
 		var probeFails int
 		var probeWarned bool
+		// 采样器只属于「已连接」会话。历史上有过取消竞态留下的野采样器
+		//（Disconnect 早已 stopStats，它却刚被 startStats 拉起，没人再关），
+		// 会一直误报 needRecover。连续几轮发现会话不在 connected 就自行退出。
+		var idleTicks int
+		// 订阅出口的真实延迟来自 mihomo 的 /delay（经节点请求），节流到 5 秒一次。
+		var lastDelayAt time.Time
+		var lastDelay int64
+		// 数据面通道失败只写一次日志（每 2 秒写一遍会刷屏，而这是确定状态）。
+		var dataPlaneWarned bool
 		for {
 			select {
 			case <-stop:
@@ -795,6 +1257,20 @@ func (e *Engine) startStats() {
 				return
 			case <-ticker.C:
 			}
+			if e.sess.snapshot().State != StateConnected {
+				idleTicks++
+				if idleTicks >= 3 {
+					e.mu.Lock()
+					if e.statsStop == stop {
+						e.statsStop = nil
+					}
+					e.mu.Unlock()
+					e.sess.setStats(0, 0, 0, 0, 0)
+					return
+				}
+				continue
+			}
+			idleTicks = 0
 			tx, rx := e.dataCounters()
 			now := time.Now()
 			var up, down int64
@@ -808,8 +1284,54 @@ func (e *Engine) startStats() {
 			flowed := (tx-lastTx)+(rx-lastRx) > probeFlowSlack
 			lastTx, lastRx, lastAt = tx, rx, now
 
-			if throughVPN && now.Sub(started) >= probeGrace {
-				if ms, ok := warp.ProbeLatency(context.Background(), probeTimeout); ok {
+			// **数据面通道确定失败时立刻请求重连**，不等探测连败。
+			//
+			// 2026-11-28 真机：赛风出口显示已连接、出口 IP 也对，但用户打开网页
+			// 时 tunnel-core 拨 tun@psiphon.ca 那条通道失败（日志
+			// `dial packet tunnel channel failed: ...#678: EOF`），之后
+			// getChannel() 永久阻塞 —— 国内外全打不开，上下行 0。
+			//
+			// 这条通道是懒触发的，所以失败回执一定出现在「已连接之后」，连接阶段
+			// 抓不到（见 warp/psiphon.go 的 waitDataPlane）。这里拿到回执就是
+			// **确定坏了**，没必要再等 probeFailLimit 次探测（那要三十多秒，用户
+			// 早就以为卡死了）。让看门狗换前置重连才是唯一出路：tunnel-core 自己
+			// 不会重试这条通道。
+			if e.sess.snapshot().State == StateConnected {
+				backend := e.backend
+				if wb, ok := backend.(*warpBackend); ok {
+					if reason := wb.DataPlaneFailReason(); reason != "" {
+						if !dataPlaneWarned {
+							dataPlaneWarned = true
+							e.sess.logf("[engine] 出口数据面通道建立失败：%s", reason)
+							e.sess.logf("[engine] 隧道和 SOCKS 都在、但 tun 上的包没有承载通道 —— " +
+								"这就是「已连接、上下行 0、网页全打不开」，请求换出口重连")
+						}
+						e.sess.markNeedsRecover()
+					}
+				}
+			}
+
+			if hostProbe && now.Sub(started) >= probeGrace {
+				var ms int64
+				var ok bool
+				// 订阅出口下本地 TCP 探针会在 mihomo 上得到 1-2ms 的假延迟（真机
+				// 日志首页显示 1/2），改问内核的真实节点延迟。
+				// 必须同时确认会话是订阅出口：缓存定时刷新也会起临时内核。
+				if subout.Running() && e.sess.snapshot().Egress == "sub" {
+					if now.Sub(lastDelayAt) >= 5*time.Second {
+						lastDelayAt = now
+						lastDelay = 0
+						if wb := e.warpBackendOf(); wb != nil {
+							if d, dok := wb.SubExitDelay(); dok {
+								lastDelay = d
+							}
+						}
+					}
+					ms, ok = lastDelay, lastDelay > 0
+				} else {
+					ms, ok = warp.ProbeLatency(context.Background(), probeTimeout)
+				}
+				if ok {
 					latency = ms
 					probeFails = 0
 					if probeWarned {
@@ -864,7 +1386,15 @@ func (e *Engine) stopStats() {
 // parameter or return types" into the generated Java and binds nothing), so a
 // bound Status() Snapshot would simply not exist on the Kotlin side. Kotlin
 // parses this with the platform's org.json - no extra dependency.
-func (e *Engine) StatusJSON() string {
+func (e *Engine) StatusJSON() (out string) {
+	// 返回类型是 string，没有 error 可用：panic 时回一个合法的 JSON，
+	// 界面按「异常」显示，进程活着（比整页闪退好得多）。
+	defer func() {
+		if r := recover(); r != nil {
+			e.sess.logf("[engine] StatusJSON 内部错误（已拦住）: %v\n%s", r, debug.Stack())
+			out = `{"state":"error","message":"snapshot panic"}`
+		}
+	}()
 	snap := e.sess.snapshot()
 	// 本地 SOCKS 的真实监听地址（连接后才有，端口可能是内核临时给的）。
 	// 界面靠它显示「正在监听 x.x.x.x:port」，也是局域网共享唯一的可信来源 ——
@@ -885,7 +1415,29 @@ func (e *Engine) StatusJSON() string {
 func (e *Engine) status() Snapshot { return e.sess.snapshot() }
 
 // Logs returns the in-memory log ring as one string, for the log screen.
-func (e *Engine) Logs() string { return e.sess.logs() }
+func (e *Engine) Logs() (out string) {
+	defer func() {
+		if r := recover(); r != nil {
+			e.sess.logf("[engine] Logs 内部错误（已拦住）: %v", r)
+			out = ""
+		}
+	}()
+	return e.sess.logs()
+}
+
+// guardPanicErr 把 panic 转成 error，绝不让它穿过 JNI。
+//
+// 为什么必须做（审计 §4.2 A）：gobind 生成的 Java 方法直接在调用线程上跑 Go 代码，
+// Go 的 panic 不会变成 Java 异常 —— 它一路穿过 JNI，进程直接 abort。用户看到的就是
+// 「点一下就闪退」，而 crash.log 里只有一条 SIGABRT，没有可读的 Java 栈。
+func (e *Engine) guardPanicErr(where string, err *error) {
+	if r := recover(); r != nil {
+		e.sess.logf("[engine] %s 内部错误（已拦住，没让它穿过 JNI）: %v\n%s", where, r, debug.Stack())
+		if err != nil {
+			*err = fmt.Errorf("%s 内部错误：%v", where, r)
+		}
+	}
+}
 
 // Connect starts a tunnel and returns immediately: Android's UI thread must not
 // block, and a connect can take tens of seconds. Progress arrives through
@@ -900,7 +1452,8 @@ func (e *Engine) Logs() string { return e.sess.logs() }
 // fields as accessors on a generated class but refuses a struct in a method
 // signature ("skipped method Engine_.Connect with unsupported parameter or
 // return types"), which surfaced as "Unresolved reference 'connect'" in Kotlin.
-func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) error {
+func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) (err error) {
+	defer e.guardPanicErr("Connect", &err)
 	req := Request{Proto: proto, Endpoint: endpoint, Psiphon: psiphon, IPv6: ipv6, MTU: mtu}
 
 	// 这是「看门狗判定死亡后自动重连」的那一轮：把刚死掉的端点从「下次优先」缓存
@@ -924,9 +1477,10 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) er
 	if err := e.sess.transition(StateConnecting, func(s *Snapshot) {
 		s.Proto, s.Endpoint, s.Message = req.Proto, req.Endpoint, "连接中…"
 		s.ExitIP, s.Country, s.SinceMS = "", "", 0
-		// 上一次会话若是 Psiphon/OpenVPN，不在这里清掉的话，新会话握手期间
-		// 首页会继续显示「最终出口：OpenVPN」——那是上一轮的结论。
+		// 上一次会话若是 Psiphon/OpenVPN/订阅出口，不在这里清掉的话，新会话
+		// 握手期间首页会继续显示上一轮的结论。
 		s.Egress = ""
+		s.ExitOrg, s.ExitType, s.ExitColo, s.ExitInfoState = "", "", "", ""
 	}); err != nil {
 		return err
 	}
@@ -940,13 +1494,24 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) er
 
 	go func() {
 		defer cancel()
+		// 这条 goroutine 里 panic = 整个进程 abort（Go 的 panic 无法被 Kotlin 捕获，
+		// 只能表现为闪退）。连接路径是最容易踩到「空指针 / 类型断言」的地方，
+		// 所以兜住它：失败就干净地转成 error 状态，用户还能重试、日志里也有栈。
+		defer func() {
+			if r := recover(); r != nil {
+				e.sess.logf("[engine] 连接内部错误（已拦住）: %v\n%s", r, debug.Stack())
+				_ = backend.Close()
+				_ = e.sess.transition(StateError, func(s *Snapshot) {
+					s.Message = fmt.Sprintf("内部错误：%v", r)
+				})
+			}
+		}()
 		e.sess.logf("[engine] Connect proto=%s endpoint=%s psiphon=%v", req.Proto, req.Endpoint, req.Psiphon)
 		res, err := backend.Connect(ctx, req, func(msg string) { e.sess.logf("[tunnel] %s", msg) })
-		cancelled := ctx.Err() != nil
 
 		if err != nil {
 			// A cancelled connect is an expected outcome, not a failure.
-			if cancelled {
+			if ctx.Err() != nil {
 				e.sess.logf("[engine] 连接已取消")
 				_ = e.sess.transition(StateStopping, func(s *Snapshot) { s.Message = "正在取消…" })
 				_ = e.sess.transition(StateIdle, func(s *Snapshot) { s.Message = "未连接" })
@@ -957,23 +1522,32 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) er
 			return
 		}
 
-		if cancelled {
-			// The cancel raced a connect that had already committed: undo it
-			// rather than leaving a tunnel the user asked to abandon.
-			e.sess.logf("[engine] 取消请求已到，正在回收刚建立的隧道")
+		// cancelled 以前是「Connect 返回瞬间采样的一个布尔值」，取消若发生在采样之后
+		// 就会漏判：Disconnect 已经把状态经 stopping 收成 idle，这里却照样 setExit +
+		// startStats + 打印「已连接」，制造一个没人停的看门狗采样器（真机日志里
+		// `状态 idle 不能转到 connected` 与 `已连接，出口 …` 相邻出现）。
+		// 现在实时查 ctx 与状态机，任何一步不对就丢弃这次结果。
+		if ctx.Err() != nil || e.sess.snapshot().State != StateConnecting {
+			e.sess.logf("[engine] 连接结果到达时会话已结束，丢弃结果并回收隧道（不再标记已连接）")
 			_ = backend.Close()
-			_ = e.sess.transition(StateStopping, func(s *Snapshot) { s.Message = "正在取消…" })
-			_ = e.sess.transition(StateIdle, func(s *Snapshot) { s.Message = "未连接" })
 			return
 		}
 
 		e.sess.setExit(req.Proto, res.Endpoint, res.ExitIP, res.Country)
 		e.sess.setEgress(res.Egress)
 		if err := e.sess.transition(StateConnected, nil); err != nil {
-			e.sess.logf("[engine] %v", err)
+			// 状态机拒绝就必须整条作废：绝不继续 startStats / 报已连接。
+			e.sess.logf("[engine] %v；本次连接结果作废", err)
+			e.sess.clearExit()
+			_ = backend.Close()
+			return
 		}
 		e.startStats()
+		// 普通连接也补一份运营商/线路类型：首页只在拿到 org/type 时显示那一行。
+		// IP/属地仍以隧道自己的 /meta 探测为准，这里不覆盖。
+		e.sess.setExitInfo(res.ExitIP, res.Country, "", "", "", "ok")
 		e.sess.logf("[engine] 已连接，出口 %s (%s)", res.ExitIP, res.Country)
+		go e.fetchExitMeta(0)
 		// 大陆路由表只给「绕过大陆」用，且缓存过期才拉。必须放在**连上之后**：
 		// fd 模式下这个请求会被系统路由进 tun，也就是「用当前隧道拉」——
 		// 被墙的网络里这是唯一能拿到数据源的路径（见 cnroutes.go）。
@@ -990,7 +1564,13 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) er
 
 // Disconnect tears the tunnel down. Safe to call in any state: from idle it is
 // a no-op, from connecting it cancels the attempt.
-func (e *Engine) Disconnect() error {
+func (e *Engine) Disconnect() (err error) {
+	defer e.guardPanicErr("Disconnect", &err)
+	// 断开就把「待重连」和出口附加信息一起清掉：needRecover 是粘滞标记，
+	// 不清的话看门狗每 5 秒都会再重连一次（真机日志里 3 次重连叠在一起）。
+	e.sess.clearNeedsRecover()
+	e.sess.clearExitInfo()
+	e.subExitGen.Add(1)
 	snap := e.sess.snapshot()
 	if snap.State == StateIdle {
 		return nil
@@ -1019,7 +1599,7 @@ func (e *Engine) Disconnect() error {
 			return err
 		}
 	}
-	err := e.sess.transition(StateIdle, func(s *Snapshot) {
+	err = e.sess.transition(StateIdle, func(s *Snapshot) {
 		s.Message = "未连接"
 		s.ExitIP, s.Country, s.SinceMS, s.Proto, s.Endpoint = "", "", 0, "", ""
 	})

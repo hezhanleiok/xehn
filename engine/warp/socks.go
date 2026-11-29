@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 	"time"
 
 	netstack "github.com/xhwarp/android-engine/warp/netstackx"
@@ -20,6 +21,25 @@ const (
 	defaultSocksPort   = 1080
 	socksTestingNote   = "For testing purposes ONLY."
 )
+
+// dialViaSOCKS 经一个本地 SOCKS5（订阅模式的 mihomo mixed-port）拨 TCP 地址。
+// 失败时把「节点不通」的原始错误原样带回 —— 订阅节点掉线是最常见的失败，
+// 包一层只会让用户看不出原因。
+func dialViaSOCKS(ctx context.Context, socksAddr, addr string, timeout time.Duration) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	d, err := proxy.SOCKS5("tcp", socksAddr, nil, &net.Dialer{Timeout: timeout})
+	if err != nil {
+		return nil, err
+	}
+	if cd, ok := d.(proxy.ContextDialer); ok {
+		dctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return cd.DialContext(dctx, "tcp", addr)
+	}
+	return d.Dial("tcp", addr)
+}
 
 func fetchExit(ctx context.Context, tn tunnel, timeout time.Duration) (metaResult, bool) {
 	body, ok := tn.stack().fetch(ctx, timeout)
@@ -155,9 +175,17 @@ func pipeBoth(a, b net.Conn) {
 	copyStream(a, b)
 }
 
+var socksCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 256<<10)
+		return &b
+	},
+}
+
 func copyStream(dst, src net.Conn) {
-	buf := make([]byte, 128<<10)
-	_, _ = io.CopyBuffer(dst, src, buf)
+	bp := socksCopyBufPool.Get().(*[]byte)
+	defer socksCopyBufPool.Put(bp)
+	_, _ = io.CopyBuffer(dst, src, *bp)
 }
 
 // dialDirect 用本机网络（不进隧道）连目标并把两条连接对接起来。

@@ -10,6 +10,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ModalDrawerSheet
@@ -30,6 +37,7 @@ import com.xiaohe.vpn.ui.HomeScreen
 import com.xiaohe.vpn.ui.LanShareScreen
 import com.xiaohe.vpn.ui.LicenseScreen
 import com.xiaohe.vpn.ui.MenuDrawer
+import com.xiaohe.vpn.ui.ModeScreen
 import com.xiaohe.vpn.ui.Page
 import com.xiaohe.vpn.ui.PrivacyScreen
 import com.xiaohe.vpn.ui.SettingsScreen
@@ -136,6 +144,7 @@ class MainActivity : ComponentActivity() {
                     pickingApps -> pickingApps = false
                     // 抽屉开着时先收抽屉：用的是 3/4 浮层，退回到「刚才那页」才对。
                     drawer.isOpen -> scope.launch { drawer.close() }
+                    current == Page.LanShare -> current = Page.Settings
                     else -> current = null
                 }
             }
@@ -216,54 +225,94 @@ class MainActivity : ComponentActivity() {
         onAppsSaved: (Set<String>) -> Unit,
     ) {
         val back = { onNavigate(null) }
-        if (pickingApps) {
-            AppPickerScreen(
-                initial = parsePackageList(settings.splitApps),
-                onApply = onAppsSaved,
-                onBack = onClosePicker,
-            )
-            return
+        val routeKey = when {
+            pickingApps -> "picker"
+            current == null -> "home"
+            else -> current.name
         }
-        when (current) {
-            null -> HomeScreen(
-                state = state,
-                settings = settings,
-                onToggle = onToggle,
-                onProtoChange = { p ->
-                    onSettingsChange(settings.copy(proto = p))
-                    // 已连接/连接中时换协议 = 热切换：不退出服务、不用先点断开。
-                    if (state.isConnected || state.isBusy) {
-                        startVpnService(
-                            WarpVpnService.ACTION_SWITCH_PROTO,
-                            settings.copy(proto = p),
-                        )
-                    }
-                },
-                onOpenMenu = onOpenMenu,
-                onToggleTheme = onToggleTheme,
-            )
+        fun routeDepth(key: String): Int = when (key) {
+            "home" -> 0
+            "LanShare", "picker" -> 2
+            else -> 1
+        }
 
-            Page.Settings -> SettingsScreen(
-                state = state,
-                settings = settings,
-                onChange = onSettingsChange,
-                onClearLogs = { EngineBridge.clearLogs() },
-                onPickApps = onPickApps,
-                onOpenLanShare = { onNavigate(Page.LanShare) },
-                onBack = back,
-            )
+        AnimatedContent(
+            targetState = routeKey,
+            transitionSpec = {
+                val forward = routeDepth(targetState) >= routeDepth(initialState)
+                if (forward) {
+                    (slideInHorizontally(tween(260)) { it / 5 } + fadeIn(tween(220)))
+                        .togetherWith(slideOutHorizontally(tween(240)) { -it / 8 } + fadeOut(tween(180)))
+                } else {
+                    (slideInHorizontally(tween(260)) { -it / 6 } + fadeIn(tween(220)))
+                        .togetherWith(slideOutHorizontally(tween(240)) { it / 4 } + fadeOut(tween(180)))
+                }
+            },
+            label = "appPageTransition",
+        ) { target ->
+            when (target) {
+                "picker" -> AppPickerScreen(
+                    initial = parsePackageList(settings.splitApps),
+                    lang = settings.lang,
+                    onApply = onAppsSaved,
+                    onBack = onClosePicker,
+                )
 
-            Page.LanShare -> LanShareScreen(
-                settings = settings,
-                state = state,
-                onChange = onSettingsChange,
-                onBack = back,
-            )
+                "home" -> HomeScreen(
+                    state = state,
+                    settings = settings,
+                    onToggle = onToggle,
+                    onProtoChange = { p ->
+                        onSettingsChange(settings.copy(proto = p))
+                        // 已连接/连接中时换协议 = 热切换：不退出服务、不用先点断开。
+                        if (state.isConnected || state.isBusy) {
+                            startVpnService(
+                                WarpVpnService.ACTION_SWITCH_PROTO,
+                                settings.copy(proto = p),
+                            )
+                        }
+                    },
+                    onNodeChange = { node, auto ->
+                        val next = settings.copy(subNodeAuto = auto, subSelectedNode = node)
+                        onSettingsChange(next)
+                        // 订阅模式下换节点 = 重连（节点在启动时就烘进 mihomo 配置了）。
+                        if (state.isConnected || state.isBusy) {
+                            startVpnService(WarpVpnService.ACTION_SWITCH_PROTO, next)
+                        }
+                    },
+                    onOpenMenu = onOpenMenu,
+                    onToggleTheme = onToggleTheme,
+                )
 
-            Page.About -> AboutScreen(state = state, onBack = back)
-            Page.Privacy -> PrivacyScreen(onBack = back)
-            Page.License -> LicenseScreen(onBack = back)
-            Page.Update -> UpdateScreen(state = state, onBack = back)
+                Page.Mode.name -> ModeScreen(
+                    settings = settings,
+                    onChange = onSettingsChange,
+                    onBack = back,
+                )
+
+                Page.Settings.name -> SettingsScreen(
+                    state = state,
+                    settings = settings,
+                    onChange = onSettingsChange,
+                    onClearLogs = { EngineBridge.clearLogs() },
+                    onPickApps = onPickApps,
+                    onOpenLanShare = { onNavigate(Page.LanShare) },
+                    onOpenMode = { onNavigate(Page.Mode) },
+                    onBack = back,
+                )
+
+                Page.LanShare.name -> LanShareScreen(
+                    settings = settings,
+                    state = state,
+                    onChange = onSettingsChange,
+                    onBack = { onNavigate(Page.Settings) },
+                )
+
+                Page.About.name -> AboutScreen(state = state, lang = settings.lang, onBack = back)
+                Page.Privacy.name -> PrivacyScreen(lang = settings.lang, onBack = back)
+                Page.License.name -> LicenseScreen(lang = settings.lang, onBack = back)
+                Page.Update.name -> UpdateScreen(state = state, lang = settings.lang, onBack = back)
+            }
         }
     }
 

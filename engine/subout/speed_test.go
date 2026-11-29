@@ -1,6 +1,11 @@
 package subout
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"testing"
+)
 
 // TestRankCacheRoundTrip 验证测速缓存能存能读，并且真的改变了节点顺序。
 //
@@ -52,5 +57,38 @@ func TestSortByRankIgnoresBadOrder(t *testing.T) {
 	sorted := SortByRank(nodes, ranked)
 	if sorted[0]["name"] != "b" {
 		t.Fatalf("没按速度重排，第一名是 %v", sorted[0]["name"])
+	}
+}
+
+// CloseAllConnections 打到正确的路由上。
+//
+// 这条是「切完节点必须清理旧连接」的落地校验：mihomo 的 select 组只影响新建
+// 连接，旧 TCP 还挂在被换掉的节点上（真机表现为「换了节点还是打不开网页」）。
+// 接口写错（比如少了个 s、用了 POST）会静默失败，用户只会觉得「换节点没用」。
+func TestCloseAllConnectionsRequestsDelete(t *testing.T) {
+	var gotMethod, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	port := portOf(u.Host)
+
+	if err := CloseAllConnections(port); err != nil {
+		t.Fatalf("CloseAllConnections 返回错误：%v", err)
+	}
+	if gotMethod != http.MethodDelete {
+		t.Errorf("用了 %s，mihomo 只接受 DELETE", gotMethod)
+	}
+	if gotPath != "/connections" {
+		t.Errorf("路径是 %q，want /connections", gotPath)
+	}
+}
+
+// 端口非法时不能真的发请求，也不能 panic。
+func TestCloseAllConnectionsNoPort(t *testing.T) {
+	if err := CloseAllConnections(0); err != nil {
+		t.Fatalf("端口为 0 应直接返回 nil，得到 %v", err)
 	}
 }

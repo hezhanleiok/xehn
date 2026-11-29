@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"sync"
 
 	"github.com/amnezia-vpn/amneziawg-go/tun"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -73,6 +74,19 @@ func CreateNetTUNForwarding(
 	return dev, tnet, nil
 }
 
+var fwdCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	},
+}
+
+func copyFwd(dst, src net.Conn) {
+	bp := fwdCopyBufPool.Get().(*[]byte)
+	defer fwdCopyBufPool.Put(bp)
+	_, _ = io.CopyBuffer(dst, src, *bp)
+}
+
 func forwardTCP(r *tcp.ForwarderRequest, dst string, dial func(string) (net.Conn, error)) {
 	up, err := dial(dst)
 	if err != nil {
@@ -88,10 +102,13 @@ func forwardTCP(r *tcp.ForwarderRequest, dst string, dial func(string) (net.Conn
 	}
 	r.Complete(false)
 	local := gonet.NewTCPConn(&wq, ep)
+	if nd, ok := up.(interface{ SetNoDelay(bool) error }); ok {
+		_ = nd.SetNoDelay(true)
+	}
 	defer local.Close()
 	defer up.Close()
-	go func() { _, _ = io.Copy(up, local) }()
-	_, _ = io.Copy(local, up)
+	go copyFwd(up, local)
+	copyFwd(local, up)
 }
 
 func forwardUDP(r *udp.ForwarderRequest, dst string, dial func(string) (net.PacketConn, error)) {

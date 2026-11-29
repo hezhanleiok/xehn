@@ -75,17 +75,37 @@ data class AppSettings(
     /** 固定节点的显示名（只用于日志与界面）。 */
     val openvpnNodeLabel: String = "",
     /**
-     * 订阅出口：走订阅里的节点（VLESS/Trojan/HY2…），由内嵌 mihomo 处理。
+     * **顶层连接模式**（与电脑版 `conn_mode` 同构，二选一）：
+     *  - "warp"：WARP / MASQUE 隧道作前置（可叠加赛风 / OpenVPN 出口）
+     *  - "subscription"：Clash 订阅节点作前置（可叠加赛风 / OpenVPN 出口）
      *
-     * 与 OpenVPN 出口同级：前面选 WG/AWG/MASQUE 都成立 —— 数据路径是
-     * `WARP → 本地 SOCKS 桥 → 订阅节点`，与电脑版 openvpn + dialer-proxy 同构。
-     * 与 [psiphon] / [openvpn] 互斥（都是最终出口，同时开会抢 tun）。
+     * 模式决定**前置链路**，出口（[psiphon] / [openvpn]）决定**最后一跳** ——
+     * 两者是正交的两个维度，订阅模式下出口照样可用（节点作前置，出口挂在节点
+     * 之上，与电脑版 connect_sub.go 完全一致）。
+     */
+    val connMode: String = "warp",
+    /** 订阅源列表（JSON 数组，元素 {id,name,url,group,content}）。见 SubSources.kt。 */
+    val subSources: String = "[]",
+    /** 当前选中的订阅源 ID（界面打勾 / 显示「当前订阅」；引擎仍合并全部源）。 */
+    val subActive: String = "",
+    /**
+     * 多选中的订阅源 ID（逗号分隔）。空 = 显示全部订阅的节点；
+     * 非空 = 只显示这些订阅的节点（用户要求：选中一个显示一个，选中两个显示两个）。
+     */
+    val subActiveIds: String = "",
+    /** true = 自动选延迟最好的节点；false = 固定用 [subSelectedNode]。 */
+    val subNodeAuto: Boolean = true,
+    /**
+     * （已废弃，仅迁移用）旧「订阅出口」开关。新版本一律看 [connMode]：
+     * 老用户若 subExit=true 且 connMode 没存过，加载时迁移成 "subscription"。
      */
     val subExit: Boolean = false,
-    /** 订阅出口的国家码（ISO-2，JP/US/SG…）。内置订阅按国家分片拉取。 */
+    /** （已废弃）旧「订阅出口」的国家码，仅保留字段兼容旧设置存储。 */
     val subCountry: String = "JP",
-    /** 自定义订阅地址（空 = 用内置的国家分片）。 */
+    /** （已废弃）旧的单值订阅地址；迁移到 [subSources] 里的一条。 */
     val subCustomURL: String = "",
+    /** 订阅模式里手选的节点名（[subNodeAuto]=false 时生效）。 */
+    val subSelectedNode: String = "",
     val ipv6: Boolean = false,
     val mtu: Int = 1280,
     // 默认只下发 Cloudflare：223.5.5.5 之类的国内解析器会被 leak 测试判成
@@ -128,6 +148,10 @@ data class AppSettings(
 
     val isProxyMode: Boolean get() = mode == "proxy"
 
+    /** 顶层模式是否为订阅模式（warp 之外的一律当 warp 处理）。 */
+    val isSubscription: Boolean get() = connMode == "subscription"
+
+
     fun splitAppList(): List<String> =
         splitApps.split(',', ';', ' ', '\n').map { it.trim() }.filter { it.isNotEmpty() }
 
@@ -160,6 +184,17 @@ object SettingsStore {
             subExit = p.getBoolean("subExit", d.subExit),
             subCountry = p.getString("subCountry", d.subCountry) ?: d.subCountry,
             subCustomURL = p.getString("subCustomURL", d.subCustomURL) ?: d.subCustomURL,
+            subSelectedNode = p.getString("subSelectedNode", d.subSelectedNode) ?: d.subSelectedNode,
+            connMode = p.getString("connMode", "")?.ifBlank { null }
+                ?: if (p.getBoolean("subExit", false)) "subscription" else "warp",
+            subSources = SubSources.migrate(
+                p.getString("subSources", "[]") ?: "[]",
+                p.getString("subCustomURL", "") ?: "",
+            ),
+            subActive = p.getString("subActive", d.subActive) ?: d.subActive,
+            subActiveIds = p.getString("subActiveIds", "")?.ifBlank { null }
+                ?: (p.getString("subActive", "") ?: ""),
+            subNodeAuto = p.getBoolean("subNodeAuto", d.subNodeAuto),
             mode = p.getString("mode", d.mode) ?: d.mode,
             proxyPort = p.getInt("proxyPort", d.proxyPort),
             proxyLan = p.getBoolean("proxyLan", d.proxyLan),
@@ -196,6 +231,12 @@ object SettingsStore {
             putBoolean("subExit", s.subExit)
             putString("subCountry", s.subCountry)
             putString("subCustomURL", s.subCustomURL)
+            putString("subSelectedNode", s.subSelectedNode)
+            putString("connMode", s.connMode)
+            putString("subSources", s.subSources)
+            putString("subActive", s.subActive)
+            putString("subActiveIds", s.subActiveIds)
+            putBoolean("subNodeAuto", s.subNodeAuto)
             putString("mode", s.mode)
             putInt("proxyPort", s.proxyPort)
             putBoolean("proxyLan", s.proxyLan)

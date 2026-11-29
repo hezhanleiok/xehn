@@ -13,6 +13,9 @@
         少数系统应用，选择列表会是空的。VPN 属于官方允许使用该权限的场景。
     -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <!-- 订阅导入：二维码扫描 -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <application
         android:allowBackup="true"

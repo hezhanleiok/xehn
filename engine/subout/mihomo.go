@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
 )
@@ -65,7 +66,13 @@ func Start(yamlText string) error {
 	if err != nil {
 		return fmt.Errorf("配置解析失败: %w", err)
 	}
-	executor.ApplyConfig(cfg, true)
+	// **必须用 hub.ApplyConfig，不能用 executor.ApplyConfig**（2026-11-21 真机根因）：
+	// executor 的版本注释写明 "dispatch configure to all parts **without
+	// ExternalController**" —— 它不启动 REST 控制器，于是 /proxies/{name}/delay、
+	// /group/{name}/delay 全部 connection refused。表现就是节点延迟测试
+	// 0 个响应（日志里也永远没有 `RESTful API listening` 那一行）。
+	// hub.ApplyConfig = applyRoute（route.ReCreateServer，启动 API）+ executor.ApplyConfig。
+	hub.ApplyConfig(cfg)
 	running = true
 	return nil
 }

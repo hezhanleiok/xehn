@@ -1,16 +1,26 @@
 package com.xiaohe.vpn
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import com.xiaohe.engine.Engine_
 import com.xiaohe.engine.LogSink
 import com.xiaohe.engine.Protector
 import com.xiaohe.engine.RegionProbeSink
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 进程内唯一的引擎持有者 —— 桌面版会话模型的替代品。
@@ -31,9 +41,39 @@ object EngineBridge {
      * 内存里保留多少行日志。界面只显示最近 40 行，但「复制 / 导出」拿的是这一份
      * 完整缓冲 —— 排查问题时前面那几十行往往才是关键，截断等于把证据丢了。
      */
-    private const val LOG_KEEP = 5000
+    /**
+     * 界面上保留多少行日志。
+     *
+     * 从 5000 降到 300（审计 2026-11-25 §3.2）：这**不是**为了少占内存，而是因为
+     * 每次发布都要把整个列表复制一遍，300 行是 5000 行的 1/16。界面只显示最近
+     * 40 行，300 行足够看上下文；**完整日志在文件里**（VpnLog 逐行 flush），
+     * 分享/导出走文件（见 [logsText]），一行不少。
+     */
+    private const val LOG_KEEP = 250
+
+    /**
+     * 日志行合并发布的间隔。
+     *
+     * 120ms 是「人眼看不出延迟」和「一次连接里几十行只触发一次重组」的折中：
+     * 8 次/秒的状态更新对 Compose 完全无压力，而旧实现是每行一次。
+     */
+    private const val LOG_FLUSH_MS = 120L
+    private const val LOG_REFRESH_THROTTLE_MS = 1000L
 
     private var engine: Engine_? = null
+    @Volatile
+    private var lastLogRefreshAt = 0L
+
+    /**
+     * 日志环形缓冲：**唯一**的日志真相源。
+     *
+     * 以前每次发布都做 `logs + batch` 再 `takeLast`：两次全量复制。现在写入是
+     * O(1) 的 addLast/removeFirst，发布时只 `toList()` 快照一次。
+     */
+    private val logRing = ArrayDeque<String>(LOG_KEEP + 64)
+    private val logRingLock = Any()
+    private var logFlushScheduled = false
+    private val logScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
     /** 进程级 Application Context，只给日志落盘用（不要拿它做别的事）。 */
     @Volatile
@@ -50,7 +90,15 @@ object EngineBridge {
         // 开始写 conn/session 日志，晚一步就丢掉开头（而开头往往才是关键）。
         VpnLog.file(appCtx)
         CrashGuard.install(appCtx)
+        // 上次运行留下的日志灌回环形缓冲（**在装 LogSink 之前**，否则这一瞬间
+        // 进来的行会被随后的初始化覆盖掉）。
+        seedLogs(appCtx)
         val dir = File(context.filesDir, "engine").apply { mkdirs() }
+        // 首次启动铺入随包的 Psiphon 种子数据（服务器列表 + datastore）。
+        // 没有它，赛风每次冷启动都要经 WARP 下载 ~320KB 的 remote server list，
+        // 慢上游上就是 1–2 分钟、还经常 EOF 重试 —— 电脑版一直带着这份数据，
+        // 所以它秒开。
+        seedPsiphonData(appCtx, dir)
         val e = Engine_(dir.absolutePath)
         // 不再内置 WARP 账号：每台设备首次连接时自己注册（引擎侧持缓存，
         // 14 天过期或连续失败会自动重新注册）。内置账号等于把所有装了同一个
@@ -60,8 +108,10 @@ object EngineBridge {
         // psiphon-tunnel-core 的唯一前提：SponsorId、服务器列表 URL 与签名公钥
         // 都在里面，缺了它会报「零个可用服务器」。DNS 一并给它，让它在系统 VPN
         // 已经建立的情况下仍有可用的解析器。
+        val saved = SettingsStore.load(context)
+        e.setRules(saved.rulePolicy, saved.ruleText)
         readAsset(context, "psiphon/client.config")?.let { cfg ->
-            val dns = SettingsStore.load(context).dnsList().joinToString(",")
+            val dns = saved.dnsList().joinToString(",")
             e.setPsiphonConfig(cfg, dns)
         } ?: note("[ui] 缺少 assets/psiphon/client.config，Psiphon 出口将不可用")
 
@@ -81,19 +131,21 @@ object EngineBridge {
         e.setLogSink(object : LogSink {
             override fun onLog(line: String) {
                 VpnLog.append(appCtx, line)
-                _state.value = _state.value.copy(logs = (_state.value.logs + line).takeLast(LOG_KEEP))
-                refresh(e)
+                publishLog(line)
             }
         })
         engine = e
+        // 订阅模式「已测节点缓存」的定时自动更新：App 进程内每 30 分钟检查一次，
+        // 缓存过期且空闲时后台重新拉订阅 + 真实测速并写回缓存。
+        ensureSubCacheUpdater(appCtx)
         _state.value = _state.value.copy(
             version = e.versionString(),
             mtu = e.mtu().toInt(),
             accountBuiltIn = builtIn,
-            // 上次运行留下的日志直接灌回界面：崩溃/被杀之后重开，能看的就是这份。
-            // 只有用户点「清空日志」才会删文件（见 clearLogs），代码里没有任何
-            // 自动清理路径 —— 这是明确要求。
-            logs = VpnLog.readLast(appCtx, LOG_KEEP),
+            // 历史日志已在 seedLogs 里灌进环形缓冲：崩溃/被杀之后重开，能看的就是
+            // 这份。只有用户点「清空日志」才会删文件（见 clearLogs），代码里没有
+            // 任何自动清理路径 —— 这是明确要求。
+            logs = synchronized(logRingLock) { logRing.toList() },
         )
         return e
     }
@@ -121,12 +173,24 @@ object EngineBridge {
      * 阻塞（通常 10–40 秒：要起一条 WARP 上游再启动 Psiphon），必须在 IO 线程调用。
      * 返回最新的地区列表；失败时返回上次缓存，不让界面变空。
      */
-    fun refreshPsiphonRegions(context: Context): List<String> {
+    data class PsiphonRefreshUi(
+        val regions: List<String>,
+        val ok: Boolean,
+        val error: String = "",
+    )
+
+    fun refreshPsiphonRegions(context: Context): List<String> =
+        refreshPsiphonRegionsWithStatus(context).regions
+
+    fun refreshPsiphonRegionsWithStatus(context: Context): PsiphonRefreshUi {
         val raw = try {
-            engineOrCreate(context).refreshPsiphonRegions()
+            // 订阅模式下前置必须是订阅节点（不建 WARP）—— 用户要求过三次。
+            val subMode = runCatching { SettingsStore.load(context).isSubscription }.getOrDefault(false)
+            engineOrCreate(context).refreshPsiphonRegions(subMode)
         } catch (t: Throwable) {
-            note("[ui] 更新 Psiphon 地区失败：${t.message}")
-            return psiphonRegions(context)
+            val msg = t.message ?: "未知异常"
+            note("[ui] 更新 Psiphon 地区失败：$msg")
+            return PsiphonRefreshUi(psiphonRegions(context), ok = false, error = msg)
         }
         return try {
             val o = JSONObject(raw)
@@ -140,17 +204,24 @@ object EngineBridge {
             }
             if (o.optBoolean("ok", false)) {
                 note("[ui] Psiphon 地区列表已更新：${out.size} 个")
-                out
+                PsiphonRefreshUi(out, ok = true)
             } else {
+                val errMsg = o.optString("error", "未知原因")
                 note(
-                    "[ui] 更新 Psiphon 地区失败：${o.optString("error", "未知原因")}" +
+                    "[ui] 更新 Psiphon 地区失败：$errMsg" +
                         if (out.isEmpty()) "" else "（显示上次的 ${out.size} 个）"
                 )
-                if (out.isEmpty()) psiphonRegions(context) else out
+                val list = if (out.isEmpty()) psiphonRegions(context) else out
+                PsiphonRefreshUi(list, ok = false, error = errMsg)
             }
-        } catch (_: Exception) {
-            psiphonRegions(context)
+        } catch (t: Exception) {
+            PsiphonRefreshUi(psiphonRegions(context), ok = false, error = t.message ?: "解析响应失败")
         }
+    }
+
+    /** 立即把分流规则同步到 Go 引擎（供仅代理 / 订阅模式使用）。 */
+    fun syncRules(context: Context, policy: String, ruleText: String) {
+        runCatching { engineOrCreate(context).setRules(policy, ruleText) }
     }
 
     /**
@@ -164,36 +235,86 @@ object EngineBridge {
     data class PsiphonProbeUi(val ms: Long, val bps: Long, val ok: Boolean, val error: String = "")
 
     /**
-     * 逐个国家实测赛风速度与延迟（经 WARP 前置）。**阻塞**，每个国家约 8–15 秒。
+     * 逐个国家实测赛风**延迟**（只测延迟不测下载）。**阻塞**。
+     *
+     * 前置跟随当前模式：订阅模式走订阅节点（不建 WARP），否则走 WARP。
+     * 之前这个入口没有 subMode，订阅模式下测延迟会偷偷建 WARP —— 与
+     * 「订阅模式只能走订阅节点」直接冲突。
      */
     fun probePsiphonRegions(context: Context, regions: List<String>): Map<String, PsiphonProbeUi> {
         if (regions.isEmpty()) return emptyMap()
+        val subMode = SettingsStore.load(context).isSubscription
         val raw = try {
-            engineOrCreate(context).probePsiphonRegions(regions.joinToString(","))
+            engineOrCreate(context).probePsiphonRegions(regions.joinToString(","), subMode)
         } catch (t: Throwable) {
             note("[ui] 地区测速失败：${t.message}")
             return emptyMap()
         }
-        return try {
+        val out = try {
             val o = JSONObject(raw)
             val arr = o.optJSONArray("results") ?: return emptyMap()
-            val out = LinkedHashMap<String, PsiphonProbeUi>(arr.length())
+            val m = LinkedHashMap<String, PsiphonProbeUi>(arr.length())
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
                 val region = r.optString("region")
                 if (region.isEmpty()) continue
-                out[region] = PsiphonProbeUi(
+                m[region] = PsiphonProbeUi(
                     ms = r.optLong("ms", 0),
                     bps = r.optLong("bps", 0),
                     ok = r.optBoolean("ok", false),
                     error = r.optString("error"),
                 )
             }
-            out
+            m
         } catch (_: Exception) {
             emptyMap()
         }
+        // 结果落盘：重进设置页 / 重启 App 之后仍然显示，不用重测。
+        //
+        // 用户反馈「测完之后结果被清空」—— 根因是结果只存在 Composable 的
+        // remember 里，页面一重建（切模式、开连接、旋屏）就归零，看起来像
+        // 「白测了」。测一次要一两分钟，不能这么丢。
+        saveRegionProbes(context, out)
+        return out
     }
+
+    /** 赛风地区延迟结果的落盘文件（与地区列表同目录）。 */
+    private fun regionProbesFile(context: Context) =
+        File(File(context.filesDir, "engine").apply { mkdirs() }, "psiphon-region-delays.json")
+
+    /** saveRegionProbes 只在拿到非空结果时覆盖，不会把已有结果清成空。 */
+    private fun saveRegionProbes(context: Context, probes: Map<String, PsiphonProbeUi>) {
+        if (probes.isEmpty()) return
+        runCatching {
+            val o = JSONObject()
+            for ((cc, p) in probes) {
+                o.put(cc, JSONObject().apply {
+                    put("ms", p.ms)
+                    put("ok", p.ok)
+                    if (p.error.isNotEmpty()) put("error", p.error)
+                })
+            }
+            regionProbesFile(context).writeText(o.toString())
+        }
+    }
+
+    /** 读回上次的地区延迟结果（没有就给空表）。 */
+    fun loadRegionProbes(context: Context): Map<String, PsiphonProbeUi> = runCatching {
+        val f = regionProbesFile(context)
+        if (!f.isFile) return emptyMap()
+        val o = JSONObject(f.readText())
+        val m = LinkedHashMap<String, PsiphonProbeUi>()
+        for (cc in o.keys()) {
+            val r = o.optJSONObject(cc) ?: continue
+            m[cc] = PsiphonProbeUi(
+                ms = r.optLong("ms", 0),
+                bps = 0,
+                ok = r.optBoolean("ok", false),
+                error = r.optString("error"),
+            )
+        }
+        m
+    }.getOrDefault(emptyMap())
 
     /**
      * 首次启动就把本机 WARP 账号注册好（注册之后才缓存，下一次直接读缓存）。
@@ -329,9 +450,233 @@ object EngineBridge {
 
     /** 抓一轮节点（阻塞；调用方要放在 IO 线程）。 */
     fun refreshVPNGateNodes(context: Context): String = try {
-        engineOrCreate(context).refreshVPNGateNodes()
+        // 订阅模式下经订阅节点抓（不建 WARP）。
+        val subMode = runCatching { SettingsStore.load(context).isSubscription }.getOrDefault(false)
+        engineOrCreate(context).refreshVPNGateNodes(subMode)
     } catch (t: Throwable) {
         "刷新失败：${t.message}"
+    }
+
+    /**
+     * 停止正在跑的节点测速 / 刷新节点。
+     *
+     * Go 侧是阻塞的 gomobile 调用，光 cancel 协程停不下来；这个方法会取消
+     * 引擎里那条任务的 context，让它尽快返回（已测结果仍然保留）。
+     */
+    fun cancelLongTask(context: Context) {
+        try {
+            engineOrCreate(context).cancelLongTask()
+        } catch (t: Throwable) {
+            note("[ui] 停止节点任务失败：${t.message}")
+        }
+    }
+
+    /**
+     * 引擎里是否还有「刷新节点 / 握手测速」这类长任务在跑。
+     *
+     * 界面不能只信自己的 [probing] 状态：那个状态随弹窗重组会丢，用户重新打开
+     * 节点面板再点一次，引擎会回「已有任务在进行」，而旧界面照样把进度清零并
+     * 写一行「本轮 0/N 个已测」—— 看起来像测速一直失败。
+     */
+    fun longTaskRunning(context: Context): Boolean = try {
+        engineOrCreate(context).longTaskRunning()
+    } catch (t: Throwable) {
+        false
+    }
+
+    /**
+     * 订阅出口连上后重新查一次出口 IP / 属地 / 运营商（首页「重新获取」用）。
+     * 引擎侧是异步任务，这里不阻塞 UI。
+     */
+    fun refreshSubExitInfo(context: Context) {
+        try {
+            engineOrCreate(context).refreshSubExitInfo()
+        } catch (t: Throwable) {
+            note("[ui] 出口信息重试失败：${t.message}")
+        }
+    }
+
+    // ---------------- 订阅出口：已测节点缓存 ----------------
+    //
+    // 用户要求：每次连接只用「测试过、缓存好的」节点（点击即连），缓存由客户端
+    // 定时自动更新。引擎侧负责存/取/刷新，这里负责定时触发与给设置页显示状态。
+
+    private val _subCache = MutableStateFlow("")
+    val subCache: StateFlow<String> = _subCache.asStateFlow()
+    private val _cacheRefreshing = MutableStateFlow(false)
+    val cacheRefreshing: StateFlow<Boolean> = _cacheRefreshing.asStateFlow()
+
+    /** 进程级作用域：App 活着就跑，不依赖某个 Activity 的生命周期。 */
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val cacheUpdaterStarted = AtomicBoolean(false)
+
+    /** 每 30 分钟检查一次；缓存超过 1 小时且当前空闲就自动刷新。 */
+    private fun ensureSubCacheUpdater(context: Context) {
+        if (!cacheUpdaterStarted.compareAndSet(false, true)) return
+        val app = context.applicationContext
+        // 先同步发布一次（纯文件读取）：设置页一打开就有缓存状态可看。
+        refreshSubCacheStatus(app)
+        cacheScope.launch {
+            while (isActive) {
+                runCatching { refreshSubNodeCacheIfStale(app) }
+                delay(30 * 60_000L)
+            }
+        }
+    }
+
+    /** 切换订阅源后重新读一次缓存状态。 */
+    fun refreshSubCacheStatus(context: Context) {
+        runCatching {
+            val s = SettingsStore.load(context)
+            publishSubCache(engineOrCreate(context).subNodeCacheInfo(s.subSources))
+        }
+    }
+
+    /** 订阅模式可手选的节点列表（JSON 数组 [{"name":..,"subName":..,"bps":..}]）。 */
+    fun subNodeList(context: Context): String = runCatching {
+        engineOrCreate(context).subNodeList()
+    }.getOrDefault("[]")
+
+    /**
+     * 节点页「测延迟」：对订阅里全部节点做一次并发延迟测试（mihomo 内核并发）。
+     * 返回 {"ok":true,"nodes":[{name,delayMs,ok}]}。BLOCKING，后台线程跑。
+     */
+    fun testSubNodeDelays(context: Context): String = runCatching {
+        val s = SettingsStore.load(context)
+        engineOrCreate(context).testSubNodeDelays(s.subSources, activeInterfaceName(context))
+    }.getOrElse { """{"ok":false,"error":"${it.message}"}""" }
+
+    /**
+     * 手动拉一次订阅（未连接时直连、已连接时带 protect），刷新节点列表。
+     * 添加/编辑订阅后调用；BLOCKING，后台线程跑。
+     *
+     * **一定要全量**（[prepareSubNodesFull]）：这条路的产物是给界面展示、
+     * 测延迟、手选节点用的，缓存里只有最快的 5 个，拿它当清单会让用户
+     * 看到「订阅里只有 5 个节点」。
+     */
+    suspend fun prepareSubNodesNow(context: Context): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val s = SettingsStore.load(context)
+            engineOrCreate(context).prepareSubNodesFull(s.subSources)
+        }.getOrElse { """{"ok":false,"error":"${it.message}"}""" }
+    }
+
+    /**
+     * 点连接前的准备：有已测节点缓存就直接用，不再访问订阅地址。
+     *
+     * 与 [prepareSubNodesNow] 的区别只在「要不要全量清单」：连接只需要几个
+     * 能用的节点，而拉订阅 + 解析 100 多条 + 解析几十个域名要几十秒 ——
+     * 用户对比 FlClash「点进去就能看到节点」提出的正是这个差距。
+     * BLOCKING，后台线程跑。
+     */
+    suspend fun prepareSubNodesForConnect(context: Context): String = withContext(Dispatchers.IO) {
+        runCatching {
+            val s = SettingsStore.load(context)
+            engineOrCreate(context).prepareSubNodes(s.subSources)
+        }.getOrElse { """{"ok":false,"error":"${it.message}"}""" }
+    }
+
+    /**
+     * 当前物理网卡名（wlan0 / rmnet_data0 …），与 WarpVpnService 的实现同逻辑。
+     * 缓存刷新在服务未运行时也要能拿到：临时内核直连测速必须绑物理网卡。
+     */
+    fun activeInterfaceName(context: Context): String = runCatching {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return@runCatching ""
+        val physical = cm.allNetworks
+            .mapNotNull { n ->
+                val caps = cm.getNetworkCapabilities(n) ?: return@mapNotNull null
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) return@mapNotNull null
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return@mapNotNull null
+                val score = when {
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 2
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+                    else -> 0
+                }
+                cm.getLinkProperties(n)?.interfaceName?.takeIf { it.isNotBlank() }?.let { it to score }
+            }
+            .maxByOrNull { it.second }
+            ?.first
+        physical ?: cm.getLinkProperties(cm.activeNetwork ?: return@runCatching "")?.interfaceName.orEmpty()
+    }.getOrDefault("")
+
+    private fun publishSubCache(raw: String) {
+        val o = runCatching { JSONObject(raw.ifBlank { "{}" }) }.getOrNull() ?: return
+        val count = o.optInt("count", 0)
+        val saved = o.optString("savedAt", "")
+        val stale = o.optBoolean("stale", true)
+        _subCache.value = if (count == 0) {
+            "尚无已测节点缓存 · 首次连接后自动生成"
+        } else {
+            "$count 个已测节点 · $saved 更新" + if (stale) "（待自动更新）" else ""
+        }
+    }
+
+    private suspend fun cacheInfo(context: Context, s: AppSettings): String = withContext(Dispatchers.IO) {
+        runCatching {
+            engineOrCreate(context).subNodeCacheInfo(s.subSources)
+        }.getOrDefault("")
+    }
+
+    private suspend fun refreshSubNodeCacheIfStale(context: Context) {
+        val s = SettingsStore.load(context)
+        if (!s.isSubscription) return
+        // 连接中/已连接时不动缓存：刷新要临时占用内核（直连测速）。
+        if (state.value.isBusy || state.value.isConnected) return
+        val raw = cacheInfo(context, s)
+        publishSubCache(raw)
+        if (!JSONObject(raw.ifBlank { "{}" }).optBoolean("stale", true)) return
+        _cacheRefreshing.value = true
+        try {
+            val r = withContext(Dispatchers.IO) {
+                runCatching {
+                    engineOrCreate(context).refreshSubNodeCache(s.subSources, activeInterfaceName(context))
+                }.getOrDefault("""{"ok":false,"error":"调用失败"}""")
+            }
+            val o = JSONObject(r)
+            note(
+                if (o.optBoolean("ok")) {
+                    "[ui] 订阅节点缓存已自动更新：${o.optInt("count")} 个已测节点"
+                } else {
+                    "[ui] 订阅节点缓存自动更新跳过：${o.optString("error")}"
+                }
+            )
+            publishSubCache(cacheInfo(context, s))
+        } finally {
+            _cacheRefreshing.value = false
+        }
+    }
+
+    /** 设置页「立即更新节点缓存」：手动触发，后台执行不阻塞 UI。 */
+    fun refreshSubNodeCacheNow(context: Context) {
+        if (_cacheRefreshing.value) return
+        if (state.value.isBusy || state.value.isConnected) {
+            note("[ui] 请先断开连接，再更新节点缓存")
+            return
+        }
+        val app = context.applicationContext
+        _cacheRefreshing.value = true
+        cacheScope.launch {
+            try {
+                val s = SettingsStore.load(app)
+                val r = withContext(Dispatchers.IO) {
+                    runCatching {
+                        engineOrCreate(app).refreshSubNodeCache(s.subSources, activeInterfaceName(app))
+                    }.getOrDefault("""{"ok":false,"error":"调用失败"}""")
+                }
+                val o = JSONObject(r)
+                note(
+                    if (o.optBoolean("ok")) {
+                        "[ui] 节点缓存已更新：${o.optInt("count")} 个已测节点"
+                    } else {
+                        "[ui] 节点缓存更新失败：${o.optString("error")}"
+                    }
+                )
+                publishSubCache(cacheInfo(app, s))
+            } finally {
+                _cacheRefreshing.value = false
+            }
+        }
     }
 
     /**
@@ -360,18 +705,22 @@ object EngineBridge {
     fun testOpenVpnNodes(context: Context, ids: List<String>): List<NodeProbeResult> {
         if (ids.isEmpty()) return emptyList()
         val raw = try {
-            engineOrCreate(context).testOpenVPNNodes(ids.joinToString(","))
+            // 订阅模式下握手测速也经订阅节点前置，与用户随后连接走的链路一致。
+            val subMode = runCatching { SettingsStore.load(context).isSubscription }.getOrDefault(false)
+            engineOrCreate(context).testOpenVPNNodes(ids.joinToString(","), subMode)
         } catch (t: Throwable) {
             note("[ui] 握手测速调用失败：${t.message}")
             return emptyList()
         }
         val out = ArrayList<NodeProbeResult>(ids.size)
+        var stopped = false
         try {
             val o = JSONObject(raw)
             if (!o.optBoolean("ok", false)) {
                 note("[ui] 握手测速失败：${o.optString("error", "未知原因")}")
                 return emptyList()
             }
+            stopped = o.optBoolean("stopped", false)
             val arr = o.optJSONArray("results") ?: JSONArray()
             for (i in 0 until arr.length()) {
                 val r = arr.optJSONObject(i) ?: continue
@@ -399,8 +748,13 @@ object EngineBridge {
         // 只有握手没有速度的节点在界面上属于失败态，日志里也要能一眼看出来。
         val withSpeed = out.count { it.ok && it.bps > 0 }
         note(
-            "[ui] 握手 + 测速完成：${out.size} 个节点里 $ok 个能握手、$withSpeed 个测到速度" +
-                "（结果已用于排序）"
+            "[ui] 握手 + 测速完成：${out.size}/${ids.size} 个节点已测，$ok 个能握手、" +
+                "$withSpeed 个测到速度" +
+                if (stopped) {
+                    "（本轮被停止，${ids.size - out.size} 个未测，保留原有结果）"
+                } else {
+                    "（结果已用于排序）"
+                }
         )
         return out
     }
@@ -419,7 +773,64 @@ object EngineBridge {
     /** UI 侧记录一行日志，与引擎日志同一条流（同样落盘）。 */
     fun note(line: String) {
         appCtx?.let { VpnLog.append(it, line) }
-        _state.value = _state.value.copy(logs = (_state.value.logs + line).takeLast(LOG_KEEP))
+        publishLog(line)
+    }
+
+    /**
+     * 把磁盘上的日志尾部灌进环形缓冲（进程启动时调一次）。
+     *
+     * 已经写过日志（logRing 非空）就跳过：重复调用不会重复灌，也不会把新行冲掉。
+     */
+    private fun seedLogs(ctx: Context) {
+        val recent = runCatching { VpnLog.readLast(ctx, LOG_KEEP) }.getOrDefault(emptyList())
+        val snapshot = synchronized(logRingLock) {
+            if (logRing.isEmpty()) logRing.addAll(recent)
+            logRing.toList()
+        }
+        _state.value = _state.value.copy(logs = snapshot)
+    }
+
+    /**
+     * 日志行**合并发布**到界面状态。
+     *
+     * 为什么不能一行一次（2026-11-24 的 ANR：`Input dispatching timed out ...
+     * Waited 5000ms for MotionEvent(action=DOWN)`）：
+     * 一次扫描/握手会连着吐几十行（每个候选端点一行、每个节点一行），而每行原先都要做
+     *   1. 复制一次最多 [LOG_KEEP] 行的列表；
+     *   2. 重新解析一次 statusJSON（JNI 进 Go + JSON 反序列化）；
+     *   3. 让所有读 `state.logs` 的界面重组一次 —— 设置页有几处
+     *      `logs.lastOrNull { it.contains(...) }`，每行都会把整圈日志重扫一遍。
+     *
+     * 现在按 [LOG_FLUSH_MS] 合并：界面最多晚 120ms，**行数一行不丢**（落盘仍是
+     * 逐行同步写，见 VpnLog.append，导出也读那个文件）。
+     */
+    private fun publishLog(line: String) {
+        val needSchedule = synchronized(logRingLock) {
+            logRing.addLast(line)
+            while (logRing.size > LOG_KEEP) logRing.removeFirst()
+            if (logFlushScheduled) {
+                false
+            } else {
+                logFlushScheduled = true
+                true
+            }
+        }
+        if (!needSchedule) return
+        // Dispatchers.Default：日志行可能从 Go 的任意 goroutine 进来，不能落回主线程。
+        logScope.launch {
+            delay(LOG_FLUSH_MS)
+            // 只快照一次（旧实现是「整表复制 + takeLast 再复制」，两倍开销）。
+            val snapshot = synchronized(logRingLock) {
+                logFlushScheduled = false
+                logRing.toList()
+            }
+            _state.value = _state.value.copy(logs = snapshot)
+            val now = System.currentTimeMillis()
+            if (now - lastLogRefreshAt >= LOG_REFRESH_THROTTLE_MS) {
+                lastLogRefreshAt = now
+                engine?.let { refresh(it) }
+            }
+        }
     }
 
     /**
@@ -430,6 +841,9 @@ object EngineBridge {
      */
     fun clearLogs() {
         appCtx?.let { VpnLog.clear(it) }
+        // 环形缓冲也要清：不然清空之后 120ms 内那几行又会「复活」，
+        // 用户看到的就是「点了清空还留着一截」。
+        synchronized(logRingLock) { logRing.clear() }
         _state.value = _state.value.copy(logs = emptyList())
         appCtx?.let { VpnLog.append(it, "[ui] 日志已手动清空") }
     }
@@ -437,13 +851,32 @@ object EngineBridge {
     /** 日志文件路径：出错时让用户直接把这个文件发出来。 */
     fun logPath(context: Context): String = VpnLog.file(context).absolutePath
 
-    /** 复制一份日志给用户贴给别人排查（引擎 + UI 混在一起，正是要看的东西）。 */
-    fun logsText(): String = _state.value.logs.joinToString("\n")
+    /**
+     * 导出日志（分享用）：**从文件读全量**，不是读界面那一小段。
+     *
+     * 界面只留 [LOG_KEEP] 行（省的是每次发布的复制开销），但排查问题时前面
+     * 那几十行往往才是关键 —— VpnLog 是逐行 flush 到磁盘的，一行不丢。
+     * 文件读不出来（没权限/刚清空）就退回内存里的那一段，不能返回空。
+     */
+    fun logsText(): String {
+        val fromFile = appCtx?.let { runCatching { VpnLog.readAll(it) }.getOrDefault("") }.orEmpty()
+        if (fromFile.isNotBlank()) return fromFile
+        return synchronized(logRingLock) { logRing.toList() }.joinToString("\n")
+    }
+
+    /** 上次 statusJSON 的原文：一模一样就不必再 merge（省一次重组）。 */
+    private var lastStatusJSON = ""
 
     /** 把 Go 侧的快照读进 Compose 状态。连接过程中按秒轮询即可。 */
     fun refresh(from: Engine_? = engine) {
         val e = from ?: return
-        _state.value = _state.value.merge(e.statusJSON())
+        val raw = e.statusJSON()
+        // 引擎每 2 秒才更新一次采样，而首页按秒轮询：一半的调用拿到的是同一份
+        // JSON，merge 出来的对象字段完全相同 —— 照样会把整页重组一次。
+        // 内容没变就直接返回（审计 §3.3「2 秒轮询的连锁反应」）。
+        if (raw == lastStatusJSON) return
+        lastStatusJSON = raw
+        _state.value = _state.value.merge(raw)
     }
 
     /**
@@ -514,6 +947,10 @@ private fun VpnState.merge(raw: String): VpnState {
         vpnUp = o.optBoolean("vpn", vpnUp),
         needRecover = o.optBoolean("needRecover", needRecover),
         egress = o.optString("egress", egress),
+        exitOrg = o.optString("exitOrg", exitOrg),
+        exitType = o.optString("exitType", exitType),
+        exitColo = o.optString("exitColo", exitColo),
+        exitInfoState = o.optString("exitInfoState", exitInfoState),
     )
 }
 
@@ -582,26 +1019,14 @@ data class VpnGateNode(
 /** 节点排序里「真握手」的分档：通 < 没测过 < 失败。 */
 private fun probeRankOf(n: VpnGateNode): Int = when {
     !n.hasProbe -> 1
-    n.handshakeOk -> 0
+    n.handshakeOk && n.probeBps > 0 -> 0
+    n.handshakeOk -> 1
     else -> 2
 }
 
-/**
- * 节点排序的**唯一来源**：连接时的候选顺序、设置页的编号（JP家宽03）都用它。
- *
- * 拆出来是因为两处必须完全一致：编号是按「排好序的列表」数出来的，如果连接时
- * 换了另一套顺序，用户看到的「JP家宽03」就不是他实际连的那个。
- *
- * 层次：家宽 → 未知 → 机房；真握手通 → 没测过 → 握手失败；
- * **实测吞吐档（快 → 没测过 → 慢）**，同档内按实测速度降序；
- * 最后才用握手指耗时与列表里那个 TCP 延迟兜底。
- *
- * 为什么吞吐要排在握手耗时前面：握手只证明「能连」，不证明「能跑」。
- * 0.2.9 把吞吐排在最后，结果所有实测过的节点都进了「慢」档（地板 150 KB/s
- * 谁都过不了），排序反而把**没测过的**节点顶到前面 —— 用户选「日本自动」，
- * 系统就一路去赌没测过的节点，连上只有 0.x 兆。用户的要求很明确：
- * 自动的时候优先选最快的那个，而不是「看起来最近的那个」。
- */
+private fun effectiveSpeedOf(n: VpnGateNode): Long =
+    if (n.probeBps > 0) n.probeBps else n.measuredBps
+
 internal val vpnGateNodeOrder: Comparator<VpnGateNode> =
     compareBy<VpnGateNode> {
         when (it.cls) {
@@ -611,11 +1036,47 @@ internal val vpnGateNodeOrder: Comparator<VpnGateNode> =
         }
     }
         .thenBy { probeRankOf(it) }
-        .thenBy { NodeSpeedStore.tier(it.measuredBps) }
-        .thenByDescending { it.measuredBps }
+        .thenBy { NodeSpeedStore.tier(effectiveSpeedOf(it)) }
+        .thenByDescending { effectiveSpeedOf(it) }
         .thenBy { if (it.hasProbe && it.handshakeOk) it.handshakeMs else 0 }
         .thenBy { if (it.hasMeasuredLatency) 0 else 1 }
         .thenBy { it.latencyMs.takeIf { l -> l > 0 } ?: it.pingMs }
+
+/**
+ * 把随包的 Psiphon 种子数据铺到 `<filesDir>/engine/psiphon/`。
+ *
+ * 只在 datastore 不存在时铺一次：用户自己下载/更新的列表优先。
+ */
+private fun seedPsiphonData(context: Context, engineDir: File) {
+    val root = File(engineDir, "psiphon")
+    val marker = File(root, "ca.psiphon.PsiphonTunnel.tunnel-core/datastore/psiphon.boltdb")
+    if (marker.exists()) return
+    runCatching {
+        copyAssetDir(context, "psiphon/seed", root)
+        // 标记「这是随包种子」：引擎发现 datastore 打不开时会清掉它重试，
+        // 用户自己跑出来的 datastore 不会被删。
+        File(root, ".seeded").writeText("1")
+        EngineBridge.note("[ui] 已铺入 Psiphon 预置服务器列表（省掉首次几分钟的下载）")
+    }.onFailure {
+        EngineBridge.note("[ui] 铺入 Psiphon 预置数据失败（不影响使用）：${it.message}")
+    }
+}
+
+/** 递归把 assets 下的一个目录/文件复制到 dest。 */
+private fun copyAssetDir(context: Context, assetPath: String, dest: File) {
+    val children = context.assets.list(assetPath) ?: emptyArray()
+    if (children.isEmpty()) {
+        dest.parentFile?.mkdirs()
+        context.assets.open(assetPath).use { input ->
+            dest.outputStream().use { out -> input.copyTo(out) }
+        }
+        return
+    }
+    dest.mkdirs()
+    for (child in children) {
+        copyAssetDir(context, "$assetPath/$child", File(dest, child))
+    }
+}
 
 /** 从 assets 读一个文本文件；不存在或读失败都返回 null（不抛）。 */
 private fun readAsset(context: Context, name: String): String? = try {
@@ -646,8 +1107,14 @@ data class VpnState(
     val downTotal: Long = 0L,
     /** 系统 VPN 是否真的建立（不是「隧道握手成功」）。 */
     val vpnUp: Boolean = false,
-    /** 最终出口种类："" = 基础协议，"psiphon" / "openvpn" = 叠了第二跳。 */
+    /** 最终出口种类："" = 基础协议，"psiphon" / "openvpn" / "sub" = 叠了第二跳。 */
     val egress: String = "",
+    /** 出口附加信息（订阅出口连上后经节点查询）：运营商/AS、线路类型、边缘节点。 */
+    val exitOrg: String = "",
+    val exitType: String = "",
+    val exitColo: String = "",
+    /** pending = 查询中，ok = 已拿到，failed = 三路都没查到（界面不再一直转圈）。 */
+    val exitInfoState: String = "",
     /**
      * 引擎判定「这次会话已经死掉」（连续探测失败且完全没数据流动），
      * 等上层断开重连。WarpVpnService 的看门狗读它来触发自动换点重连。

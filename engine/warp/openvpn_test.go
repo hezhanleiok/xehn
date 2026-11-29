@@ -1,9 +1,16 @@
 package warp
 
 import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"os"
+	"strings"
 	"testing"
 
+	tc "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon"
 	ovpn "github.com/xhwarp/android-engine/third_party/mihomo/openvpn"
 )
 
@@ -102,5 +109,118 @@ func TestOpenVPNTunFromPush(t *testing.T) {
 	// 两段，包量和加密次数接近翻倍。
 	if tun.MTU != 1160 {
 		t.Fatalf("MTU = %d，期望 1160（外层 MSS 1240 - OpenVPN 头 ~55）", tun.MTU)
+	}
+}
+
+func TestFetchMetaErrRejectsHTTPNon200(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/403" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<html>forbidden</html>"))
+			return
+		}
+		_, _ = w.Write([]byte("ip=203.0.113.9\nloc=KR\n"))
+	}))
+	defer srv.Close()
+
+	if _, err := fetchMetaErr(context.Background(), srv.Client(), srv.URL+"/403"); err == nil {
+		t.Fatal("fetchMetaErr must reject HTTP 403 error pages")
+	}
+	body, err := fetchMetaErr(context.Background(), srv.Client(), srv.URL+"/ok")
+	if err != nil {
+		t.Fatalf("fetchMetaErr failed on 200: %v", err)
+	}
+	ip, cc := parseExitIPCountry(body)
+	if ip != "203.0.113.9" || cc != "KR" {
+		t.Fatalf("parseExitIPCountry = (%q, %q)", ip, cc)
+	}
+}
+
+func TestParseExitIPCountryFormats(t *testing.T) {
+	if ip, cc := parseExitIPCountry(`{"clientIp":"198.51.100.1","country":"SG"}`); ip != "198.51.100.1" || cc != "SG" {
+		t.Fatalf("meta json failed: %q %q", ip, cc)
+	}
+	if ip, _ := parseExitIPCountry(`{"ip":"198.51.100.2"}`); ip != "198.51.100.2" {
+		t.Fatalf("ipify json failed: %q", ip)
+	}
+	if ip, cc := parseExitIPCountry("<html>no ip here</html>"); ip != "" || cc != "" {
+		t.Fatalf("expected empty on html error body, got %q %q", ip, cc)
+	}
+}
+
+func TestBuildPsiphonConfigLoadsCleanly(t *testing.T) {
+	raw, err := os.ReadFile("../../app/src/main/assets/psiphon/client.config")
+	if err != nil {
+		t.Fatalf("read client.config: %v", err)
+	}
+	out, err := buildPsiphonConfigWithMode(string(raw), 0, t.TempDir(), "socks5://127.0.0.1:1080", "1.1.1.1", "SG", true, true)
+	if err != nil {
+		t.Fatalf("buildPsiphonConfigWithMode: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if v, _ := parsed["EnableUpgradeDownload"].(bool); v {
+		t.Fatal("expected EnableUpgradeDownload=false")
+	}
+	if _, err := tc.LoadConfig([]byte(out)); err != nil {
+		t.Fatalf("psiphon LoadConfig rejected modified config: %v", err)
+	}
+}
+
+// TestUpstreamProxyDisablesTactics 守住「订阅前置必须关 tactics」这条修复。
+//
+// 2026-11-28 真机根因：配了 UpstreamProxyURL 之后 tactics 下发的
+// InitialLimitTunnelProtocols 是 INPROXY-WEBRTC-* 一族，而 tunnel-core 的
+// TunnelProtocolSupportsUpstreamProxy 恰好把这一族全部剔掉 —— 候选从 410
+// 掉到 14 再全部被 SkipServerEntry，日志就是「1m0s 内没有建立隧道」。
+func TestUpstreamProxyDisablesTactics(t *testing.T) {
+	raw, err := os.ReadFile("../../app/src/main/assets/psiphon/client.config")
+	if err != nil {
+		t.Fatalf("read client.config: %v", err)
+	}
+	out, err := buildPsiphonConfigTactics(string(raw), 0, t.TempDir(),
+		"socks5://127.0.0.1:42015", "1.1.1.1", "JP", true)
+	if err != nil {
+		t.Fatalf("buildPsiphonConfigTactics: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(out), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if v, _ := parsed["DisableTactics"].(bool); !v {
+		t.Fatal("订阅前置（有 UpstreamProxyURL）必须 DisableTactics=true，否则协议族会被裁成 INPROXY-WEBRTC-*")
+	}
+	protos, _ := parsed["LimitTunnelProtocols"].([]any)
+	if len(protos) == 0 {
+		t.Fatal("订阅前置必须显式给出支持上游代理的协议族")
+	}
+	for _, p := range protos {
+		s, _ := p.(string)
+		if strings.HasPrefix(s, "INPROXY") {
+			t.Fatalf("协议族里不能有 in-proxy 协议（不支持上游代理）：%s", s)
+		}
+		if strings.Contains(s, "QUIC") || strings.Contains(s, "CONJURE") {
+			t.Fatalf("协议族里不能有 UDP 族协议（上游代理只做 TCP）：%s", s)
+		}
+	}
+	// 配置必须仍能被 tunnel-core 接受（写错字段名会在这里暴露）。
+	if _, err := tc.LoadConfig([]byte(out)); err != nil {
+		t.Fatalf("psiphon LoadConfig rejected config: %v", err)
+	}
+
+	// WARP 前置（suppressTactics=false）不能被误伤：那边 tactics 是能用的。
+	out2, err := buildPsiphonConfigTactics(string(raw), 0, t.TempDir(),
+		"socks5://127.0.0.1:37725", "1.1.1.1", "JP", false)
+	if err != nil {
+		t.Fatalf("buildPsiphonConfigTactics(warp): %v", err)
+	}
+	var parsed2 map[string]any
+	if err := json.Unmarshal([]byte(out2), &parsed2); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if v, _ := parsed2["DisableTactics"].(bool); v {
+		t.Fatal("WARP 前置不应关闭 tactics（那条路上 tactics 正常，关掉会丢参数）")
 	}
 }

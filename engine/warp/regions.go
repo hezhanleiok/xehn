@@ -48,6 +48,28 @@ func PsiphonRegionsReported() bool {
 	return ok
 }
 
+// upstreamProxyTunnelProtocols 是「能经上游代理（我们的订阅节点 / WARP）拨号」
+// 的 Psiphon 隧道协议族。
+//
+// 判据是 tunnel-core 的 protocol.TunnelProtocolSupportsUpstreamProxy：
+//
+//	!UsesInproxy && !UsesQUIC && !UsesRefractionNetworking
+//
+// 所以 in-proxy（INPROXY-WEBRTC-*，走 WebRTC）、QUIC 族（走 UDP）、Conjure
+// （DTLS/UDP）都不能列进来 —— 上游代理只做 TCP CONNECT，发不出 UDP。
+// 列错了的后果不是「慢」，而是 candidate 被逐个 SkipServerEntry 掉、
+// 一个都连不上（见 psiphon.go 里 DisableTactics 的注释）。
+var upstreamProxyTunnelProtocols = []string{
+	"OSSH",
+	"TLS-OSSH",
+	"SHADOWSOCKS-OSSH",
+	"UNFRONTED-MEEK-OSSH",
+	"UNFRONTED-MEEK-HTTPS-OSSH",
+	"UNFRONTED-MEEK-SESSION-TICKET-OSSH",
+	"FRONTED-MEEK-OSSH",
+	"FRONTED-MEEK-HTTP-OSSH",
+}
+
 // NormalizeRegion 把用户输入规整成 ISO-3166-1 alpha-2（大写）。
 // 空串（或 "auto" 之类不合法值）返回空串 = 自动，由 Psiphon 自己挑。
 func NormalizeRegion(s string) string {

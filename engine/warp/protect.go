@@ -1,8 +1,10 @@
 package warp
 
 import (
+	"net"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // protectControlFn 适配 net.ListenConfig.Control 的签名，让每个新 socket
@@ -47,4 +49,12 @@ func currentProtector() socketProtector {
 	protectMu.RLock()
 	defer protectMu.RUnlock()
 	return protector
+}
+
+// ProtectedDialer returns a dialer whose every socket is excluded from the
+// system VPN via VpnService.protect (a plain dialer on desktop). Subscription
+// mode uses it to fetch subscription URLs while the VPN is already up: without
+// protect the request would be routed straight back into our own tun.
+func ProtectedDialer() *net.Dialer {
+	return &net.Dialer{Timeout: 30 * time.Second, Control: protectControlFn}
 }

@@ -1,6 +1,7 @@
 package subout
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/metacubex/mihomo/config"
@@ -50,5 +51,52 @@ func TestBuildConfigRejectsEmpty(t *testing.T) {
 	}
 	if _, err := BuildConfig(Options{TUNFD: 1, MixedPort: 7890, BridgeAddr: "127.0.0.1:1"}); err == nil {
 		t.Fatal("没有节点时应当报错")
+	}
+}
+
+func TestBuildConfigSplitRules(t *testing.T) {
+	baseProxies := []map[string]any{{
+		"name": "hk-1", "type": "trojan", "server": "203.0.113.8", "port": 443, "password": "pw",
+	}}
+	// bypass-cn emits CN CIDRs + custom rules + MATCH,group
+	cnYAML, err := BuildConfig(Options{
+		TUNFD:      1,
+		MixedPort:  7890,
+		Group:      "订阅出口",
+		Proxies:    baseProxies,
+		RulePolicy: "bypass-cn",
+		RuleText:   "direct,example.org\nproxy,8.8.8.8\n",
+		CNCIDRs:    []string{"1.2.0.0/16"},
+		CNDomains:  []string{"qq.com"},
+	})
+	if err != nil {
+		t.Fatalf("bypass-cn BuildConfig failed: %v", err)
+	}
+	if _, err := config.Parse([]byte(cnYAML)); err != nil {
+		t.Fatalf("bypass-cn mihomo parse failed: %v\n%s", err, cnYAML)
+	}
+	for _, want := range []string{"DOMAIN-SUFFIX,example.org,DIRECT", "IP-CIDR,8.8.8.8/32,订阅出口,no-resolve", "IP-CIDR,1.2.0.0/16,DIRECT,no-resolve", "MATCH,订阅出口"} {
+		if !strings.Contains(cnYAML, want) {
+			t.Fatalf("expected rule %q in config:\n%s", want, cnYAML)
+		}
+	}
+
+	// blacklist ends with MATCH,DIRECT
+	blYAML, err := BuildConfig(Options{
+		TUNFD:      1,
+		MixedPort:  7890,
+		Group:      "订阅出口",
+		Proxies:    baseProxies,
+		RulePolicy: "blacklist",
+		RuleText:   "proxy,blocked.example\n",
+	})
+	if err != nil {
+		t.Fatalf("blacklist BuildConfig failed: %v", err)
+	}
+	if _, err := config.Parse([]byte(blYAML)); err != nil {
+		t.Fatalf("blacklist mihomo parse failed: %v\n%s", err, blYAML)
+	}
+	if !strings.Contains(blYAML, "DOMAIN-SUFFIX,blocked.example,订阅出口") || !strings.Contains(blYAML, "MATCH,DIRECT") {
+		t.Fatalf("unexpected blacklist rules:\n%s", blYAML)
 	}
 }

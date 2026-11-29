@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,30 +56,31 @@ const psiphonUnderlayListen = "127.0.0.1:0"
 // 继续走下去。
 const psiphonNetworkID = "UNKNOWN"
 
-// noticeTypeLimit 是每种 notice 最多写几行日志。诊断 notice 每个协议、每个端点
-// 都会来一条，不限流会把日志刷满；但一条都不记就变成「连不上且不知道为什么」。
-const noticeTypeLimit = 6
+// noticeTypeLimit 是每种 notice 最多写几行日志，避免诊断行刷屏卡顿 UI。
+const noticeTypeLimit = 3
 
-// psiphonReadyTimeout 是「下完 tun fd 到第一条隧道可用」的上限。Psiphon 要先取
-// 服务器列表（Tactics + RemoteServerList）、再逐个协议试拨，在受限网络里比 WARP
-// 慢一个量级；桌面版也是这个量级。给太短会把「慢」误判成「失败」。
+// psiphonReadyTimeout 是「下完 tun fd 到第一条隧道可用」的上限。
 const psiphonReadyTimeout = 180 * time.Second
 
-// 上游看门狗（见 DialPsiphon）：探针间隔与「算死」次数。6s × 2 的取舍是
-// 「宁可多等一轮也不要误杀」—— psiphon 启动本身就要几十秒，误杀一次代价更大。
+// 上游看门狗（见 DialPsiphon）：8s × 3 的取舍既能发现真断线，又不会在
+// Psiphon 启动初期拉服务器列表（约 8–12s）的拥塞窗口里误杀正常上游。
 const (
-	psiphonUnderlayProbeGap  = 6 * time.Second
-	psiphonUnderlayFailLimit = 2
+	psiphonUnderlayProbeGap  = 8 * time.Second
+	psiphonUnderlayFailLimit = 3
 )
 
 // 叠加失败后的重试。
 //
-// 0.2.20 起从「3 次 / 150s」收紧到「2 次 / 90s」：之前那次 14 个端点全「数据面
-// 不通」，根因是提前建了系统 VPN（已修），不是端点不够多。用户明确要求连接时间
-// 要短，那就不能再用 150 秒去赌第三个端点。
+// 0.2.20 收紧到「2 次 / 90s」是为了缩短连接时间，但 0.2.62 的真机日志暴露了它的
+// 副作用：第一次尝试里 Psiphon 要先下载远程服务器列表（约 9s）再逐协议试拨，
+// 上游建链又吃掉几十秒，第二轮的 readyTimeout 只剩 4.4s —— 日志就是
+// `Psiphon 在 4.448861334s 内没有建立隧道`；紧接着同一进程里用已缓存的列表
+// 10 秒内就连上了。这不是「连不上」，是「预算不够」。
+//
+// 150s：够两轮 60s 上游 + 每轮 25s 建隧道，仍小于客户端 180s 的连接等待上限。
 const (
 	psiphonMaxAttempts = 2
-	psiphonTotalBudget = 90 * time.Second
+	psiphonTotalBudget = 150 * time.Second
 )
 
 // errUnderlayUnstable 标记「上游数据面不稳/被掐断」这一类失败：它值得换端点重试。
@@ -120,6 +122,17 @@ type PsiphonOptions struct {
 	// 由我们另开一个并链式转发（见 dialPsiphonOnce 的结尾）。
 	SocksListen string
 
+	// UnderlaySocks 非空 = **不用 WARP 上游**，直接用这个本地 SOCKS5 当载体
+	// （订阅模式的 mihomo mixed-port）。与电脑版「订阅节点作前置、出口挂在
+	// 节点之上」完全等价：Psiphon 的所有流量先进 mihomo、再经订阅节点出去。
+	UnderlaySocks string
+
+	// SuppressTactics 关掉 Psiphon 的 tactics 协商。
+	//
+	// 只在**订阅节点做前置**时置 true，理由见 buildPsiphonConfigWithMode。
+	// WARP 前置时保持 false：那条路上 tactics 是能正常用的，关掉反而丢参数。
+	SuppressTactics bool
+
 	// ---- 上游（基础协议隧道）----
 	UnderlayProto    string // wg | awg | masque | masque-h2 | wwarp，默认 awg
 	UnderlayEndpoint string // 可选：钉死 ip:port
@@ -142,9 +155,13 @@ func (o *PsiphonOptions) report(msg string) {
 // 出错原因（失败时要能说出「为什么」而不是干等超时）。
 type psiphonExit struct {
 	socksPort atomic.Int32
-	ready     chan struct{}
-	readyOnce sync.Once
-	lastErr   atomic.Pointer[string]
+	// readyFlag 1 = 「SOCKS 端口在听 + 至少一条隧道」。用原子标志而不是 close(chan)：
+	// 数据面失败后我们要把整个 controller 推倒重建（见 startPsiphonWithMode），
+	// 而 notice goroutine 与重建是并发的 —— chan 在这里必须能被重置，一旦重置就会
+	// 和读到旧 chan 的 goroutine 撞成数据竞态。标志位只增不减、可 Load/Store，
+	// 两侧等待本来就是 100~200ms 轮询，不需要即时唤醒。
+	readyFlag   atomic.Int32
+	lastErr     atomic.Pointer[string]
 	// reqRegion 是本会话请求的落地地区（"" = 自动）。
 	reqRegion string
 	// regionErr 非空表示「选中的地区本次它根本不去」：waitReady 立刻失败，
@@ -154,10 +171,159 @@ type psiphonExit struct {
 	// 每种 notice 已经写过多少行（限流用）。
 	noticeMu   sync.Mutex
 	noticeSeen map[string]int
+
+	// ---- 数据面（packet tunnel 通道）----
+	//
+	// 2026-11-28 真机「显示已连接、上下行 0、所有网站打不开」的根因就在这里。
+	//
+	// tunnel-core 的数据面不是 SSH 隧道本身，而是隧道之上**另开的一条** SSH 通道
+	// （channel type `tun@psiphon.ca`），系统 tun 的每个包都从这条通道走：
+	//
+	//	controller.packetTunnelTransport.UseTunnel(tunnel)
+	//	  → tunnel.DialPacketTunnelChannel()      // packetTunnelTransport.go:229
+	//	  → 失败只打一句 NoticeWarning 然后 return // 源码里写着 "TODO: retry?"
+	//
+	// 也就是说：SSH 隧道建好了、SOCKS 端口也在听、**SOCKS 上的出口验证还能过**
+	// （那是 `direct-tcpip` 通道，和 tun 通道完全独立），但 tun 这条通道一次没
+	// 建起来之后，getChannel() 就永久阻塞，系统 tun 上的包全部被静默丢弃。
+	// 用户看到的就是「已连接、上下行 0、国内外全打不开」。
+	//
+	// 所以「隧道就绪」不等于「能用」：必须在 tun fd 模式（packet tunnel）下再等
+	// 一次这条通道的建立回执，等不到就当成失败去换前置重试，而不是假装连上了。
+	//
+	// 成功回执来自 NoticeInfo("DialPacketTunnelChannel: established channel")；
+	// 失败回执来自 NoticeWarning("dial packet tunnel channel failed: ...")。
+	packetTunnel   bool
+	dataPlaneFlag  atomic.Int32
+	dataPlaneErr   atomic.Pointer[string]
+	// tunIface 是 packet tunnel 独占的那张网卡的缓存名（见 tunIfaceForCounters）。
+	// 用 atomic.Pointer 而不是 string：Counters 在采样协程上每 2 秒调一次，
+	// 而这里可能同时被连接协程写入，普通字段就是数据竞争。
+	tunIface atomic.Pointer[string]
 }
 
 func newPsiphonExit(reqRegion string) *psiphonExit {
-	return &psiphonExit{ready: make(chan struct{}), reqRegion: NormalizeRegion(reqRegion)}
+	return &psiphonExit{reqRegion: NormalizeRegion(reqRegion)}
+}
+
+// tunIfaceForCounters 返回 packet tunnel 正在用的 tun 网卡名（找不到返回空）。
+//
+// 为什么自己去 sysfs 找，而不是让 Kotlin 把 VpnService 建好的网卡名传进来：
+//
+//	建 tun 的回调（psiphonTunProvider）跑在 Go 的 goroutine 上，回调里再反向
+//	调一次 Kotlin 拿 NetworkInterface 名字，等于多一条跨语言调用链；而 Android
+//	上「VPN 的 tun」只可能叫 tun0（极少数 ROM 是 tun1），扫 /sys/class/net 就能
+//	定位，且 untrusted_app 对 sysfs_net 有读权限。少一条链路就少一处会静默失败
+//	的地方 —— 这个计数器的全部意义就是「别再静默显示 0」。
+//
+// 结果缓存起来：tun 在整个会话里不会改名，每 2 秒扫一次目录纯属浪费。
+// 缓存空值也要记住「这次没找到」—— 但只在**建好之后**才缓存，
+// 免得建 tun 之前的一次探测把空结果永久固化了。
+func (p *psiphonExit) tunIfaceForCounters() string {
+	if v := p.tunIface.Load(); v != nil {
+		return *v
+	}
+	// 建好通道之前不缓存：那时 tun 可能还没建立。
+	names := tunIfaceNames()
+	if len(names) == 0 {
+		if p.dataPlaneNow() {
+			empty := ""
+			p.tunIface.Store(&empty)
+		}
+		return ""
+	}
+	name := names[0]
+	p.tunIface.Store(&name)
+	return name
+}
+
+// dataPlaneNow 返回 packet tunnel 通道是否已经建好。
+func (p *psiphonExit) dataPlaneNow() bool { return p.dataPlaneFlag.Load() == 1 }
+
+// resetDataPlane 在重建 controller 之前把「就绪 / 数据面」判据清回初始态。
+//
+// 不清的话上一轮残留的判据会让新一轮一上来就被当成「已就绪」或「已失败」——
+// 标志位全部归零，等新 controller 自己重新上报。
+func (p *psiphonExit) resetDataPlane() {
+	p.readyFlag.Store(0)
+	p.dataPlaneFlag.Store(0)
+	p.dataPlaneErr.Store(nil)
+	p.regionErr.Store(nil)
+	p.socksPort.Store(0)
+}
+
+// dataPlaneError 返回建通道失败的原因（还没有则为空）。
+func (p *psiphonExit) dataPlaneError() string {
+	if e := p.dataPlaneErr.Load(); e != nil {
+		return *e
+	}
+	return ""
+}
+
+// waitDataPlane 在连接阶段给 packet tunnel 通道一个短暂的「不健康就早点失败」窗口。
+//
+// 只在 packetTunnel 为 true（把系统 tun fd 交给了 Psiphon）时有意义：那条路上
+// 通道不通 = 用户完全上不了网，即使隧道和 SOCKS 都「看起来正常」。
+//
+// **判定口径（2026-11-28 真机日志推翻了我最初的写法）**：
+//
+//	DialPacketTunnelChannel 是**懒触发**的 —— 它是数据面在有包要发时才去拨的
+//	一条 SSH 通道，不是连接过程的一部分。真机日志里：
+//	  · 两次真正能上网的会话（订阅+赛风 SG、WARP+赛风 GB）**全程没有**任何
+//	    `DialPacketTunnelChannel` notice —— 用户开网页时通道建成功了，但那条
+//	    NoticeInfo 没被转发出来（notice 有类型限流，且它和连接不同步）；
+//	  · 唯一那条失败回执出现在 `[session] connecting -> connected` **之后**，
+//	    是用户开始上网时才拨的。
+//
+//	所以「连接阶段必须等到成功回执」是错的：它永远等不到，只会把健康会话
+//	判死重试三次。正确口径是**只把关已知的坏**：
+//	  · 已经收到失败回执 → 立刻判死（这种情况确实上不了网，换前置有意义）；
+//	  · 已经收到成功回执 → 通过；
+//	  · 窗口内什么都没收到 → 放行，交给运行期健康守护。
+//
+// 运行期那一段是有保障的：数据面真不通时，首页采样器会看到「探测失败 + 零流量」，
+// 连续 probeFailLimit 次后置 needRecover，由 WarpVpnService 的看门狗断开重连
+// （见 engine.go 的 startStats 与 WarpVpnService 的出口看门狗）。
+func (p *psiphonExit) waitDataPlane(ctx context.Context, timeout time.Duration) error {
+	if !p.packetTunnel {
+		return nil
+	}
+	// timeout <= 0 = 只看此刻状态，不等待（连接阶段的用法，见调用点说明）。
+	if timeout <= 0 {
+		if p.dataPlaneNow() {
+			return nil
+		}
+		if e := p.dataPlaneError(); e != "" {
+			return fmt.Errorf("Psiphon 数据面通道建立失败（系统 tun 上的包会被全部丢弃）: %s", e)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if p.dataPlaneNow() {
+			return nil
+		}
+		// 失败回执到得比成功早：通道拨号失败的 warning 是同步发出的，直接判死。
+		if e := p.dataPlaneError(); e != "" {
+			return fmt.Errorf("Psiphon 数据面通道建立失败（系统 tun 上的包会被全部丢弃）: %s", e)
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if time.Now().After(deadline) {
+			// 窗口内既没成功也没失败 = 期间没有包触发拨号。这是**正常**的，
+			// 不能当失败（见上面的口径说明）。
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // regionErrNow 返回「选中的地区本次不可用」的原因（没有则为空）。
@@ -184,12 +350,7 @@ func (p *psiphonExit) readyNow() bool {
 	if p.socksPort.Load() <= 0 {
 		return false
 	}
-	select {
-	case <-p.ready:
-		return true
-	default:
-		return false
-	}
+	return p.readyFlag.Load() == 1
 }
 
 func (p *psiphonExit) lastError() string {
@@ -204,6 +365,16 @@ func (p *psiphonExit) forwardNotice(kind, raw string, report func(string)) {
 	if report == nil || kind == "" {
 		return
 	}
+	// Error/Warning/InternalError 由 handleNotice 的 switch 分支去噪后统一写一行，
+	// 不再同时打两遍（Psiphon[Warning] + Psiphon Warning:）。
+	if kind == "Error" || kind == "InternalError" || kind == "Warning" {
+		return
+	}
+	trimmed := trimNotice(raw)
+	// Memory metrics / netlinkrib 权限提示对用户无操作价值且刷屏严重。
+	if strings.Contains(trimmed, "Memory metrics") || strings.Contains(trimmed, "netlinkrib") {
+		return
+	}
 	p.noticeMu.Lock()
 	if p.noticeSeen == nil {
 		p.noticeSeen = map[string]int{}
@@ -212,12 +383,11 @@ func (p *psiphonExit) forwardNotice(kind, raw string, report func(string)) {
 	n := p.noticeSeen[kind]
 	p.noticeMu.Unlock()
 
-	loud := kind == "Error" || kind == "InternalError" || kind == "Warning" ||
-		kind == "Tunnels" || kind == "ListeningSocksProxyPort"
+	loud := kind == "Tunnels" || kind == "ListeningSocksProxyPort" || kind == "ConnectedServer" || kind == "ActiveTunnel"
 	if !loud && n > noticeTypeLimit {
 		return
 	}
-	report("Psiphon[" + kind + "] " + trimNotice(raw))
+	report("Psiphon[" + kind + "] " + trimmed)
 }
 
 // trimNotice 只取 notice 里的 message / data，并截断：完整的一条诊断 notice 可以
@@ -268,6 +438,22 @@ func (p *psiphonExit) handleNotice(raw string, report func(string)) {
 	p.forwardNotice(n.Notice, raw, report)
 
 	switch n.Notice {
+	case "Info":
+		// 数据面通道建成的唯一回执。
+		//
+		// packetTunnelTransport.go 在 DialPacketTunnelChannel 成功后由
+		// DialPacketTunnelChannel 自己发 NoticeInfo("DialPacketTunnelChannel:
+		// established channel")；在这之前系统 tun 上的包一条都出不去。
+		var d struct {
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(n.Data, &d) == nil &&
+			strings.Contains(d.Message, "DialPacketTunnelChannel") {
+			p.dataPlaneFlag.Store(1)
+			if report != nil {
+				report("Psiphon 数据面通道已建立（tun@psiphon.ca），系统 tun 开始转发")
+			}
+		}
 	case "ListeningSocksProxyPort":
 		var d struct {
 			Port int `json:"port"`
@@ -283,7 +469,7 @@ func (p *psiphonExit) handleNotice(raw string, report func(string)) {
 			Count int `json:"count"`
 		}
 		if json.Unmarshal(n.Data, &d) == nil && d.Count > 0 {
-			p.readyOnce.Do(func() { close(p.ready) })
+			p.readyFlag.Store(1)
 			if report != nil {
 				report(fmt.Sprintf("Psiphon 隧道已建立（%d 条）", d.Count))
 			}
@@ -297,7 +483,7 @@ func (p *psiphonExit) handleNotice(raw string, report func(string)) {
 			Region   string `json:"region"`
 		}
 		if json.Unmarshal(n.Data, &d) == nil && d.Count > 0 {
-			p.readyOnce.Do(func() { close(p.ready) })
+			p.readyFlag.Store(1)
 			if report != nil {
 				report(fmt.Sprintf("Psiphon 出口 %s (%s)", d.Region, d.Protocol))
 			}
@@ -334,9 +520,25 @@ func (p *psiphonExit) handleNotice(raw string, report func(string)) {
 			msg = string(n.Data)
 		}
 		s := n.Notice + ": " + msg
+		if strings.Contains(s, "netlinkrib: permission denied") {
+			return
+		}
+		// 数据面通道拨号失败：记下原因，让 waitDataPlane 立刻判死。
+		//
+		// 这一句是 2026-11-28 真机日志里唯一暴露问题的线索：
+		//	Psiphon Warning: dial packet tunnel channel failed: ...#678: EOF
+		// 它紧跟在 "connecting -> connected" 之后，说明外壳全绿、数据面根本没建。
+		// 以前它只是被当成又一条 warning 写进日志，没人据此判定失败。
+		if strings.Contains(msg, "dial packet tunnel channel failed") {
+			txt := clipText(msg, 200)
+			p.dataPlaneErr.Store(&txt)
+			if report != nil {
+				report("Psiphon 数据面通道建立失败：" + txt)
+			}
+		}
 		p.lastErr.Store(&s)
 		if report != nil {
-			report("Psiphon " + s)
+			report("Psiphon " + clipText(s, 220))
 		}
 	}
 }
@@ -413,6 +615,23 @@ func (p *psiphonProvider) GetDNSServersAsString() string { return p.dns }
 // 凭据（SponsorId / PropagationChannelId / 服务器列表 URL 与签名公钥）全部沿用
 // 官方文件，一个字都不动 —— 少了它们 Psiphon 会报「零个可用服务器」。
 func buildPsiphonConfig(baseJSON string, tunFD int, dataDir, upstream, dns, region string) (string, error) {
+	return buildPsiphonConfigWithMode(baseJSON, tunFD, dataDir, upstream, dns, region, false, false)
+}
+
+// buildPsiphonConfigTactics 与 buildPsiphonConfig 相同，但可以关掉 tactics 协商。
+//
+// 地区测延迟走订阅前置时必须关：那条路和正式连接是同一条链路，同样会被
+// InitialLimitTunnelProtocols=[INPROXY-WEBRTC-*] 把候选清空。
+func buildPsiphonConfigTactics(
+	baseJSON string, tunFD int, dataDir, upstream, dns, region string, suppressTactics bool,
+) (string, error) {
+	return buildPsiphonConfigWithMode(baseJSON, tunFD, dataDir, upstream, dns, region, false, suppressTactics)
+}
+
+func buildPsiphonConfigWithMode(
+	baseJSON string, tunFD int, dataDir, upstream, dns, region string,
+	preferFastProtocols, suppressTactics bool,
+) (string, error) {
 	if baseJSON == "" {
 		return "", fmt.Errorf("缺少官方 client.config（SponsorId / 服务器列表 URL / 签名公钥都在里面）")
 	}
@@ -430,6 +649,55 @@ func buildPsiphonConfig(baseJSON string, tunFD int, dataDir, upstream, dns, regi
 	cfg["LocalSocksProxyPort"] = 0
 	cfg["LocalHttpProxyPort"] = 0
 	cfg["DisableLocalHTTPProxy"] = true
+
+	// 安卓端不下载 Windows .exe 升级包，也不传回遥测，省下死链重试和日志噪音。
+	cfg["EnableUpgradeDownload"] = false
+	cfg["EnableFeedbackUpload"] = false
+
+	// 让 CDN 镜像（Fastly 等）首轮即可参与拉取，不再先死等 S3 失败两轮（每次浪费 20s）。
+	clearOnlyAfterAttempts(cfg, "RemoteServerListURLs")
+	clearOnlyAfterAttempts(cfg, "ObfuscatedServerListRootURLs")
+
+	// **有上游代理时必须关掉 tactics**（2026-11-28 真机，订阅模式赛风连不上的根因）。
+	//
+	// 走的链路是这样断的：
+	//
+	//	① 配了 UpstreamProxyURL → tunnel-core 判定「隧道拨号要经上游代理」
+	//	   （config.TunnelDialsUseUpstreamProxy）。
+	//	② tactics 请求照常走，服务端下发的 InitialLimitTunnelProtocols 是
+	//	   [INPROXY-WEBRTC-SSH, INPROXY-WEBRTC-OSSH, INPROXY-WEBRTC-QUIC-OSSH]。
+	//	   in-proxy 是 Psiphon 自己的浏览器中继协议族（走 WebRTC），只在
+	//	   「客户端同时当代理节点」这类场景用。
+	//	③ dialParameters 里再过一道 TunnelProtocolSupportsUpstreamProxy：
+	//	   in-proxy 协议**恰恰不支持**上游代理（它自己要当传输层），
+	//	   于是被这条规则反过来全部剔掉 —— 一个候选都不剩。
+	//
+	// 真机日志的两行对照就是铁证：
+	//	WARP 前置：count=410，initialLimitTunnelProtocols=[]
+	//	订阅前置：count=14，initialLimitTunnelProtocols=[INPROXY-WEBRTC-*]
+	// 14 个候选逐个被 SkipServerEntry 掉，1 分钟后报「没有建立隧道」。
+	// 这就是「更新节点和延迟测试都行、选日本节点连接却失败」的原因 ——
+	// 地区刷新是单独一条 Psiphon（能通），真正连接时协议族已经被清空了。
+	//
+	// 关掉 tactics 之后就不再有 InitialLimitTunnelProtocols，协议集合回到
+	// client.config 里的 LimitTunnelProtocols（OSSH / TLS-OSSH / MEEK / SHADOWSOCKS
+	// 全都能过上游代理），候选数和 WARP 前置一致。
+	//
+	// 代价：tactics 还会下发服务器列表、端口、指纹等参数，关掉后这些用默认值。
+	// 但走上游代理时这些参数本来就取不到（in-proxy 那套参数与上游代理互斥），
+	// 用默认值反而更稳。
+	if suppressTactics && upstream != "" {
+		cfg["DisableTactics"] = true
+		// 显式收窄到「能过上游代理」的协议族。不写也可以（client.config 里已有
+		// 8 个 OSSH 族协议，全部支持上游代理），写出来是为了让日志一眼能看出
+		// 这次用的是哪一族 —— 排查时不用再去翻 client.config。
+		cfg["LimitTunnelProtocols"] = upstreamProxyTunnelProtocols
+	}
+
+	if preferFastProtocols && upstream != "" {
+		// 流量已经在 WARP 上游里，不需要 MEEK CDN 轮询降速；优先高速 OSSH 族协议。
+		cfg["LimitTunnelProtocols"] = []string{"OSSH", "TLS-OSSH", "SHADOWSOCKS-OSSH"}
+	}
 
 	cfg["DataRootDirectory"] = dataDir
 	cfg["UpstreamProxyURL"] = upstream
@@ -466,6 +734,18 @@ func buildPsiphonConfig(baseJSON string, tunFD int, dataDir, upstream, dns, regi
 	return string(b), nil
 }
 
+func clearOnlyAfterAttempts(cfg map[string]any, key string) {
+	rawList, ok := cfg[key].([]any)
+	if !ok {
+		return
+	}
+	for _, item := range rawList {
+		if m, ok := item.(map[string]any); ok {
+			m["OnlyAfterAttempts"] = 0
+		}
+	}
+}
+
 // startPsiphon 装配配置、启动 controller 并等到就绪。
 //
 // readyTimeout 由调用方给：Psiphon 叠加会重试上游端点，单次尝试不能吃掉全部预算。
@@ -482,6 +762,10 @@ var psiphonTunProvider func() (int, error)
 func SetPsiphonTunProvider(f func() (int, error)) { psiphonTunProvider = f }
 
 func startPsiphon(ctx context.Context, o PsiphonOptions, underlaySocks string, readyTimeout time.Duration) (*psiphonExit, error) {
+	return startPsiphonWithMode(ctx, o, underlaySocks, readyTimeout, false)
+}
+
+func startPsiphonWithMode(ctx context.Context, o PsiphonOptions, underlaySocks string, readyTimeout time.Duration, preferFastProtocols bool) (*psiphonExit, error) {
 	if o.TunFD <= 0 && !o.RegionsOnly {
 		// 上游已经通了，现在才接管流量。
 		if psiphonTunProvider == nil {
@@ -508,7 +792,7 @@ func startPsiphon(ctx context.Context, o PsiphonOptions, underlaySocks string, r
 	if underlaySocks != "" {
 		upstream = "socks5://" + underlaySocks
 	}
-	cfgJSON, err := buildPsiphonConfig(o.ClientConfigJSON, o.TunFD, o.DataDir, upstream, o.DNS, o.EgressRegion)
+	cfgJSON, err := buildPsiphonConfigWithMode(o.ClientConfigJSON, o.TunFD, o.DataDir, upstream, o.DNS, o.EgressRegion, preferFastProtocols, o.SuppressTactics)
 	if err != nil {
 		return nil, err
 	}
@@ -517,8 +801,85 @@ func startPsiphon(ctx context.Context, o PsiphonOptions, underlaySocks string, r
 	}
 
 	ex := newPsiphonExit(o.EgressRegion)
+	// 把 tun fd 交给 Psiphon = 走 packet tunnel，数据面还要单独等一条 SSH 通道。
+	// fd 为 0（RegionsOnly）时不存在这条通道，waitDataPlane 直接放行。
+	ex.packetTunnel = o.TunFD > 0 && !o.RegionsOnly
 	provider := &psiphonProvider{ex: ex, dns: o.DNS, report: o.report}
-	o.report("启动 Psiphon（进程内）…")
+
+	// **数据面重试**（2026-11-28 真机根因的兜底）。
+	//
+	// tunnel-core 对 packet tunnel 通道只有一次机会：DialPacketTunnelChannel 失败
+	// 后 packetTunnelTransport.UseTunnel 直接 return（源码注释 "TODO: retry?"），
+	// 之后这个 controller 的 getChannel 永远返回不了，系统 tun 的包全部丢弃。
+	// 也就是说**失败是粘住的**，只能整个 controller 重来。
+	//
+	// 只在**确实拿到失败回执**时才重来（waitDataPlane 的 timeout=0 形态）：
+	// 通道是懒触发的，连接阶段通常根本没有包去触发它，回执也就不会来。
+	// 这一点必须钉住 —— 按「等满 20 秒没有回执就重试」写过一版，结果健康的
+	// 会话也要重试三次，每次连接白白多花一分钟，比原来的慢更糟。
+	retries := 1
+	if ex.packetTunnel {
+		// 失败回执的形态是真机日志里的
+		// `dial packet tunnel channel failed: ...#678: EOF`：到得晚、且只在
+		// 用户开始用网之后。给它 3 次机会，但每次都**只查已到达的回执**。
+		retries = 3
+	}
+	var lastErr error
+	for try := 0; try < retries; try++ {
+		if try > 0 {
+			o.report(fmt.Sprintf("Psiphon 数据面通道报错，重建隧道重试（%d/%d）…", try+1, retries))
+			psi.Stop()
+			// 给 controller 时间释放 datastore 锁与监听端口：紧接着 Start 会
+			// 直接得到 "already started"（见下面那段 already started 处理）。
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+			}
+			// 每次重试都是新的 controller，判据也要重置，否则上一轮的失败回执
+			// 会让 waitDataPlane 立刻再失败一次。
+			ex.resetDataPlane()
+		}
+		if lastErr = startPsiphonController(cfgJSON, provider, o); lastErr != nil {
+			continue
+		}
+		if err := ex.waitReady(ctx, readyTimeout, o.report); err != nil {
+			lastErr = err
+			// 「地区不提供」是确定性失败，重试没有任何意义。
+			if ex.regionErrNow() != "" {
+				break
+			}
+			continue
+		}
+		// **隧道就绪 ≠ 能用**：把 tun fd 交给 Psiphon 时，系统 tun 上的包走的是
+		// 隧道之上另开的一条 SSH 通道（tun@psiphon.ca）。这条通道建不起来时，
+		// tunnel-core 只发一条 warning 就放弃（源码 "TODO: retry?"），之后
+		// getChannel 永久阻塞 —— 隧道在、SOCKS 在、SOCKS 上的出口验证也能过，
+		// 但系统 tun 一个包都不转发。用户看到的就是「已连接、上下行 0、
+		// 国内外全打不开」（2026-11-28 真机，日志里
+		// `dial packet tunnel channel failed: ... EOF`）。
+		//
+		// 但**不能在这里等成功回执**：那条通道是懒触发的（有包要发才拨），
+		// 连接阶段通常一个包都没发，成功回执根本不会来（真机两次健康会话都没有）。
+		// 所以这里只做一件事：把**已经异步到达的失败回执**转成错误，让上层换前置。
+		// 真正的数据面健康交给运行期看门狗（见 waitDataPlane 的说明）。
+		if err := ex.waitDataPlane(ctx, 0); err != nil {
+			lastErr = err
+			continue
+		}
+		lastErr = nil
+		break
+	}
+	if lastErr != nil {
+		psi.Stop()
+		return nil, lastErr
+	}
+	return ex, nil
+}
+
+// startPsiphonController 起一次 controller（含 already started / datastore 两种
+// 已知失败的补救）。失败时返回错误，成功时 controller 已经在跑。
+func startPsiphonController(cfgJSON string, provider *psiphonProvider, o PsiphonOptions) error {
 	// 第四个参数 useDeviceBinder=true：Psiphon 的 socket 必须被排除出系统 VPN。
 	// 后两个 false：不使用 IPv6 合成器与 IPv6 路由探测。
 	startErr := psi.Start(cfgJSON, "", "", provider, true, false, false)
@@ -531,25 +892,48 @@ func startPsiphon(ctx context.Context, o PsiphonOptions, underlaySocks string, r
 		time.Sleep(400 * time.Millisecond)
 		startErr = psi.Start(cfgJSON, "", "", provider, true, false, false)
 	}
+	if startErr != nil && looksLikeDatastoreError(startErr) && resetSeededPsiphonData(o.DataDir) {
+		// 随包的种子 datastore 与当前 tunnel-core 不兼容（它来自电脑版的
+		// psiphon.exe，版本可能不同）。清掉它退回「自己下载服务器列表」——
+		// 慢一点，但不能因为一份预置数据把赛风整个弄挂。
+		o.report("Psiphon 预置数据打不开，已清除并重试（首次会重新下载服务器列表）")
+		startErr = psi.Start(cfgJSON, "", "", provider, true, false, false)
+	}
 	if startErr != nil {
-		return nil, fmt.Errorf("启动 Psiphon 失败: %w", startErr)
+		return fmt.Errorf("启动 Psiphon 失败: %w", startErr)
 	}
-	// 这里**不要** ClaimTunFD：Psiphon 的 packet tunnel 是 dup 一份 fd 自己用
-	// （psiphon/common/tun/tun_unix.go:fileFromFD），原 fd 始终留在我们手上。
-	// 所以它既是失败路径要关的对象，也是 Session.Close 要关的对象 —— 之前误以为
-	// 「已接管」，结果失败/断开后系统 VPN 一直挂着（实测只有杀进程才恢复）。
-	stopOnError := true
-	defer func() {
-		if stopOnError {
-			psi.Stop()
-		}
-	}()
+	return nil
+}
 
-	if err := ex.waitReady(ctx, readyTimeout, o.report); err != nil {
-		return nil, err
+// looksLikeDatastoreError 判断启动失败是不是「datastore 打不开」这一类。
+//
+// 只有这一类才值得清掉随包种子重试：网络问题、服务器列表签名问题清掉它也没用，
+// 反而把一份能用的预置数据删了。
+func looksLikeDatastoreError(err error) bool {
+	s := strings.ToLower(err.Error())
+	for _, k := range []string{"datastore", "boltdb", "bolt", "database", "mmap"} {
+		if strings.Contains(s, k) {
+			return true
+		}
 	}
-	stopOnError = false
-	return ex, nil
+	return false
+}
+
+// resetSeededPsiphonData 在「随包种子 datastore 打不开」时把它清掉，返回是否清过。
+//
+// 只在 Kotlin 侧写过 `.seeded` 标记时动手（见 EngineBridge.seedPsiphonData）：
+// 用户自己跑出来的 datastore 绝不删。
+func resetSeededPsiphonData(dataDir string) bool {
+	if dataDir == "" {
+		return false
+	}
+	marker := filepath.Join(dataDir, ".seeded")
+	if _, err := os.Stat(marker); err != nil {
+		return false
+	}
+	_ = os.RemoveAll(filepath.Join(dataDir, "ca.psiphon.PsiphonTunnel.tunnel-core"))
+	_ = os.Remove(marker)
+	return true
 }
 
 // underlayProtos 给出 Psiphon 上游要按顺序试的协议。
@@ -563,10 +947,30 @@ func underlayProtos(proto string) []string {
 	if proto == "" {
 		proto = protoAWG
 	}
-	if proto == protoAWG {
-		return []string{protoAWG}
+	out := make([]string, 0, 4)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		for _, x := range out {
+			if x == p {
+				return
+			}
+		}
+		out = append(out, p)
 	}
-	return []string{proto, protoAWG}
+	// 上次成功建起上游的协议先试（见 lastGoodUnderlay）：2026-11-25 真机里
+	// awg 的 28 个候选全部「握手成功、数据面不通」，而 masque 一次就通。
+	// 不排在最前，每次连 Psiphon 都要白烧 60s 才轮到能用的那条路。
+	add(rememberUnderlayHint())
+	add(proto)
+	// 其余协议补齐（以前只到 awg 就结束）：masque / masque-h2 在这张网里
+	// 经常是唯一能过的，只试 [用户协议, awg] 会让 Psiphon 在 awg 数据面死掉时
+	// 彻底连不上。总时长仍由 psiphonTotalBudget 封顶。
+	add(protoAWG)
+	add(protoMASQUE)
+	add(protoMASQUEH2)
+	return out
 }
 
 // DialPsiphon establishes "underlay tunnel + in-process Psiphon exit" and makes
@@ -577,16 +981,22 @@ func DialPsiphon(ctx context.Context, o PsiphonOptions) (*Session, error) {
 	if o.UnderlayProto == "" {
 		o.UnderlayProto = protoAWG
 	}
+	// 订阅模式：载体是外部 SOCKS（mihomo → 订阅节点），没有 WARP 上游可换，
+	// 直接单次尝试；失败原因原样抛出（节点不通 / client.config 缺失）。
+	if strings.TrimSpace(o.UnderlaySocks) != "" {
+		sess, _, err := dialPsiphonOnce(ctx, o, "", psiphonTotalBudget, !o.RegionsOnly)
+		if err != nil {
+			return nil, err
+		}
+		return sess, nil
+	}
 	deadline := time.Now().Add(psiphonTotalBudget)
 	protos := underlayProtos(o.UnderlayProto)
 	var lastErr error
 	tried := 0
+	masqueSpeedChecked := false
 
 	// 只走 WARP 前置：不用直连。
-	//
-	// 用户明确要求（2026-11-09）。实测直连虽然也能把 Psiphon 隧道拉起来，
-	// 但它走的是本机裸网络，在这张网里经常刚建立就被掐、出口验证吃不到数据，
-	// 观感是「时好时坏」。统一走 WARP 前置至少是同一条已知可用的链路。
 	for pi, proto := range protos {
 		o.UnderlayProto = proto
 		skip := ""
@@ -601,7 +1011,8 @@ func DialPsiphon(ctx context.Context, o PsiphonOptions) (*Session, error) {
 			}
 			tried++
 			perProto++
-			sess, used, err := dialPsiphonOnce(ctx, o, skip, remaining)
+			preferFast := !o.RegionsOnly && attempt == 1
+			sess, used, err := dialPsiphonOnceSpeedAware(ctx, o, skip, remaining, preferFast, &masqueSpeedChecked)
 			if err == nil {
 				return sess, nil
 			}
@@ -634,37 +1045,79 @@ func DialPsiphon(ctx context.Context, o PsiphonOptions) (*Session, error) {
 	return nil, fmt.Errorf("%w（共试了 %d 次上游）%s", lastErr, tried, underlayHint(o.UnderlayProto))
 }
 
+// dialPsiphonOnceSpeedAware 与 dialPsiphonOnce 相同，但当默认 WG/AWG 上游单流明显受限
+// 时会顺手拉一条 masque 做 1.5s 对比，择优后再叠加 Psiphon（避免死盯限速通道）。
+func dialPsiphonOnceSpeedAware(
+	ctx context.Context, o PsiphonOptions, skip string, remaining time.Duration,
+	preferFastProtocols bool, masqueChecked *bool,
+) (*Session, string, error) {
+	return dialPsiphonOnceImpl(ctx, o, skip, remaining, preferFastProtocols, masqueChecked)
+}
+
 // dialPsiphonOnce 是一次完整的「拨上游 → 叠加 Psiphon → 出口实测」。
 //
 // 返回的 used 是本次用到的上游端点：失败时上层要靠它把端点排除掉再重试。
-func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaining time.Duration) (*Session, string, error) {
+func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaining time.Duration, preferFastProtocols bool) (*Session, string, error) {
+	return dialPsiphonOnceImpl(ctx, o, skip, remaining, preferFastProtocols, nil)
+}
+
+func dialPsiphonOnceImpl(
+	ctx context.Context, o PsiphonOptions, skip string, remaining time.Duration,
+	preferFastProtocols bool, masqueChecked *bool,
+) (*Session, string, error) {
 	underlayProto := o.UnderlayProto
 
-	// 上游可以是**任意一种**传输：它们的职责只是「把出口做成一个本地 SOCKS 端口」，
-	// WG / AWG / MASQUE / WARP-in-WARP 都能做到（netstack 模式下各自会开 SOCKS）。
-	//
-	// 这里必须走 Dial 而不是直接调某个具体拨号函数：Dial 才做协议分派，也才会
-	// 调 Options.fill() 补默认值。踩过：直接调 dialWGTunnel 时 Ports 是空的，
-	// 一个候选都不试就报「0 次尝试都没握手成功」——Psiphon 开着时连 WG 都连不上。
-	// 单次尝试不能吃掉全部预算：外面还有「换端点 / 换协议」的重试（见 DialPsiphon）。
+	// 订阅模式：载体是外部 SOCKS（mihomo mixed-port → 订阅节点），
+	// 不建 WARP 上游、不动全局 tunFD —— 与电脑版 SUB-EXIT 选 Psiphon 同构。
+	if strings.TrimSpace(o.UnderlaySocks) != "" {
+		upSocks := strings.TrimSpace(o.UnderlaySocks)
+		under := &Session{}
+		o.report("Psiphon 上游：订阅节点（本地 SOCKS " + upSocks + "，不建 WARP）")
+		// 就绪窗口与 WARP 那条路一致（25–60s）：以前固定 180s，一次尝试就能把
+		// 外层的 180s 预算吃光，上层「换一个前置再试」根本没机会执行。
+		readyTimeout := psiphonReadyTimeout
+		if remaining > 0 && remaining < readyTimeout {
+			readyTimeout = remaining
+		}
+		if readyTimeout > 60*time.Second {
+			readyTimeout = 60 * time.Second
+		}
+		if readyTimeout < 25*time.Second {
+			readyTimeout = 25 * time.Second
+		}
+		ex, err := startPsiphonWithMode(ctx, o, upSocks, readyTimeout, preferFastProtocols)
+		if err != nil {
+			return nil, "", err
+		}
+		ip, country, ok := probeViaSocks(ctx, ex.SocksAddr(), o.VerifyTimeout)
+		if !ok {
+			ex.stop()
+			return nil, "", fmt.Errorf("Psiphon 已连接但出口验证失败（SOCKS %s）", ex.SocksAddr())
+		}
+		under.ExitIP, under.Country = ip, country
+		under.psiphon = ex
+		under.tunFD = o.TunFD
+		o.report(fmt.Sprintf("Psiphon 出口 %s (%s)，前置：订阅节点", ip, country))
+		return under, "", nil
+	}
+
 	budget := o.Budget
 	if budget <= 0 || (remaining > 0 && remaining < budget) {
 		budget = remaining
 	}
+	// 与刷新/测速/其他连接串行：改全局 tunFD 的窗口不能被并发进入。
+	release, err := enterUnderlay(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	defer release()
 	savedTunFD := tunFD
 	savedMTU := tunMTU
 	tunFD = 0 // 系统 tun fd 这一轮归 Psiphon 的 packet tunnel，上游退成 netstack
-	// 上游是 WARP：netstack 必须按 WARP 的 **1280** 建。
-	//
-	// 绝不能沿用 Psiphon 自己 tun 的 1500：1500 的包 WARP 封不进去，握手（小包）
-	// 能过、数据（大包）一个字节都发不出。真机日志就是这一条 ——
-	// `netstack 数据面（全局 tunFD 0→0, tunMTU 1500）` 之后 14 个端点全部
-	// 「握手成功、数据面不通」；而同一批端点在没有 Psiphon 会话残留时（tunMTU
-	// 还是 1280）是通的。
 	tunMTU = 1280
 	defer func() { tunMTU = savedMTU }()
 	o.report(fmt.Sprintf("Psiphon 上游：netstack 数据面（全局 tunFD %d→0, tunMTU %d）", savedTunFD, tunMTU))
-	under, err := Dial(ctx, Options{
+	dialOpts := Options{
 		Proto:            underlayProto,
 		Endpoint:         o.UnderlayEndpoint,
 		Prefer:           o.UnderlayPrefer,
@@ -675,22 +1128,55 @@ func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaini
 		VerifyTimeout:    o.VerifyTimeout,
 		Budget:           budget,
 		SocksListen:      psiphonUnderlayListen,
-		// 这个端口是 Psiphon 唯一的上游入口：bind 失败必须让整次尝试失败，
-		// 否则隧道看起来通了、Psiphon 却一个字节也发不出去。
-		SocksRequired: true,
-		// 它是内部入口，不是给用户/局域网的本地代理（那是下面单独开的那一个）。
-		SocksInternal: true,
-		// 上游只有一个本地 SOCKS 端口，不能并发拨号（见 Options.NoHedge）。
-		NoHedge: true,
-		Report:  o.Report,
-	})
+		SocksRequired:    true,
+		SocksInternal:    true,
+		NoHedge:          true,
+		// 上游必须真的能过数据：只通 TCP 的端点在 Psiphon 这里表现为
+		// 「controller 一个隧道都建不起来」，日志只有 no active tunnels。
+		RequireEgress: true,
+		// 速度地板：端点池里 17 MB/s 和 0.7 MB/s 的端点同时存在，只取「第一个
+		// 能过验证的」等于抽奖（用户：以前 100 多兆、现在几兆）。
+		MinSpeedBps: 1_500_000,
+		SpeedTries:  2,
+		Report:      o.Report,
+	}
+	under, err := Dial(ctx, dialOpts)
+	if err == nil && !o.RegionsOnly && o.UnderlayEndpoint == "" && masqueChecked != nil && !*masqueChecked &&
+		(underlayProto == protoAWG || underlayProto == protoWG) && under.tn != nil && under.tn.stack() != nil {
+		baseBps := measureUnderlaySingleBps(ctx, under.tn.stack())
+		if baseBps > 0 && baseBps < 500*1024 {
+			*masqueChecked = true
+			o.report(fmt.Sprintf("当前 %s 上游单流 ≈%d KB/s（偏慢），自动对比 masque 提速…", underlayProto, baseBps/1024))
+			mBudget := 15 * time.Second
+			if remaining > 0 && remaining/2 < mBudget {
+				mBudget = remaining / 2
+			}
+			mOpts := dialOpts
+			mOpts.Proto = protoMASQUE
+			mOpts.Prefer = ""
+			mOpts.Skip = ""
+			mOpts.Budget = mBudget
+			if mSess, merr := Dial(ctx, mOpts); merr == nil && mSess.SocksAddr() != "" {
+				mBps := measureUnderlaySingleBps(ctx, mSess.tn.stack())
+				if mBps >= 500*1024 || mBps > baseBps*3/2 {
+					o.report(fmt.Sprintf("masque 单流 ≈%d KB/s（快于 %s ≈%d KB/s），切换为当前上游",
+						mBps/1024, underlayProto, baseBps/1024))
+					under.Close()
+					under = mSess
+					underlayProto = protoMASQUE
+				} else {
+					mSess.Close()
+					o.report(fmt.Sprintf("masque 单流 ≈%d KB/s 未明显优于 %s，保持当前上游", mBps/1024, underlayProto))
+				}
+			}
+		}
+	}
 	tunFD = savedTunFD
 	if err != nil {
-		// 上游建不起来大多是「这个端点 / 这个协议在这张网里过不去」，值得换端点
-		// 甚至换协议再试 —— 这正是「赛风一直连不上」最常见的根因。
 		return nil, "", fmt.Errorf("%w: Psiphon 上游（%s）建立失败: %v",
 			errUnderlayUnstable, underlayProto, err)
 	}
+	under.UnderlayProto = underlayProto
 	used := under.Endpoint
 	upSocks := under.SocksAddr()
 	if upSocks == "" {
@@ -701,15 +1187,6 @@ func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaini
 	o.report(fmt.Sprintf("上游就绪（%s 出口 %s，本地 SOCKS %s），叠加 Psiphon…",
 		underlayProto, under.ExitIP, upSocks))
 
-	// 上游看门狗：这是 WG + Psiphon「等很久才失败」的根因。
-	//
-	// 端点常见的死法不是「握手失败」，而是握手成功、连出口验证都过了，然后十几秒
-	// 后被掐断。Psiphon 偏偏就栽在这十几秒里：它刚拿到上游 SOCKS，正在逐个协议
-	// 试拨，所有 TCP 都打空，最后报「180s 内没有建立隧道」—— 用户看到的是漫长
-	// 等待后的失败，日志里还只有一堆 meek/TLS 错误，看不出是上游已经死了。
-	//
-	// 这里每 6s 经上游自己的 SOCKS 探一次；连续 2 次不通就中止叠加，并把原因
-	// 直接写进错误里。成功路径零代价（探测在后台，不阻塞 Psiphon 启动）。
 	watchCtx, watchCancel := context.WithCancel(ctx)
 	defer watchCancel()
 	var underlayDead atomic.Bool
@@ -721,7 +1198,7 @@ func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaini
 				return
 			case <-time.After(psiphonUnderlayProbeGap):
 			}
-			if _, _, ok := probeViaSocks(watchCtx, upSocks, 6*time.Second); ok {
+			if probeWatchdogSocks(watchCtx, upSocks, 8*time.Second) {
 				fails = 0
 				continue
 			}
@@ -735,27 +1212,30 @@ func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaini
 		}
 	}()
 
-	// 单次尝试等 Psiphon 就绪的上限不能吃掉全部预算，否则一次就把三次机会耗光。
 	readyTimeout := psiphonReadyTimeout
 	if remaining < readyTimeout {
 		readyTimeout = remaining
 	}
-	ex, err := startPsiphon(watchCtx, o, upSocks, readyTimeout)
+	if readyTimeout > 60*time.Second {
+		readyTimeout = 60 * time.Second
+	}
+	if readyTimeout < 25*time.Second {
+		readyTimeout = 25 * time.Second
+	}
+	ex, err := startPsiphonWithMode(watchCtx, o, upSocks, readyTimeout, preferFastProtocols)
 	if err != nil {
 		under.Close()
 		if underlayDead.Load() {
 			return nil, used, fmt.Errorf("%w: 上游（%s）在 Psiphon 建立前被掐断（连续 %d 次探测无响应）: %v",
 				errUnderlayUnstable, underlayProto, psiphonUnderlayFailLimit, err)
 		}
-		// 其余都是硬错误（缺 client.config、地区不提供、Psiphon 侧起不来）。
 		return nil, used, err
 	}
-	// 就绪之后看门狗收工：之后「出口还在不在」由会话自身的探测负责，
-	// 这里再探只会重复，还会把预算烧在一次已经成功的连接上。
 	watchCancel()
 
 	// 「只取地区列表」：隧道已就绪，列表已经上报，没必要接管流量或测出口。
 	if o.RegionsOnly {
+		rememberUnderlayProto(underlayProto)
 		under.psiphon = ex
 		under.tunFD = 0
 		o.report(fmt.Sprintf("Psiphon 上报可用地区 %d 个", len(PsiphonRegions())))
@@ -763,11 +1243,9 @@ func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaini
 	}
 
 	// 出口实测必须走 Psiphon 的 SOCKS：这样界面上的 IP/国家就是 Psiphon 的出口，
-	// 而不是上游 WARP 的 —— 桌面版历史上正是把这两个混在一起才「显示的不是」。
+	// 而不是上游 WARP 的。
 	ip, country, ok := probeViaSocks(ctx, ex.SocksAddr(), o.VerifyTimeout)
 	if !ok {
-		// 分清两种死法：上游同时也不通 → 端点被掐，换端点有意义；
-		// 上游还通 → Psiphon 那一侧的问题，换端点没用，直接报。
 		_, _, upOK := probeViaSocks(ctx, upSocks, 8*time.Second)
 		psi.Stop()
 		under.Close()
@@ -777,24 +1255,59 @@ func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaini
 		return nil, used, fmt.Errorf("Psiphon 已连接但出口验证失败（/meta 与 /trace 都没通过 SOCKS %s）", ex.SocksAddr())
 	}
 
+	rememberUnderlayProto(underlayProto)
 	under.ExitIP, under.Country = ip, country
 	under.psiphon = ex
-	// 原 tun fd 归我们（Psiphon 只 dup 了副本），会话结束时必须由我们关掉，
-	// 否则断开后系统 VPN 一直挂着 —— 见 session.go 的 Session.tunFD。
 	under.tunFD = o.TunFD
 	o.report(fmt.Sprintf("Psiphon 出口 %s (%s)", ip, country))
 
-	// 面向用户的本地 SOCKS（本地代理 / 局域网共享）。
-	//
-	// Psiphon 自己的 SOCKS 只绑 127.0.0.1，同一 Wi-Fi 的电脑根本连不上；
-	// 上游那条又是内部监听。所以要在这里再开一个，**链式经 Psiphon 的 SOCKS**
-	// 出去（见 socksPath），否则局域网借到的是 WARP 上游的出口，地区就错了。
 	if o.SocksListen != "" {
 		if !under.startSocksAt(ctx, o.SocksListen, o.report, nil, false) {
 			o.report("注意：Psiphon 已连接，但本地代理端口没起来（局域网共享不可用）")
 		}
 	}
 	return under, used, nil
+}
+
+// RememberedUnderlayOr returns the last known working underlay protocol, or fallback.
+func RememberedUnderlayOr(fallback string) string {
+	if h := rememberUnderlayHint(); h != "" {
+		return h
+	}
+	return fallback
+}
+
+// OpenPsiphonUnderlayWithFallback 建一条带本地 SOCKS 的 WARP 上游（按最近可用协议优先并自动回退），
+// 供「地区测速」在多个国家之间复用。
+func OpenPsiphonUnderlayWithFallback(ctx context.Context, o PsiphonOptions) (*Session, error) {
+	protos := underlayProtos(o.UnderlayProto)
+	var lastErr error
+	for i, proto := range protos {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
+		attempt := o
+		attempt.UnderlayProto = proto
+		if i > 0 {
+			attempt.UnderlayPrefer = ""
+			attempt.Budget = 20 * time.Second
+			o.report(fmt.Sprintf("地区测速上游换 %s 再试…", proto))
+		}
+		sess, err := OpenPsiphonUnderlay(ctx, attempt)
+		if err == nil {
+			rememberUnderlayProto(proto)
+			return sess, nil
+		}
+		lastErr = err
+		o.report(fmt.Sprintf("地区测速上游 %s 失败：%v", proto, err))
+	}
+	if lastErr == nil {
+		lastErr = errors.New("没有可用的 WARP 上游协议")
+	}
+	return nil, lastErr
 }
 
 // OpenPsiphonUnderlay 建一条**带本地 SOCKS 端口**的 WARP 上游，供「地区测速」
@@ -804,6 +1317,11 @@ func dialPsiphonOnce(ctx context.Context, o PsiphonOptions, skip string, remaini
 // 而 Psiphon 必须有一个上游 SOCKS 才能挂上去（真机现象：复用它建上游，随后
 // 每个端点都「数据面不通」，因为根本没有 SOCKS 可给 Psiphon）。
 func OpenPsiphonUnderlay(ctx context.Context, o PsiphonOptions) (*Session, error) {
+	release, err := enterUnderlay(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	saved := tunFD
 	tunFD = 0
 	sess, err := Dial(ctx, Options{
@@ -819,7 +1337,10 @@ func OpenPsiphonUnderlay(ctx context.Context, o PsiphonOptions) (*Session, error
 		SocksRequired:    true,
 		SocksInternal:    true,
 		NoHedge:          true,
-		Report:           o.Report,
+		// 地区测速的上游要带 27 条 controller 的流量：只通 TCP 的端点会让
+		// 所有地区一起报 no active tunnels（真机 2026-11-28）。
+		RequireEgress: true,
+		Report:        o.Report,
 	})
 	tunFD = saved
 	if err != nil {
@@ -833,7 +1354,11 @@ func OpenPsiphonUnderlay(ctx context.Context, o PsiphonOptions) (*Session, error
 }
 
 // ProbePsiphonRegion 用**一条已经就绪的上游 SOCKS** 把 Psiphon 拉到指定地区，
-// 测一次下载速度后停掉。返回 (就绪耗时 ms, 字节/秒, error)。
+// 量一次隧道内 TCP 往返延迟后停掉。返回 (延迟 ms, 0, error)。
+//
+// 只测延迟（用户 2026-11-28 要求）：地区列表用来选落地国家，用户要的是「连上
+// 之后一跳多久」；下载测速要多跑 3 条流 3–4 秒，而且「连上了但测不出速度」会
+// 把好地区判成失败（真机日志里 27 个地区就是这么全灭的）。
 //
 // 为什么要复用上游：真机日志（2026-11-09 15:22）里，逐个地区各建一条上游测完
 // 27 个之后，紧接着连接就失败了 —— `RemoteServerListResourceDownloadedBytes
@@ -859,13 +1384,75 @@ func ProbePsiphonRegion(
 	started := time.Now()
 	ex, err := startPsiphon(ctx, o, upSocks, timeout)
 	if err != nil {
-		return time.Since(started).Milliseconds(), 0, err
+		return 0, 0, err
 	}
 	ms := time.Since(started).Milliseconds()
-	// 多流并发 + 稳态窗口（与 speedtest 同口径），一次约 3–4 秒。
-	bps := ProbeSpeedViaSocks(ctx, ex.SocksAddr(), 10*time.Second)
+	// 就绪之后隧道里量 TCP 往返（中位数），不再做下载测速。
+	rtt, ok := ProbeLatencyViaSocks(ctx, ex.SocksAddr(), 4, 6*time.Second)
 	ex.stop()
-	return ms, bps, nil
+	if !ok {
+		if ms <= 0 {
+			ms = 1
+		}
+		// 隧道建起来了但探测不通：保留就绪耗时，明确说「测不出延迟」。
+		return 0, 0, fmt.Errorf("隧道已建立但探测请求全部失败（就绪 %dms）", ms)
+	}
+	return rtt, 0, nil
+}
+
+// ProbeLatencyViaSocks 经 SOCKS5 连续拨 tries 次同一目标，返回中位数延迟（毫秒）。
+//
+// 第一次丢掉：它包含 SOCKS 握手 + 目标侧冷启动，不代表稳定延迟。
+func ProbeLatencyViaSocks(ctx context.Context, socksAddr string, tries int, perTry time.Duration) (int64, bool) {
+	if socksAddr == "" {
+		return 0, false
+	}
+	if tries < 2 {
+		tries = 2
+	}
+	if perTry <= 0 {
+		perTry = 6 * time.Second
+	}
+	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	if err != nil {
+		return 0, false
+	}
+	cd, ok := dialer.(proxy.ContextDialer)
+	if !ok {
+		return 0, false
+	}
+	addr := net.JoinHostPort(probeSpeedHost, "443")
+	samples := make([]int64, 0, tries)
+	for i := 0; i < tries; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		dctx, cancel := context.WithTimeout(ctx, perTry)
+		t0 := time.Now()
+		c, derr := cd.DialContext(dctx, "tcp", addr)
+		cancel()
+		if derr != nil || c == nil {
+			continue
+		}
+		_ = c.Close()
+		if i == 0 {
+			continue
+		}
+		ms := time.Since(t0).Milliseconds()
+		if ms <= 0 {
+			ms = 1
+		}
+		samples = append(samples, ms)
+	}
+	if len(samples) == 0 {
+		return 0, false
+	}
+	for i := 1; i < len(samples); i++ {
+		for j := i; j > 0 && samples[j] < samples[j-1]; j-- {
+			samples[j], samples[j-1] = samples[j-1], samples[j]
+		}
+	}
+	return samples[len(samples)/2], true
 }
 
 // ProbeSpeedViaSocks 经一个 SOCKS5 用多流并发量一次稳态吞吐（0 = 测不出）。
@@ -955,4 +1542,46 @@ func probeViaSocks(ctx context.Context, socksAddr string, timeout time.Duration)
 		return "", "", false
 	}
 	return s.ExitIP, s.Country, true
+}
+
+// probeWatchdogSocks 并行探测直连 IP literal 与 /meta，避免单一网址拥塞导致上游被误杀。
+func probeWatchdogSocks(ctx context.Context, socksAddr string, timeout time.Duration) bool {
+	if socksAddr == "" {
+		return false
+	}
+	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	if err != nil {
+		return false
+	}
+	cd, ok := dialer.(proxy.ContextDialer)
+	if !ok {
+		return false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	client := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext: func(c context.Context, network, addr string) (net.Conn, error) {
+				return cd.DialContext(c, network, addr)
+			},
+		},
+	}
+	urls := []string{traceIPURLs[0], metaURL}
+	ch := make(chan bool, len(urls))
+	for _, u := range urls {
+		u := u
+		go func() {
+			_, ok := fetchMeta(reqCtx, client, u)
+			ch <- ok
+		}()
+	}
+	for range urls {
+		if <-ch {
+			cancel()
+			return true
+		}
+	}
+	return false
 }

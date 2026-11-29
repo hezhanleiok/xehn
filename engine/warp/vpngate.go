@@ -34,6 +34,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/proxy"
 )
 
 // vpnGateAPI 是 VPN Gate 的公开节点接口。HTTPS 优先，明文只作回退。
@@ -525,6 +527,13 @@ type VPNGateFetchOptions struct {
 	UnderlayProto    string
 	UnderlayEndpoint string
 	UnderlayPrefer   string
+	// UnderlaySocks 非空 = **不建 WARP 隧道**，经这个本地 SOCKS5（订阅模式的
+	// mihomo mixed-port → 订阅节点）抓列表。
+	//
+	// 订阅模式下用户明确要求「只能用订阅节点做前置」：这条订阅本来就能直连
+	// （节点是用户自己测过的），再偷偷建一条 WARP 隧道去抓 vpngate.net，既违背
+	// 选择、又会把速度/成功率拖到一个随机端点上。
+	UnderlaySocks    string
 	IPv6             bool
 	Timeout          time.Duration
 	HandshakeTimeout time.Duration
@@ -572,6 +581,10 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 	client := &http.Client{Timeout: 15 * time.Second}
 	if stack != nil {
 		client = newStackHTTPClient(stack, 15*time.Second)
+	} else if strings.TrimSpace(o.UnderlaySocks) != "" {
+		// 订阅模式：补证也要经订阅节点，否则 ip-api / ipwho.is 直连被墙，
+		// 98 个节点全部退化成「未分类」。
+		client = newSocksHTTPClient(o.UnderlaySocks, 15*time.Second)
 	}
 	n, err := enrichWithIPAPI(enrichCtx, client, nodes)
 	enrichCancel()
@@ -615,7 +628,23 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 	}
 
 	// 实测 TCP 延迟（只对 tcp 节点；udp 节点保留自报 ping）。
-	probeLatency(ctx, stack, nodes, 8)
+	// 订阅模式下也经订阅节点拨，与用户随后连接走的链路一致。
+	var dialFn func(context.Context, string) (net.Conn, error)
+	switch {
+	case stack != nil:
+		dialFn = func(c context.Context, addr string) (net.Conn, error) {
+			return stack.tnet.DialContext(c, "tcp", addr)
+		}
+	case strings.TrimSpace(o.UnderlaySocks) != "":
+		if d, derr := proxy.SOCKS5("tcp", o.UnderlaySocks, nil, proxy.Direct); derr == nil {
+			if cd, ok := d.(proxy.ContextDialer); ok {
+				dialFn = func(c context.Context, addr string) (net.Conn, error) {
+					return cd.DialContext(c, "tcp", addr)
+				}
+			}
+		}
+	}
+	probeLatency(ctx, dialFn, nodes, 8)
 	sort.SliceStable(nodes, func(i, j int) bool {
 		a, b := nodes[i], nodes[j]
 		// 有实测用实测；没有实测的排在后面，而不是拿自报 ping 冒充。
@@ -635,18 +664,52 @@ func FetchVPNGate(ctx context.Context, o VPNGateFetchOptions) ([]VPNGateNode, er
 // **只有 WARP 前置一种方式**：vpngate.net 在受限网络里直连必然超时，先试直连
 // 只会让每次「刷新节点」都白等一次（真机日志里就是这样：8 秒直连超时，再走
 // WARP）。用户明确要求取消直连，这里不再保留那条分支。
+//
+// 抓取失败会**换一个上游端点重建再试一次**：真机 2026-11-28 日志里连续三次
+// 「Get https://www.vpngate.net/api/iphone/: context deadline exceeded」，
+// 而同一时刻上游握手是成功的 —— 说明拿到了一条「能握手、数据面半死」的上游，
+// 换一条就能过。只试一次等于把一次坏运气变成功能不可用。
 func fetchVPNGateTextWithFallback(ctx context.Context, o VPNGateFetchOptions) (string, *Session, error) {
+	// 订阅模式：前置就是订阅节点，**不建 WARP**。电脑版
+	// subscriptionCarrierConfig 也是这个做法（「vpngate.net 直连被墙时，
+	// 用用户选中的那个节点当载体」）。
+	if strings.TrimSpace(o.UnderlaySocks) != "" {
+		o.report("经订阅节点抓取 VPN Gate（不建 WARP）…")
+		text, err := fetchVPNGateText(ctx, nil, o)
+		if err != nil {
+			return "", nil, fmt.Errorf("经订阅节点抓取 VPN Gate 失败: %w", err)
+		}
+		return text, nil, nil
+	}
 	o.report("经 WARP 抓取 VPN Gate…")
-	sess, derr := dialFetchUnderlay(ctx, o)
-	if derr != nil {
-		return "", nil, fmt.Errorf("经 WARP 抓取 VPN Gate 失败（WARP 上游没建起来）：%w", derr)
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return "", nil, lastErr
+			}
+			return "", nil, ctx.Err()
+		}
+		attemptOpts := o
+		if attempt > 0 {
+			// 第二次不再用「上次成功的端点」：第一次就是带着它失败的。
+			attemptOpts.UnderlayPrefer = ""
+			o.report("抓取失败，换一个上游端点重建后再试一次…")
+		}
+		sess, derr := dialFetchUnderlay(ctx, attemptOpts)
+		if derr != nil {
+			lastErr = fmt.Errorf("经 WARP 抓取 VPN Gate 失败（WARP 上游没建起来）：%w", derr)
+			continue
+		}
+		text, err := fetchVPNGateText(ctx, sess.tn.stack(), o)
+		if err != nil {
+			sess.Close()
+			lastErr = fmt.Errorf("经 WARP 抓取 VPN Gate 失败: %w", err)
+			continue
+		}
+		return text, sess, nil
 	}
-	text, err := fetchVPNGateText(ctx, sess.tn.stack(), o)
-	if err != nil {
-		sess.Close()
-		return "", nil, fmt.Errorf("经 WARP 抓取 VPN Gate 失败: %w", err)
-	}
-	return text, sess, nil
+	return "", nil, lastErr
 }
 
 // dialFetchUnderlay 起一条只用于抓取的 WARP netstack 会话（tunFD=0）。
@@ -657,6 +720,11 @@ func fetchVPNGateTextWithFallback(ctx context.Context, o VPNGateFetchOptions) (s
 // 被掐」，换一种传输（wg 的裸 UDP、或 masque 的 HTTP/3）通常立刻就好。
 // 刷新节点是「什么都还没开始」的第一步，卡在这里等于整个功能不可用，必须自己找路。
 func dialFetchUnderlay(ctx context.Context, o VPNGateFetchOptions) (*Session, error) {
+	release, err := enterUnderlay(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	saved := tunFD
 	tunFD = 0
 	defer func() { tunFD = saved }()
@@ -666,6 +734,19 @@ func dialFetchUnderlay(ctx context.Context, o VPNGateFetchOptions) (*Session, er
 		handshake = 3 * time.Second
 	}
 	protos := protoFallbacks(o.UnderlayProto)
+	// 上次成功建起上游的协议排到最前（见 lastGoodUnderlay）：这条网络里 awg
+	// 常常整批「握手成功、数据面不通」，而 masque 一次就通。不这么排，每一轮
+	// 刷新节点都要先烧 30s+15s 才轮到它。
+	if hint := rememberUnderlayHint(); hint != "" && len(protos) > 1 && protos[0] != hint {
+		reordered := []string{hint}
+		for _, p := range protos {
+			if p != hint {
+				reordered = append(reordered, p)
+			}
+		}
+		protos = reordered
+		o.report(fmt.Sprintf("抓取上游：上次 %s 成功，本轮先试它", hint))
+	}
 	var lastErr error
 	for i, proto := range protos {
 		if ctx.Err() != nil {
@@ -697,12 +778,18 @@ func dialFetchUnderlay(ctx context.Context, o VPNGateFetchOptions) (*Session, er
 			IPv6:             o.IPv6,
 			Sample:           2,
 			HandshakeTimeout: handshake,
-			VerifyTimeout:    8 * time.Second,
-			Budget:           budget,
-			NoHedge:          true,
-			Report:           o.Report,
+			// IP 字面量优先：1-2s 出结论，6s 足够；原来 8s 会被 DNS 吃满，
+			// awg 的 30s 预算只够试 2-3 个端点（真机日志「刷新节点」要 60s+）。
+			VerifyTimeout: 6 * time.Second,
+			Budget:        budget,
+			NoHedge:       true,
+			// 抓取必须真的能过数据：只通 TCP 的端点会让随后的 GET 直接
+			// deadline exceeded（真机 2026-11-28 连续三次刷新失败）。
+			RequireEgress: true,
+			Report:        o.Report,
 		})
 		if err == nil {
+			rememberUnderlayProto(proto)
 			if proto != o.UnderlayProto {
 				o.report(fmt.Sprintf("%s 上游不通，改用 %s 成功", o.UnderlayProto, proto))
 			}
@@ -755,9 +842,17 @@ func remainingBudget(ctx context.Context, cap time.Duration) (time.Duration, boo
 func fetchVPNGateText(ctx context.Context, stack *ipStack, o VPNGateFetchOptions) (string, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, o.Timeout)
 	defer cancel()
-	client := &http.Client{Timeout: o.Timeout}
-	if stack != nil {
+	var client *http.Client
+	switch {
+	case strings.TrimSpace(o.UnderlaySocks) != "":
+		// 订阅模式：经订阅节点（mihomo mixed-port）抓，与电脑版
+		// subscriptionCarrierConfig 的做法一致 —— 用户选的是订阅模式，就不该
+		// 偷偷建一条 WARP 隧道去抓节点列表。
+		client = newSocksHTTPClient(o.UnderlaySocks, o.Timeout)
+	case stack != nil:
 		client = newStackHTTPClient(stack, o.Timeout)
+	default:
+		client = &http.Client{Timeout: o.Timeout}
 	}
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, vpnGateAPI, nil)
 	if err != nil {
@@ -777,6 +872,28 @@ func fetchVPNGateText(ctx context.Context, stack *ipStack, o VPNGateFetchOptions
 		return "", err
 	}
 	return string(b), nil
+}
+
+// newSocksHTTPClient 是一个「所有连接都经本地 SOCKS5」的 HTTP 客户端。
+//
+// 用于订阅模式：前置是订阅节点（mihomo mixed-port），目标域名交给节点侧解析，
+// 本机不做 DNS（也就不会拿到错误的 CDN 边缘）。
+func newSocksHTTPClient(socksAddr string, timeout time.Duration) *http.Client {
+	dialer, err := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct)
+	if err != nil {
+		return &http.Client{Timeout: timeout}
+	}
+	cd, ok := dialer.(proxy.ContextDialer)
+	if !ok {
+		return &http.Client{Timeout: timeout}
+	}
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+			DialContext:       cd.DialContext,
+		},
+	}
 }
 
 // newStackHTTPClient 是一个「DNS 与连接都在隧道里」的 HTTP 客户端。
@@ -807,7 +924,7 @@ func newStackHTTPClient(stack *ipStack, timeout time.Duration) *http.Client {
 //
 // 只测 proto=tcp 的节点：UDP 节点用 TCP 探测得到的是「端口没开」，
 // 不是延迟，写成延迟会误导用户。UDP 节点保留 CSV 的自报 Ping（并标注）。
-func probeLatency(ctx context.Context, stack *ipStack, nodes []VPNGateNode, concurrency int) {
+func probeLatency(ctx context.Context, dialFn func(context.Context, string) (net.Conn, error), nodes []VPNGateNode, concurrency int) {
 	if len(nodes) == 0 {
 		return
 	}
@@ -815,8 +932,8 @@ func probeLatency(ctx context.Context, stack *ipStack, nodes []VPNGateNode, conc
 		concurrency = 8
 	}
 	dial := func(c context.Context, addr string) (net.Conn, error) {
-		if stack != nil {
-			return stack.tnet.DialContext(c, "tcp", addr)
+		if dialFn != nil {
+			return dialFn(c, addr)
 		}
 		var d net.Dialer
 		return d.DialContext(c, "tcp", addr)

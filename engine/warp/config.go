@@ -151,12 +151,39 @@ func ApplyAccountJSON(raw string) error {
 // 缓存到期自动换一台新设备 —— 用户不用知道有「账号」这回事。
 const accountMaxAge = 14 * 24 * time.Hour
 
+// accountFromCache 读本地账号缓存，并报告它是否仍在有效期内。
+//
+// 过期的账号**不删**（0.2.76 之前是删掉的，那是个真 bug）：注册那一步在国内经常
+// 被墙（`api.cloudflareclient.com` 超时），把文件删掉就等于把一个「很可能还能用」
+// 的凭据变成彻底没有 —— 而 Cloudflare 并不会因为我们本地记了 14 天就真注销设备。
+// 删不删是调用方的事：注册成功会被 saveAccount 覆盖，握手连续失败两次由
+// warpBackend 的 accountFailStreak 重置（那条路径才是「真的失效了」的证据）。
+func accountFromCache(path string) (a account, fresh bool, err error) {
+	st, serr := os.Stat(path)
+	if serr != nil {
+		return account{}, false, serr
+	}
+	a, err = loadAccount(path)
+	if err != nil {
+		return account{}, false, err
+	}
+	return a, time.Since(st.ModTime()) < accountMaxAge, nil
+}
+
 // LoadOrRegisterAccount 按「supplied JSON → 本地文件 → 现注册」的顺序取账号，
 // 并把它应用到全局，返回账号 JSON（调用方可以存起来复用）。
 //
 // 现在 APK **不再内置账号**：每台设备首次连接时自己注册，凭据落在本地缓存，
 // 过期（[accountMaxAge]）或本地文件损坏就重新注册。
-func LoadOrRegisterAccount(ctx context.Context, accountPath, accountJSON string) (string, error) {
+//
+// 注册失败时**回退到本地过期账号**（0.2.77）：这是「首次安装/长期不用之后
+// 在国内连不上」的主要形态 —— 缓存过期 → 去注册 → 注册被墙 → 硬失败，
+// 而同一份缓存凭据往往还能握手。只有「既没缓存、也注册不了」才真的没有凭据可用。
+// report 可以为 nil。
+func LoadOrRegisterAccount(ctx context.Context, accountPath, accountJSON string, report func(string)) (string, error) {
+	if report == nil {
+		report = func(string) {}
+	}
 	if accountJSON != "" {
 		if err := ApplyAccountJSON(accountJSON); err != nil {
 			return "", err
@@ -164,31 +191,38 @@ func LoadOrRegisterAccount(ctx context.Context, accountPath, accountJSON string)
 		return accountJSON, nil
 	}
 
+	// 缓存里的账号：无论过没过期都先读出来，注册失败时它就是兜底。
+	var stale *account
 	if accountPath != "" {
-		st, serr := os.Stat(accountPath)
-		fresh := serr == nil && time.Since(st.ModTime()) < accountMaxAge
-		if fresh {
-			a, err := loadAccount(accountPath)
-			switch {
-			case err == nil:
-				applyAccount(a)
-				raw, _ := json.Marshal(a)
-				return string(raw), nil
-			case errors.Is(err, os.ErrNotExist):
-				// 没缓存，往下走注册。
-			default:
-				// 文件坏了：删掉重注册，不要卡在一条读不出来的缓存上。
-				_ = os.Remove(accountPath)
-			}
-		} else if serr == nil {
-			// 过期：删掉，走重新注册。
-			_ = os.Remove(accountPath)
+		a, fresh, err := accountFromCache(accountPath)
+		switch {
+		case err == nil && fresh:
+			applyAccount(a)
+			raw, _ := json.Marshal(a)
+			return string(raw), nil
+		case err == nil:
+			stale = &a
+			report(fmt.Sprintf("本地 WARP 账号已超过 %d 天，先尝试重新注册（失败则沿用这份旧凭据）",
+				int(accountMaxAge.Hours()/24)))
+		case errors.Is(err, os.ErrNotExist):
+			// 没缓存，往下走注册。
+		default:
+			// 文件坏了：保留原文件（注册成功会被覆盖），这里只是说明一下。
+			report(fmt.Sprintf("本地账号文件无法使用（%v），尝试重新注册", err))
 		}
 	}
 
 	client := &http.Client{Timeout: registerTimeout, Transport: regTransport(nil)}
 	a, err := registerWARP(ctx, client)
 	if err != nil {
+		if stale != nil {
+			// 用旧凭据继续：比「连都连不上」好。真失效的话握手会一直失败，
+			// 连续两次后 accountFailStreak 会删掉缓存、下次重新注册。
+			applyAccount(*stale)
+			report(fmt.Sprintf("注册被墙或超时（%v）：改用本地旧账号继续连接（若握手连续失败两次会自动重置）", err))
+			raw, _ := json.Marshal(*stale)
+			return string(raw), nil
+		}
 		return "", fmt.Errorf("注册 WARP 账号失败（%v）；可在电脑上跑 warpscout register 生成 account.json 后导入", err)
 	}
 	if accountPath != "" {

@@ -77,7 +77,7 @@ func CreateNetTUNBuffered(localAddresses, dnsServers []netip.Addr, mtu, maxBuffe
 		// incomingPacket 带缓冲：下行突发时 wireguard-go 的收包协程一次只取一个包，
 		// 无缓冲 channel 会让 gVisor 的 notify 协程逐包等它，来不及消费就整段丢包。
 		// 64 个包（≈ 80 KB）足够吸收一次突发，又不占内存。
-		incomingPacket: make(chan *buffer.View, 256),
+		incomingPacket: make(chan *buffer.View, 512),
 		dnsServers:     dnsServers,
 		mtu:            mtu,
 	}

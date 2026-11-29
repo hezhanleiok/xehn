@@ -40,12 +40,19 @@ import (
 // 比节点测速（4 流）少一条：3 个地区并发时同时有 9 条流在跑，再加就该抢 CPU 了。
 const psiphonRegionStreams = 3
 
-// PsiphonRegionResult 是一个地区的并发测速结果。
+// PsiphonRegionResult 是一个地区的实测结果。
 type PsiphonRegionResult struct {
 	Region string
-	MS     int64
-	Bps    int64
-	Err    string
+	// MS 是隧道内的 TCP 往返延迟（3 次取中位数），界面显示的就是它。
+	MS int64
+	// ReadyMS 是「从开始拨号到隧道就绪」的耗时，只写日志用。
+	//
+	// 为什么不把 ReadyMS 当延迟：它包含下载服务器列表、逐个协议拨号的时间，
+	// 反映的是「这条线路多难连上」，不是「连上之后一跳多久」。用户要的是后者。
+	ReadyMS int64
+	// Bps 保留字段（历史缓存/UI 兼容），地区测速只测延迟，恒为 0。
+	Bps int64
+	Err string
 	// Infra 表示这条失败是「并发测速的设施起不来」（配置/datastore/controller），
 	// 不是这个地区本身不可用。全部都是 Infra 时调用方应回退到串行实现。
 	Infra bool
@@ -121,11 +128,11 @@ func ProbePsiphonRegionsConcurrent(
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
-				// 预算是 120 秒：到点还没轮到的地区明确标成「超时未测」，
+				// 预算是 160 秒：到点还没轮到的地区明确标成「超时未测」，
 				// 而不是含糊的「已取消」。
 				msg := "已取消"
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-					msg = "超时未测（2 分钟预算用尽）"
+					msg = "超时未测（160 秒预算用尽）"
 				}
 				out[i] = PsiphonRegionResult{Region: region, Err: msg}
 				if onResult != nil {
@@ -137,12 +144,12 @@ func ProbePsiphonRegionsConcurrent(
 			}
 			defer func() { <-sem }()
 
-			ms, bps, err, infraFail := probeOnePsiphonRegion(ctx, cfgJSON, dataDir, upSocks, dns, region, perRegion)
-			res := PsiphonRegionResult{Region: region, MS: ms, Bps: bps, Infra: infraFail}
+			ms, readyMS, err, infraFail := probeOnePsiphonRegion(ctx, cfgJSON, dataDir, upSocks, dns, region, perRegion)
+			res := PsiphonRegionResult{Region: region, MS: ms, ReadyMS: readyMS, Infra: infraFail}
 			if err != nil {
 				res.Err = shortErr(err)
-			} else if bps <= 0 {
-				res.Err = "连上了但测不出速度"
+			} else if ms <= 0 {
+				res.Err = "隧道已建立但测不出延迟"
 			}
 			out[i] = res
 			if infraFail {
@@ -152,10 +159,10 @@ func ProbePsiphonRegionsConcurrent(
 			cbMu.Lock()
 			if report != nil {
 				if res.Err != "" {
-					report(fmt.Sprintf("地区测速 %d/%d：%s 失败：%s", n, len(regions), region, res.Err))
+					report(fmt.Sprintf("地区测延迟 %d/%d：%s 失败：%s", n, len(regions), region, res.Err))
 				} else {
-					report(fmt.Sprintf("地区测速 %d/%d：%s ≈%d KB/s（就绪 %dms）",
-						n, len(regions), region, bps/1024, ms))
+					report(fmt.Sprintf("地区测延迟 %d/%d：%s %dms（就绪 %.1fs）",
+						n, len(regions), region, res.MS, float64(res.ReadyMS)/1000))
 				}
 			}
 			if onResult != nil {
@@ -176,7 +183,14 @@ func ProbePsiphonRegionsConcurrent(
 }
 
 // probeOnePsiphonRegion 起一条**独立的** controller，等它建立到测速端点的隧道，
-// 然后用多流并发量一次吞吐。返回 (就绪耗时 ms, 字节/秒, error, 是否基础设施错误)。
+// 然后在隧道里量一次 TCP 往返延迟。
+//
+// 返回 (延迟 ms, 就绪耗时 ms, error, 是否基础设施错误)。
+//
+// 只测延迟、不测下载速度（用户 2026-11-28 明确要求）：地区列表的用途是「选一个
+// 落地国家」，用户要的是「这个国家连上之后一跳多久」；下载测速每条要多跑 3 条流
+// 3–4 秒，27 个地区就是两分钟，而且「连上了但测不出速度」还会被当成地区失败 ——
+// 真机日志里 27 个地区就是这么被判死的。
 func probeOnePsiphonRegion(
 	ctx context.Context,
 	cfgJSON, dataDir, upSocks, dns, region string,
@@ -184,7 +198,10 @@ func probeOnePsiphonRegion(
 ) (int64, int64, error, bool) {
 	started := time.Now()
 
-	cfgText, err := buildPsiphonConfig(cfgJSON, 0, dataDir, "socks5://"+upSocks, dns, region)
+	// 测延迟时上游恒为本地 SOCKS（订阅前置或 WARP 前置），必须关 tactics：
+	// 否则服务端下发的 InitialLimitTunnelProtocols=[INPROXY-WEBRTC-*] 会被
+	// 「协议不支持上游代理」反向剔干净，候选一个不剩（见 buildPsiphonConfigWithMode）。
+	cfgText, err := buildPsiphonConfigTactics(cfgJSON, 0, dataDir, "socks5://"+upSocks, dns, region, true)
 	if err != nil {
 		return 0, 0, err, true
 	}
@@ -236,38 +253,82 @@ func probeOnePsiphonRegion(
 	// 不用 notice 判就绪：并发时 notice writer 是静音的，而 Dial 成功本身就是
 	// 「能落地」的硬证据。
 	readyBy := started.Add(timeout)
+	var lastErr error
 	for {
 		if ctx.Err() != nil {
-			return time.Since(started).Milliseconds(), 0, ctx.Err(), false
+			return 0, time.Since(started).Milliseconds(), budgetErr(ctx), false
 		}
-		c, derr := psiphonDial(runCtx, ctrl, addr, 4*time.Second)
+		c, derr := psiphonDial(runCtx, ctrl, addr, 6*time.Second)
 		if derr == nil && c != nil {
 			_ = c.Close()
 			break
 		}
+		lastErr = derr
 		if time.Now().After(readyBy) {
 			msg := "隧道建立超时（该地区本次没有可用服务器）"
-			if derr != nil {
-				msg = "隧道建立超时：" + shortErr(derr)
+			if lastErr != nil {
+				msg = fmt.Sprintf("隧道建立超时（%.0fs 内没有可用隧道：%s）",
+					timeout.Seconds(), shortErr(lastErr))
 			}
-			return time.Since(started).Milliseconds(), 0, errors.New(msg), false
+			return 0, time.Since(started).Milliseconds(), errors.New(msg), false
 		}
-		if !sleepCtx(ctx, 300*time.Millisecond) {
-			return time.Since(started).Milliseconds(), 0, ctx.Err(), false
+		if !sleepCtx(ctx, 400*time.Millisecond) {
+			return 0, time.Since(started).Milliseconds(), budgetErr(ctx), false
 		}
 	}
-	ms := time.Since(started).Milliseconds()
+	readyMS := time.Since(started).Milliseconds()
 
-	bps, note := speedProbeVia(ctx, func(dctx context.Context) (net.Conn, error) {
-		return psiphonDial(dctx, ctrl, addr, 6*time.Second)
-	}, probeSpeedHost, psiphonRegionStreams, speedProbeWarmup, speedProbeWindow)
-	if bps <= 0 {
-		if note == "" {
-			note = "测不出速度"
-		}
-		return ms, 0, errors.New(note), false
+	// 延迟：隧道里量 3 次 TCP 连接耗时，取中位数（第一次含握手/缓存冷启动，丢掉）。
+	rtt, ok := psiphonTunnelRTT(runCtx, ctrl, addr)
+	if !ok {
+		return 0, readyMS, errors.New("隧道已建立但探测请求全部失败"), false
 	}
-	return ms, bps, nil, false
+	return rtt, readyMS, nil, false
+}
+
+// budgetErr 把「总预算到点」翻译成界面能看懂的一句话。
+func budgetErr(ctx context.Context) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errors.New("超时未测（160 秒预算用尽）")
+	}
+	return ctx.Err()
+}
+
+// psiphonTunnelRTT 在已就绪的 Psiphon 隧道里量 TCP 往返延迟（毫秒，中位数）。
+//
+// 用「连接建立耗时」而不是 ICMP：Psiphon 只带 TCP，ICMP 根本不通；而 TCP 握手
+// 恰好就是用户打开网页时要付的那一跳。
+func psiphonTunnelRTT(ctx context.Context, ctrl *tc.Controller, addr string) (int64, bool) {
+	const tries = 4
+	samples := make([]int64, 0, tries)
+	for i := 0; i < tries; i++ {
+		if ctx.Err() != nil {
+			break
+		}
+		t0 := time.Now()
+		c, err := psiphonDial(ctx, ctrl, addr, 4*time.Second)
+		if err != nil || c == nil {
+			continue
+		}
+		_ = c.Close()
+		ms := time.Since(t0).Milliseconds()
+		if ms <= 0 {
+			ms = 1
+		}
+		// 第一次含隧道刚就绪的冷启动开销，不作为样本。
+		if i > 0 {
+			samples = append(samples, ms)
+		}
+	}
+	if len(samples) == 0 {
+		return 0, false
+	}
+	for i := 1; i < len(samples); i++ {
+		for j := i; j > 0 && samples[j] < samples[j-1]; j-- {
+			samples[j], samples[j-1] = samples[j-1], samples[j]
+		}
+	}
+	return samples[len(samples)/2], true
 }
 
 // psiphonDial 给 controller.Dial 套一个超时：它的签名没有 ctx，隧道刚起来或者

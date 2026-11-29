@@ -69,14 +69,17 @@ func TestEnrichClassify(t *testing.T) {
 			want: "datacenter",
 		},
 		{
+			// 0.2.43 起界面只保留家宽/机房两类：没有强证据时按 ASN 二分，
+			// 非云厂商 ASN 归住宅（见 heuristicClass），不再返回 unknown。
 			name: "证据不足",
 			r:    ipAPIResult{Status: "success", ISP: "Some LLC", AS: "AS64500 Some LLC"},
-			want: "unknown",
+			want: "residential",
 		},
 		{
+			// 证据冲突时「家宽」标签的误判代价更大，明确判机房。
 			name: "机房与住宅冲突",
 			r:    ipAPIResult{Status: "success", ISP: "SoftBank", AS: "AS17676 SoftBank", Hosting: true},
-			want: "unknown",
+			want: "datacenter",
 		},
 	}
 	for _, c := range cases {

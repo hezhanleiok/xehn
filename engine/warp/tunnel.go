@@ -250,6 +250,48 @@ func tunnelConnect(ctx context.Context, t tunnel, ip netip.Addr, timeout time.Du
 	return false
 }
 
+// measureUnderlayBps 在一条**已经验证过出口**的隧道里量一次多流吞吐（字节/秒）。
+//
+// 为什么要它（2026-11-28 两份日志对比）：
+//
+//	0.2.79 03:33：WARP 上游 1 流 ≈ 9708 KB/s，4 流 ≈ 17395 KB/s
+//	0.2.80 13:12：WARP 上游 1 流 ≈   16 KB/s，4 流 ≈   763 KB/s
+//
+// 同一条网络、同一份代码，差别只在**选到了哪个端点**。端点池里既有 17 MB/s
+// 的好端点，也有 0.7 MB/s 的坏端点，而 Dial 以前只取「第一个能过验证的」——
+// 于是赛风/OpenVPN 的上游速度全看运气。
+//
+// 用 4 流而不是 1 流：单流受窗口/拥塞控制影响极大（真机 1 流 16 KB/s、4 流
+// 763 KB/s），单流数字会把好端点误判成坏端点。
+func measureUnderlayBps(ctx context.Context, tn tunnel, streams int, timeout time.Duration) int64 {
+	if tn == nil {
+		return 0
+	}
+	st := tn.stack()
+	if st == nil || st.tnet == nil {
+		return 0
+	}
+	if streams <= 0 {
+		streams = 4
+	}
+	if timeout <= 0 {
+		timeout = 6 * time.Second
+	}
+	ip := lookupProbeSpeedIP()
+	open := func(dctx context.Context) (net.Conn, error) {
+		addr := net.JoinHostPort(probeSpeedHost, "443")
+		if ip != "" {
+			addr = net.JoinHostPort(ip, "443")
+		}
+		return st.tnet.DialContext(dctx, "tcp", addr)
+	}
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	bps, _ := speedProbeVia(dctx, open, probeSpeedHost, streams,
+		500*time.Millisecond, 1200*time.Millisecond)
+	return bps
+}
+
 func probeEndpoint(ctx context.Context, t tunnel, endpoint string, timeout time.Duration, pings int, wantMeta bool) (tr metaResult, rtt time.Duration, loss float32, torn, ok bool) {
 	if !t.handshake(ctx, endpoint, timeout) {
 		return metaResult{}, 0, 0, false, false
@@ -309,44 +351,202 @@ func (s *ipStack) fetch(ctx context.Context, timeout time.Duration) (string, boo
 // 一模一样（都写成「数据面不通」），而它们的处理方式完全不同 —— 前两种会
 // 把能用的端点误判成死端点，真机已经踩过两次。
 func (s *ipStack) fetchReason(ctx context.Context, timeout time.Duration) (string, string, bool) {
-	reqCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	if resolveMetaAddr(reqCtx, s.tnet) {
-		s.client.Timeout = timeout
-		if body, ok := fetchMeta(reqCtx, s.client, metaURL); ok {
-			return body, "", true
-		}
-		if body, ok := fetchMeta(reqCtx, s.client, traceURL); ok {
-			return body, "", true
-		}
+	return s.fetchReasonOpt(ctx, timeout, false)
+}
+
+// fetchReasonOpt 是 fetchReason 的可配置版本。
+//
+// strict=true：只通了 TCP、HTTPS 一个字节都没回来 → 判**不可用**。
+// 默认 false 保留「TCP 通了就算活」的宽松口径（不误杀慢端点，见下）。
+func (s *ipStack) fetchReasonOpt(ctx context.Context, timeout time.Duration, strict bool) (string, string, bool) {
+	// **只做 IP 字面量，失败即判死**。
+	//
+	// 数据面真通时 1-2 秒就返回；不通时最多 2.5 秒判失败，立刻换下一个端点。
+	// 不再试隧道内 DNS：节点拦 DNS 时那一步会把每个死端点拖到 8-10 秒，
+	// 真机日志里 awg 的 30s 预算只试了 3 个端点，只能一路回退 masque ——
+	// 这就是「更新节点/测延迟要一分多钟」的直接原因。
+	lit := 2500 * time.Millisecond
+	if strict {
+		// 严格口径下把窗口放宽到 6s：宁可多等这一跳，也不能把「其实能过数据、
+		// 只是冷启动慢」的端点当成死的（用户明确要求不允许误杀节点）。
+		lit = 6 * time.Second
 	}
-	// DNS 不通或上面两档被出口拒绝：改用 IP 字面量，这一步不需要任何解析。
-	if body, ok := s.fetchLiteral(reqCtx, timeout); ok {
+	if timeout > 0 && timeout < lit {
+		lit = timeout
+	}
+	litCtx, litCancel := context.WithTimeout(ctx, lit)
+	body, dialed, ok := s.fetchLiteral(litCtx, lit)
+	litCancel()
+	if ok {
 		return body, "", true
 	}
-	if reqCtx.Err() != nil {
+	if ctx.Err() != nil {
 		return "", "隧道内请求超时", false
 	}
-	return "", "隧道内请求失败（DNS 或被出口拒绝）", false
+	// TCP 三次握手过了就说明数据面在**双向转发** —— 通道是活的，只是这个
+	// 2.5s 窗口里 HTTPS 没跑完。真机诊断（2026-11-25）：
+	//
+	//	WARP 上游 1 流 ≈ 0 KB/s，4 流 ≈ 292 KB/s
+	//
+	// 单条冷启动 TCP 十几秒一个字节都不回来，而同一时刻 4 条并发流能跑满。
+	// 拿「单流 + 2.5s」当生死判据，会把成片能用的端点判死（用户原话：
+	// 「不允许误杀节点」），也是「刷新节点/测速要一分多钟」的直接原因。
+	// 所以这里按「TCP 通了 = 可用」放行，只写一条警告，出口 IP 留空由上层显示。
+	//
+	// strict 模式（RequireEgress）例外：调用方明确要「这条上游真的能传数据」，
+	// 只通 TCP 就放行会让它后面每一步都失败（见 Options.RequireEgress）。
+	if dialed {
+		if strict {
+			return "", "隧道内 TCP 能连，但 HTTPS 没有任何响应（数据面不可用）", false
+		}
+		return "", "隧道内 TCP 已连通，但 HTTPS 没在预算内跑完（这一跳偏慢），判为可用", true
+	}
+	return "", "隧道内请求失败（数据面不通）", false
 }
 
 // fetchLiteral 在隧道里直连 IP 字面量的 trace 端点，绕开 DNS。
-func (s *ipStack) fetchLiteral(ctx context.Context, timeout time.Duration) (string, bool) {
+//
+// 两个端点**并行**（以前是各给一半预算、串行）：共用同一个上下文时，
+// 第一个端点超时就把时间吃光，第二个等于没试。并行之后每个都拿满 timeout，
+// 墙钟仍是 timeout。
+//
+// dialed 表示「至少有一条 TCP 连接真的建起来了」—— 它是「数据面活着」的
+// 直接证据（SYN 出去、SYN-ACK 回来），比 HTTPS 是否读完更稳。
+func (s *ipStack) fetchLiteral(ctx context.Context, timeout time.Duration) (body string, dialed, ok bool) {
+	var dialedFlag atomic.Bool
 	client := &http.Client{Timeout: timeout, Transport: &http.Transport{
 		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: timeout,
 		DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
 			// addr 是 URL 里的 host:port；traceIPURLs 全是 IP 字面量，
 			// 所以这里不会触发解析。
-			return s.tnet.DialContext(dctx, "tcp", addr)
+			c, err := s.tnet.DialContext(dctx, "tcp", addr)
+			if err == nil {
+				dialedFlag.Store(true)
+			}
+			return c, err
 		},
 	}}
+	if len(traceIPURLs) == 0 {
+		return "", false, false
+	}
+	type res struct {
+		body string
+		ok   bool
+	}
+	ch := make(chan res, len(traceIPURLs))
 	for _, u := range traceIPURLs {
-		if body, ok := fetchMeta(ctx, client, u); ok {
-			return body, true
+		url := u
+		go func() {
+			b, good := fetchMeta(ctx, client, url)
+			if good {
+				if ip, _ := parseExitIPCountry(b); ip == "" {
+					good = false
+				}
+			}
+			ch <- res{b, good}
+		}()
+	}
+	for range traceIPURLs {
+		if r := <-ch; r.ok {
+			return r.body, true, true
 		}
 	}
-	return "", false
+	return "", dialedFlag.Load(), false
+}
+
+// fetchHTTPSFallback queries domain-based metadata/trace endpoints inside the
+// tunnel stack without failing when literal IPs return non-200 or lack `ip=`.
+// When probeHostIP is non-empty, Cloudflare hosts dial that IP directly with
+// TLS SNI so broken node UDP:53 DNS never stalls verification.
+func (s *ipStack) fetchHTTPSFallback(ctx context.Context, probeHostIP string) (ip, country string, ok bool) {
+	if s == nil || s.tnet == nil {
+		return "", "", false
+	}
+	fctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	makeClient := func(useProbeIP bool) *http.Client {
+		return &http.Client{
+			Timeout: 6 * time.Second,
+			Transport: &http.Transport{
+				DisableKeepAlives:   true,
+				TLSHandshakeTimeout: 5 * time.Second,
+				DialContext: func(dctx context.Context, _, addr string) (net.Conn, error) {
+					if useProbeIP && probeHostIP != "" {
+						if _, port, err := net.SplitHostPort(addr); err == nil {
+							return s.tnet.DialContext(dctx, "tcp", net.JoinHostPort(probeHostIP, port))
+						}
+					}
+					return s.tnet.DialContext(dctx, "tcp", addr)
+				},
+			},
+		}
+	}
+
+	type target struct {
+		url        string
+		useProbeIP bool
+	}
+	targets := []target{
+		{metaURL, true},
+		{traceURL, true},
+		{"https://api.ipify.org?format=json", false},
+		{"http://ip-api.com/json/?fields=status,query,countryCode", false},
+	}
+	type hit struct {
+		ip, country string
+	}
+	ch := make(chan hit, len(targets))
+	for _, tg := range targets {
+		tg := tg
+		go func() {
+			cli := makeClient(tg.useProbeIP)
+			b, good := fetchMeta(fctx, cli, tg.url)
+			if !good {
+				ch <- hit{}
+				return
+			}
+			parsedIP, parsedCC := parseExitIPCountry(b)
+			if parsedIP != "" {
+				ch <- hit{parsedIP, parsedCC}
+				return
+			}
+			ch <- hit{}
+		}()
+	}
+	for range targets {
+		select {
+		case h := <-ch:
+			if h.ip != "" {
+				return h.ip, h.country, true
+			}
+		case <-ctx.Done():
+			return "", "", false
+		}
+	}
+	return "", "", false
+}
+
+// measureUnderlaySingleBps measures a quick (~1.8s) 1-stream downstream sample
+// over the underlay netstack to detect severely throttled WARP paths.
+func measureUnderlaySingleBps(ctx context.Context, stack *ipStack) int64 {
+	if stack == nil || stack.tnet == nil {
+		return 0
+	}
+	mctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	ip := lookupProbeSpeedIP()
+	open := func(dctx context.Context) (net.Conn, error) {
+		addr := net.JoinHostPort(probeSpeedHost, "443")
+		if ip != "" {
+			addr = net.JoinHostPort(ip, "443")
+		}
+		return stack.tnet.DialContext(dctx, "tcp", addr)
+	}
+	bps, _ := speedProbeViaTO(mctx, open, probeSpeedHost, 1,
+		500*time.Millisecond, 1000*time.Millisecond, 2000*time.Millisecond)
+	return bps
 }
 
 func (s *ipStack) speedTest(ctx context.Context) (float64, bool) {

@@ -11,10 +11,10 @@ import (
 func TestTestOpenVPNNodesEmpty(t *testing.T) {
 	b := &warpBackend{workDir: t.TempDir()}
 	report := func(string) {}
-	if _, err := b.TestOpenVPNNodes(context.Background(), nil, "", 0, report); err == nil {
+	if _, err := b.TestOpenVPNNodes(context.Background(), nil, "", 0, false, report); err == nil {
 		t.Fatal("空节点列表应当报错")
 	}
-	if _, err := b.TestOpenVPNNodes(context.Background(), []string{"不存在-1.2.3.4-1194"}, "", 0, report); err == nil {
+	if _, err := b.TestOpenVPNNodes(context.Background(), []string{"不存在-1.2.3.4-1194"}, "", 0, false, report); err == nil {
 		t.Fatal("缓存里没有配置的节点应当报错（提示先刷新列表）")
 	}
 }

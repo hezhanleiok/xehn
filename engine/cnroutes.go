@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xhwarp/android-engine/warp"
+	"golang.org/x/net/proxy"
 )
 
 // 大陆 IP 段（CN CIDR）的运行时拉取。
@@ -22,11 +24,14 @@ import (
 // `establish()` 之前确定，那时隧道还没起来；被墙的网络里直接拉也拉不到。所以顺序
 // 是「先用缓存连上 → 在隧道里拉 → 落盘 → 下次连接生效」（和 Psiphon 地区表同理）。
 
-// cnRouteSources 是数据源，按顺序尝试。第一个是社区维护的 china_ip_list，
-// 第二个是 clang.cn 的镜像；两个都拉不到就保留旧缓存，不做任何破坏性操作。
+// cnRouteSources 按国内直连 / 全球 CDN / GitHub 顺序排列，覆盖未连接与已连接两种网络环境。
 var cnRouteSources = []string{
-	"https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt",
 	"https://ispip.clang.cn/all_cn.txt",
+	"https://fastly.jsdelivr.net/gh/17mon/china_ip_list@master/china_ip_list.txt",
+	"https://testingcf.jsdelivr.net/gh/17mon/china_ip_list@master/china_ip_list.txt",
+	"https://fastly.jsdelivr.net/gh/gaoyifan/china-operator-ip@ip-lists/china.txt",
+	"https://raw.githubusercontent.com/17mon/china_ip_list/master/china_ip_list.txt",
+	"https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china.txt",
 }
 
 const (
@@ -97,52 +102,113 @@ func (b *warpBackend) loadCNRoutes() ([]string, time.Time) {
 // 调用时机很关键：必须在**隧道已经建立之后**调用 —— 在 fd 模式下这个 HTTP 请求
 // 会被系统路由进 tun，也就是「用当前隧道拉」，被墙的网络里这是唯一可行的路径。
 func (b *warpBackend) refreshCNRoutes(ctx context.Context, report func(string)) (int, error) {
-	client := &http.Client{Timeout: 25 * time.Second}
-	var lastErr error
-	for _, src := range cnRouteSources {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
-		if err != nil {
-			lastErr = err
-			continue
-		}
-		req.Header.Set("User-Agent", "xhwarp-android")
-		resp, err := client.Do(req)
-		if err != nil {
-			lastErr = err
-			if report != nil {
-				report(fmt.Sprintf("CN 路由表拉取失败（%s）：%v", hostOf(src), err))
+	tryFetch := func(client *http.Client, tag string) (int, error) {
+		var lastErr error
+		for _, src := range cnRouteSources {
+			reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, src, nil)
+			if err != nil {
+				cancel()
+				lastErr = err
+				continue
 			}
-			continue
-		}
-		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		resp.Body.Close()
-		if rerr != nil || resp.StatusCode != http.StatusOK {
-			lastErr = fmt.Errorf("%s: HTTP %d", hostOf(src), resp.StatusCode)
-			continue
-		}
-		cidrs := parseCIDRLines(string(body))
-		if len(cidrs) < cnRoutesMinCount {
-			lastErr = fmt.Errorf("%s: 只解析到 %d 条，数据不可信", hostOf(src), len(cidrs))
-			if report != nil {
-				report(lastErr.Error())
+			req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; xhwarp)")
+			resp, err := client.Do(req)
+			if err != nil {
+				cancel()
+				lastErr = err
+				if report != nil {
+					report(fmt.Sprintf("CN 路由表拉取失败（%s%s）：%v", hostOf(src), tag, err))
+				}
+				continue
 			}
-			continue
+			body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			resp.Body.Close()
+			cancel()
+			if rerr != nil || resp.StatusCode != http.StatusOK {
+				lastErr = fmt.Errorf("%s: HTTP %d", hostOf(src), resp.StatusCode)
+				if rerr != nil {
+					lastErr = rerr
+				}
+				if report != nil {
+					report(fmt.Sprintf("CN 路由表拉取失败（%s%s）：%v", hostOf(src), tag, lastErr))
+				}
+				continue
+			}
+			cidrs := parseCIDRLines(string(body))
+			if len(cidrs) < cnRoutesMinCount {
+				lastErr = fmt.Errorf("%s: 只解析到 %d 条，数据不可信", hostOf(src), len(cidrs))
+				if report != nil {
+					report(lastErr.Error())
+				}
+				continue
+			}
+			if err := os.MkdirAll(b.workDir, 0o755); err != nil {
+				return 0, err
+			}
+			if err := os.WriteFile(b.cnRoutesPath(), []byte(strings.Join(cidrs, "\n")+"\n"), 0o644); err != nil {
+				return 0, err
+			}
+			// 让「仅代理」模式当前规则集立刻用上最新网段。
+			b.rebuildRules(cidrs)
+			if report != nil {
+				report(fmt.Sprintf("CN 路由表已更新：%d 条（来源 %s%s）", len(cidrs), hostOf(src), tag))
+			}
+			return len(cidrs), nil
 		}
-		if err := os.MkdirAll(b.workDir, 0o755); err != nil {
-			return 0, err
+		if lastErr == nil {
+			lastErr = fmt.Errorf("没有可用数据源")
 		}
-		if err := os.WriteFile(b.cnRoutesPath(), []byte(strings.Join(cidrs, "\n")+"\n"), 0o644); err != nil {
-			return 0, err
-		}
-		if report != nil {
-			report(fmt.Sprintf("CN 路由表已更新：%d 条（来源 %s）", len(cidrs), hostOf(src)))
-		}
-		return len(cidrs), nil
+		return 0, lastErr
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("没有可用数据源")
+
+	directCli := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			DisableKeepAlives: true,
+		},
 	}
-	return 0, lastErr
+	n, err := tryFetch(directCli, "")
+	if err == nil {
+		return n, nil
+	}
+	// 若当前会话提供了本地 SOCKS5（例如仅代理模式，或排除自身后的订阅模式），经它再试一轮。
+	if socksAddr := b.activeSocksForCNRoutes(); socksAddr != "" {
+		if d, perr := proxy.SOCKS5("tcp", socksAddr, nil, proxy.Direct); perr == nil {
+			if cd, ok := d.(proxy.ContextDialer); ok {
+				proxyCli := &http.Client{
+					Timeout: 12 * time.Second,
+					Transport: &http.Transport{
+						DisableKeepAlives: true,
+						DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+							return cd.DialContext(dctx, network, addr)
+						},
+					},
+				}
+				if n2, err2 := tryFetch(proxyCli, "·经代理"); err2 == nil {
+					return n2, nil
+				}
+			}
+		}
+	}
+	return 0, err
+}
+
+func (b *warpBackend) activeSocksForCNRoutes() string {
+	if port := b.subExitMixedPort(); port > 0 {
+		return fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	b.mu.Lock()
+	s := b.session
+	b.mu.Unlock()
+	if s != nil {
+		addr := s.SocksAddr()
+		if strings.HasPrefix(addr, "0.0.0.0:") {
+			return "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+		}
+		return addr
+	}
+	return ""
 }
 
 // parseCIDRLines 只保留合法的 IPv4 CIDR 并去重。

@@ -6,6 +6,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.OutputStreamWriter
 import java.io.PrintWriter
+import java.io.RandomAccessFile
 import java.io.StringWriter
 import java.util.ArrayDeque
 
@@ -29,11 +30,15 @@ object VpnLog {
     private const val DIR = "logs"
     private const val NAME = "vpn.log"
     private const val CRASH_NAME = "crash.log"
+    private const val MAX_LOG_BYTES = 512L * 1024L
+    private const val TRIM_KEEP_BYTES = 256L * 1024L
+    private const val TRIM_CHECK_EVERY = 200
 
     private val lock = Any()
     private var writer: BufferedWriter? = null
     private var cachedFile: File? = null
     private var cachedDir: File? = null
+    private var writesSinceCheck = 0
 
     /** 日志文件（给界面显示路径用）。 */
     fun file(ctx: Context): File {
@@ -49,6 +54,10 @@ object VpnLog {
     fun append(ctx: Context, line: String) {
         synchronized(lock) {
             try {
+                if (++writesSinceCheck >= TRIM_CHECK_EVERY) {
+                    writesSinceCheck = 0
+                    trimIfTooLargeLocked(ctx)
+                }
                 val w = writer ?: openLocked(ctx)
                 w.write(line)
                 w.newLine()
@@ -81,6 +90,37 @@ object VpnLog {
     /** 最后一行（用来判断上次是不是正常退出）。 */
     fun lastLine(ctx: Context): String? = readLast(ctx, 1).lastOrNull()
 
+    /**
+     * 整个日志文件（分享/导出用）。
+     *
+     * 界面只保留最近 [EngineBridge.LOG_KEEP] 行，但排查问题时开头那几十行往往
+     * 才是关键 —— 文件是逐行 flush 的全量，导出就该读它。
+     * 读失败（没有文件/被清空）返回空串，由调用方兜底，不抛。
+     */
+    fun readAll(ctx: Context): String = try {
+        val f = file(ctx)
+        if (!f.isFile) {
+            ""
+        } else {
+            val len = f.length()
+            if (len <= MAX_LOG_BYTES) {
+                f.readText()
+            } else {
+                RandomAccessFile(f, "r").use { raf ->
+                    val start = (len - MAX_LOG_BYTES).coerceAtLeast(0L)
+                    raf.seek(start)
+                    if (start > 0L) raf.readLine()
+                    val rem = (len - raf.filePointer).coerceAtLeast(0L).toInt()
+                    val buf = ByteArray(rem)
+                    raf.readFully(buf)
+                    String(buf, Charsets.UTF_8)
+                }
+            }
+        }
+    } catch (_: Throwable) {
+        ""
+    }
+
     /** 只在用户手动清空时调用：关句柄 + 删文件 + 删崩溃记录。 */
     fun clear(ctx: Context) {
         synchronized(lock) {
@@ -103,11 +143,34 @@ object VpnLog {
     }
 
     private fun openLocked(ctx: Context): BufferedWriter {
+        trimIfTooLargeLocked(ctx)
         val w = BufferedWriter(
             OutputStreamWriter(FileOutputStream(file(ctx), true), Charsets.UTF_8)
         )
         writer = w
         return w
+    }
+
+    private fun trimIfTooLargeLocked(ctx: Context) {
+        val f = file(ctx)
+        if (!f.isFile || f.length() <= MAX_LOG_BYTES) return
+        closeLocked()
+        runCatching {
+            val len = f.length()
+            val start = (len - TRIM_KEEP_BYTES).coerceAtLeast(0L)
+            val tailBytes = RandomAccessFile(f, "r").use { raf ->
+                raf.seek(start)
+                if (start > 0L) raf.readLine()
+                val rem = (len - raf.filePointer).coerceAtLeast(0L).toInt()
+                ByteArray(rem).also { raf.readFully(it) }
+            }
+            val tmp = File(f.parentFile, "$NAME.tmp")
+            FileOutputStream(tmp, false).use { it.write(tailBytes) }
+            if (!tmp.renameTo(f)) {
+                f.writeBytes(tailBytes)
+                tmp.delete()
+            }
+        }
     }
 
     private fun closeLocked() {

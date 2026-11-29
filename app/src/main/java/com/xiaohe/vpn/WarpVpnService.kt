@@ -27,6 +27,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 
 /**
  * 常驻服务：系统 VPN 与会话的主人。
@@ -62,6 +63,17 @@ class WarpVpnService : VpnService() {
         /** 隧道里用的设备地址（Cloudflare WARP 会给设备一个 172.16.0.2/32）。 */
         private const val TUN_ADDR_V4 = "172.16.0.2"
         private const val TUN_ADDR_V6 = "fd00:1:fd00:1:fd00:1:fd00:1"
+
+        /**
+         * IPv6 要求接口 MTU 至少 1280（内核 IPV6_MIN_MTU）。
+         *
+         * 在更小的 MTU 上 `ip addr add <v6>` 直接 EINVAL，Android 侧就是
+         * `Vpn.jniSetAddresses: Cannot set address`，而且整个 establish 一起失败。
+         * OpenVPN 出口（1160）与 MASQUE 走 v6 传输时（1160）都低于这条线 ——
+         * 2026-11-24 真机日志里每次连接第一次 establish 必失败、白建一次 tun，
+         * 根因就是它（不是「上一个接口残留了同一个地址」）。
+         */
+        private const val IPV6_MIN_MTU = 1280
 
         /**
          * 已知会被 leak 测试判成「DNS 泄露」的国内公共解析器。
@@ -218,11 +230,17 @@ class WarpVpnService : VpnService() {
         /**
          * 等一次连接出结果的上限。
          *
-         * 只是兜底：引擎自己按「每个候选一个预算」收敛，正常 10–60s 内一定有
-         * connected / error 之一。真超时了也不去动引擎（它可能马上就通了），
-         * 只写一行日志。
+         * 以前是 6 分钟，而且超时后「交给看门狗继续观察」—— 引擎卡在
+         * Psiphon 单例 / 上游验证时，界面就整整 6 分钟停在「连接中」，用户看到
+         * 的就是「卡死了」：按钮没反应、日志不动、系统 VPN 图标还亮着。
+         * 0.2.60 一度压到 100 秒，结果赛风「两轮上游各 60s + 建隧道」还没
+         * 跑完就被强制收尾，用户看到的是「为什么停止，还有很多没完成」。
+         * 现在给 200 秒：赛风引擎侧总预算 150s、单轮建隧道窗口最多 60s，加一点
+         * 收敛余量；订阅出口 150s 也在范围内。「不卡死」靠每 10 秒进度日志 +
+         * 点断开随时取消，而不是靠掐短预算。
+         * 到点才断开引擎并由 connectLoop 走失败收尾，tun 与前台服务一起收掉。
          */
-        private const val CONNECT_OUTCOME_TIMEOUT_MS = 6 * 60_000L
+        private const val CONNECT_OUTCOME_TIMEOUT_MS = 200_000L
     }
 
     private var tunFd = -1
@@ -243,19 +261,57 @@ class WarpVpnService : VpnService() {
      */
     private var tunPfd: ParcelFileDescriptor? = null
 
-    /** 关闭系统 tun（幂等）。只有这里关 —— 引擎侧一律不关。 */
-    private fun closeTun() {
-        // 订阅出口：内核握着 tun fd，必须先停内核再关 fd
-        // （sing-tun 对着已关闭的 fd 读写会刷一串 "use of closed file"）。
-        EngineBridge.peek()?.let { e ->
-            runCatching { e.stopSubExit() }
-            // 会话状态也要收回去，否则断开后首页还显示「已连接」。
-            runCatching { e.markSubExitStopped() }
+    /**
+     * 保护 [tunPfd] / [tunFd] 的读写。
+     *
+     * 建 tun 的路径有两条：主线程（普通连接）和 Go 的连接 goroutine
+     * （Psiphon/OpenVPN 的 TunProvider 回调）；关 tun 的路径也有多条
+     * （断开、失败收尾、看门狗重连、取消）。以前两边都能同时读写这两个字段：
+     * 同一个 PFD 被 close 两次就是 fdsan 的
+     * `failed to exchange ownership of file descriptor ... was expected to be unowned`，
+     * Java 层 catch 不到、直接 SIGABRT。加锁后「取走 pfd」是原子的，只有一个
+     * 线程能拿到非 null 的引用去 close。
+     */
+    private val tunLock = Any()
+
+    /**
+     * 清理用的进程级作用域：**不随服务 onDestroy 取消**。
+     *
+     * mihomo 的 Shutdown 会等上百个节点的连接收尾，在主线程等就是 ANR/闪退
+     * （真机 2026-11-14：点断开后日志停在 `Mihomo shutting down`，进程直接没了）。
+     * 所以断开/失败路径把「停内核 → 关 fd」放这里跑，顺序仍然是先停内核再关 fd
+     * （sing-tun 对着已关闭的 fd 读写会刷一串 "use of closed file"）。
+     */
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /**
+     * 关闭系统 tun（幂等）。只有这里关 —— 引擎侧一律不关。
+     *
+     * [sync] = true：建新 tun 之前调用，必须等旧 fd 真正关掉（否则旧接口还占着
+     * 地址，新的 establish 会 `Cannot set address`）。换 tun 频率低，可以等。
+     * [sync] = false：断开/失败/取消路径，主线程不能等内核 Shutdown（ANR）。
+     */
+    private fun closeTun(sync: Boolean = false) {
+        val engine = EngineBridge.peek()
+        val p = synchronized(tunLock) {
+            val cur = tunPfd
+            tunPfd = null
+            tunFd = -1
+            cur
+        } ?: return
+        val cleanup = {
+            engine?.let { e ->
+                runCatching { e.stopSubExit() }
+                // 会话状态也要收回去，否则断开后首页还显示「已连接」。
+                runCatching { e.markSubExitStopped() }
+            }
+            runCatching { p.close() }
         }
-        val p = tunPfd ?: return
-        tunPfd = null
-        tunFd = -1
-        runCatching { p.close() }
+        if (sync) {
+            cleanup()
+        } else {
+            cleanupScope.launch { cleanup() }
+        }
     }
 
     /**
@@ -280,6 +336,58 @@ class WarpVpnService : VpnService() {
      */
     private var connectJob: Job? = null
 
+    /**
+     * 订阅出口那一轮（与 [connectJob] 指向同一个 Job，单独持有便于串行等待）。
+     *
+     * `startSubExit` 是 gomobile 的阻塞调用，取消协程停不下来。两轮并发会各起
+     * 一个 mihomo 抢同一个 tun（真机日志：fd 217 与 fd 211 两个 Tun adapter
+     * 同时存在，DoH 全部超时）。所以新一轮必须等旧一轮真正返回。
+     */
+    private var subExitJob: Job? = null
+
+    /**
+     * 本轮连接的「代数」。每次 [startConnect] 都 +1；断开、热切换、看门狗重连也会
+     * 主动 +1 让上一轮失效。
+     *
+     * 必须有这个：Psiphon / OpenVPN 是「上游就绪后由 Go 回调建系统 VPN」的两段式，
+     * 用户点断开时 Go 那条 goroutine 还在跑。旧代码只打印「连接已取消」就 return，
+     * 结果回调随后照样 establish()，tun fd 和状态栏 VPN 图标全留下来（真机日志
+     * 2026-11-14：`连接已取消` 之后紧跟 `系统 VPN 已启用 tun fd=225`）。
+     * 用代数区分「这一轮的收尾」和「新一轮已经开始」，避免旧协程把新连接杀掉。
+     */
+    @Volatile
+    private var connectGeneration = 0L
+
+    /**
+     * 是否允许 Go 侧的 TunProvider 回调建系统 VPN。
+     *
+     * 取消/失败/断开后必须置 false：回调发生在别的线程，光取消协程拦不住它。
+     * 这也是 fd 反复 establish、fdsan SIGABRT 的温床。
+     */
+    @Volatile
+    private var allowTunEstablish = false
+
+    /**
+     * 「连接前预注册账号」那一轮协程。
+     *
+     * 它跑在 connectJob 之前（账号必须先于建 tun 注册），所以不能只取消
+     * connectJob：连点两次时两个 prepareAccounts 会并发打注册接口，后一个
+     * startConnect 又会覆盖前一个的代数。必须单独持有并取消。
+     */
+    private var prepareJob: Job? = null
+
+    /** 让上一轮连接立即失效（取消协程、禁止再建 tun），用于断开/热切换/重连前。 */
+    private fun invalidateConnect(cancelJob: Boolean = true) {
+        connectGeneration++
+        allowTunEstablish = false
+        prepareJob?.cancel()
+        prepareJob = null
+        if (cancelJob) {
+            connectJob?.cancel()
+            connectJob = null
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // 只有「进程里还没有引擎」才可能是全新进程（例如系统重新拉起前台服务）：
         // 这种情况补一条启动标记，否则闪退后重开只剩断掉的日志，看不出边界。
@@ -292,11 +400,14 @@ class WarpVpnService : VpnService() {
             ACTION_CONNECT -> {
                 startForegroundSafely(getString(R.string.notif_connecting))
                 startWatchdog()
+                // 连点两次会进来两条 ACTION_CONNECT：先让上一轮失效，否则两个
+                // prepareAccounts/connect 协程会同时跑，抢同一个 tun / 状态机。
+                invalidateConnect()
                 val proto = intent.getStringExtra(EXTRA_PROTO) ?: SettingsStore.load(this).proto
                 // 账号必须在建 tun **之前**注册好：系统 VPN 一建立，DNS 查询就被
                 // 路由进还没通的隧道，注册域名会解析失败（真机日志里 MASQUE 就卡
                 // 在这一步：lookup api.cloudflareclient.com: no such host）。
-                scope.launch {
+                prepareJob = scope.launch {
                     withContext(Dispatchers.IO) {
                         EngineBridge.prepareAccounts(this@WarpVpnService, proto)
                     }
@@ -335,8 +446,7 @@ class WarpVpnService : VpnService() {
         }
         val target = intent.getStringExtra(EXTRA_PROTO) ?: SettingsStore.load(this).proto
         EngineBridge.note("[vpn] 协议热切换 → $target")
-        connectJob?.cancel()
-        connectJob = null
+        invalidateConnect()
         runCatching { e.disconnect() }
         runCatching { e.setVPNState(false) }
         EngineBridge.refresh(e)
@@ -356,6 +466,13 @@ class WarpVpnService : VpnService() {
     private fun startConnect(intent: Intent?) {
         val e = EngineBridge.engineOrCreate(this)
         val s = SettingsStore.load(this)
+        // 本轮代数：所有异步收尾（取消、异常、订阅出口）都要带上它，
+        // 只有「还是当前这一轮」才有权关 tun / 停服务。
+        val generation = ++connectGeneration
+        allowTunEstablish = true
+        // 正在跑节点测速 / 刷新节点时先停掉：它们会临时把引擎的全局 tunFD 清 0
+        // 再恢复，与本轮建链并发就会互相覆盖（表现：握手成功但数据面不通）。
+        runCatching { e.cancelLongTask() }
 
         // 坑：getBooleanExtra 返回的是**非空** Boolean —— intent 没带这个 extra 时
         // 它给的是默认值 false，`?: s.psiphon` 这两条分支永远不会走到 Elvis 后面，
@@ -398,6 +515,23 @@ class WarpVpnService : VpnService() {
             e.setSocksListen(s.proxyListenAddr())
             EngineBridge.note("[vpn] 代理模式：监听 ${s.proxyListenAddr()}，不建立系统 VPN")
             EngineBridge.refresh(e)
+        } else if (s.isSubscription && (psiphon || openvpn)) {
+            // 2) 订阅模式 + 出口：tun 由出口自己建（Psiphon 用自己的 MTU 参数，
+            //    OpenVPN 用服务器下发的 ifconfig），mihomo 退成只有 mixed-port 的
+            //    SOCKS 载体 —— 与电脑版「节点作前置、出口挂在节点之上」同构。
+            e.setTunFD(0)
+            e.setVPNState(false)
+            e.setTimeout(s.timeoutSec.toLong())
+            e.setSocksListen("")
+            EngineBridge.installTunProvider(
+                this,
+                if (psiphon) psiphonTunProvider else openvpnTunProvider,
+            )
+            EngineBridge.note(
+                "[vpn] 订阅模式 + " + (if (psiphon) "赛风" else "OpenVPN") +
+                    "：先起节点前置，出口就绪后再建系统 VPN"
+            )
+            EngineBridge.refresh(e)
         } else if (psiphon) {
             // 2) Psiphon 出口：同样**不提前建 tun**。
             //
@@ -415,7 +549,7 @@ class WarpVpnService : VpnService() {
             EngineBridge.installTunProvider(this, psiphonTunProvider)
             EngineBridge.note("[vpn] Psiphon 出口：先建上游，就绪后再建系统 VPN")
             EngineBridge.refresh(e)
-        } else if (openvpn) {
+        } else if (openvpn && !s.isSubscription) {
             // 2) OpenVPN 出口：**不能提前建 tun**。
             //
             //    VPN Gate 的服务端按它 PUSH_REPLY 下发的 ifconfig 地址（10.x.x.x/24）
@@ -442,7 +576,7 @@ class WarpVpnService : VpnService() {
                 stopSelf()
                 return
             }
-            tunFd = fd
+            // tunFd 已在 establishTun 里随 pfd 一起交接，这里不要再写一次。
             e.setTunFD(fd.toLong())
             e.setVPNState(true)
             e.setTimeout(s.timeoutSec.toLong())
@@ -465,33 +599,138 @@ class WarpVpnService : VpnService() {
             EngineBridge.refresh(e)
         }
 
-        // 2.5) 订阅出口：tun 已经建好，交给内嵌 mihomo 接管，不再走 connectLoop。
+        // 分流规则必须在订阅模式与普通连接启动前都下发（此前放在 isSubscription return 之后，
+        // 导致订阅模式始终拿不到 rulePolicy / ruleText）。
+        e.setPsiphonRegion(s.exitRegion)
+        e.setRules(s.rulePolicy, s.ruleText)
+
+        // 2.5) 订阅模式：tun 已经建好，交给内嵌 mihomo 接管，不再走 connectLoop。
         //
-        //     数据路径（与电脑版 openvpn + dialer-proxy 同构）：
-        //       系统 tun → mihomo → 订阅节点 → dialer-proxy(本地 SOCKS) → WARP → 节点
-        //     所以这里只需把 fd 和「国家/订阅地址/物理网卡」交给引擎，剩下的它自己做。
-        if (s.subExit && !psiphon && !openvpn) {
+        //     数据路径（0.2.68 起与电脑版一致，**不经 WARP 直连**）：
+        //       系统 tun → mihomo → 订阅节点（mihomo 绑物理网卡直连）
+        //
+        //     拉订阅此刻才做：引擎的订阅请求都带 VpnService.protect（不会被自己
+        //     的 tun 抓走），节点域名的 DNS 解析也走 protect（直连 1.1.1.1）。
+        if (s.isSubscription) {
+            // 出口（赛风 / OpenVPN）在订阅模式下照样可用：tun 由出口自己建，
+            // mihomo 只当「节点前置」的 SOCKS 载体（见上面的建 VPN 分支）。
+            val subEgress = when {
+                psiphon -> "psiphon"
+                openvpn -> "openvpn"
+                else -> ""
+            }
             connectJob?.cancel()
+            // 先取消上一轮订阅的 Go ctx（让它尽快从阻塞调用里返回），
+            // 再在新协程里 join 旧一轮。两轮并发会起两个 mihomo 抢同一个 tun。
+            runCatching { e.stopSubExit() }
+            val prevSubExit = subExitJob
             EngineBridge.note(
-                "[subout] 订阅出口：国家=${s.subCountry}，订阅=" +
-                    (if (s.subCustomURL.isBlank()) "内置分片" else s.subCustomURL)
+                "[subout] 订阅模式：${SubSources.parse(s.subSources).size} 个订阅源" +
+                    (if (subEgress.isNotEmpty()) " + ${if (psiphon) "赛风" else "OpenVPN"} 出口" else "") +
+                    (if (!s.subNodeAuto && s.subSelectedNode.isNotBlank()) "，手选节点 ${s.subSelectedNode}" else "，自动选最快")
             )
-            connectJob = scope.launch {
+            val job = scope.launch {
+                if (prevSubExit != null && prevSubExit.isActive) {
+                    EngineBridge.note("[subout] 等上一轮订阅收尾…")
+                    prevSubExit.join()
+                }
                 try {
-                    // 立刻转「连接中」：建上游 + 拉订阅要十几秒，这段必须有状态反馈。
+                    // 立刻转「连接中」：拉订阅 + 启内核要十几秒，这段必须有状态反馈。
                     runCatching { e.markSubExitConnecting() }
                     EngineBridge.refresh(e)
                     val iface = activeInterfaceName()
                     if (iface.isNotEmpty()) {
-                        EngineBridge.note("[subout] 物理网卡 = $iface（内核出口绑它，避免被自己的 VPN 抓走）")
+                        EngineBridge.note("[subout] 物理网卡 = $iface（内核直连节点绑它，避免被自己的 VPN 抓走）")
                     }
-                    val r = withContext(Dispatchers.IO) {
-                        e.startSubExit(proto, tunFd.toLong(), s.subCountry, s.subCustomURL, iface)
+                    // 拉订阅 + 端到端验证可能要一分钟以上，全程静默
+                    // 会被当成「卡死了」：每 10 秒报一次进度。
+                    val progressJob = scope.launch {
+                        var waited = 0
+                        while (isActive) {
+                            delay(10_000)
+                            waited += 10
+                            EngineBridge.note("[subout] 订阅模式连接中…已等待 ${waited}s（点断开可取消）")
+                        }
+                    }
+                    val r = try {
+                        withContext(Dispatchers.IO) {
+                            // 第一步：准备节点。**有已测节点缓存就直接用**，不拉订阅
+                            // （2026-11-28 用户：订阅导入/连接用很久，FlClash 几乎瞬间）。
+                            // 引擎侧的 prepareSubNodes 会在命中缓存时直接返回本地已解析
+                            // 好的完整配置（server 已是 IP），跳过「HTTP + YAML + 域名解析」。
+                            val prep = runCatching { e.prepareSubNodes(s.subSources) }
+                                .getOrElse { """{"ok":false,"error":"${it.message}"}""" }
+                            val po = runCatching { JSONObject(prep) }.getOrNull()
+                            if (po == null || !po.optBoolean("ok", false)) {
+                                return@withContext "订阅模式失败：" +
+                                    (po?.optString("error")?.ifBlank { null } ?: prep)
+                            }
+                            EngineBridge.note("[subout] ${po.optString("summary", "订阅就绪")}")
+                            // 第二步：用解析好的节点启动 mihomo（直连）。
+                            // 纯节点：mihomo 接管已有的 tun；带出口：mihomo 只当 SOCKS
+                            // 前置（tun 由 Psiphon / OpenVPN 就绪后自己建）。
+                            // tun fd 的副本由**引擎侧** dup（engine/tunfd_*.go）：
+                            // mihomo 的 sing-tun 会在 Stop() 时 close 这个 fd，而
+                            // 原始 fd 带 fdsan owner tag（ParcelFileDescriptor），
+                            // 两边各关一次就是 2026-11-25 那次 SIGABRT。
+                            // dup 必须用裸 syscall（Go 的 syscall.Dup）：dup 出来的
+                            // 新号没有 owner tag，内核关它不会污染 fd 号复用。
+                            val subTun = if (subEgress.isEmpty()) tunFd.toLong() else 0L
+                            val pickNode = if (s.subNodeAuto) "" else s.subSelectedNode
+                            // **OpenVPN 出口必须先选节点**（2026-11-28 真机根因）。
+                            //
+                            // 订阅模式这条路是「一次性 return」，不经过 connectLoop ——
+                            // 而 setOpenVPNExit 只写在 connectLoop 里。于是引擎的
+                            // openvpnIDs 永远是空的，startSubMode 走到出口叠加时必定报
+                            // 「OpenVPN 出口失败: 没有选择 OpenVPN 节点」。
+                            //
+                            // 日志铁证：同一次会话里用户刚测完 27 个节点、13 个能握手，
+                            // 紧接着三次连接全是这一句。节点和网络都没问题，是我们根本没
+                            // 把选中的节点交给引擎。
+                            if (subEgress == "openvpn") {
+                                // 注意：这里是 withContext 的 lambda，`this` 是 CoroutineScope，
+                                // 不是 Context —— 必须写 this@WarpVpnService，否则编译不过。
+                                // 节点列表只读一次盘：vpnGateNodes 要解析本地 JSON，重复调用纯浪费。
+                                val ovNodes = EngineBridge.vpnGateNodes(this@WarpVpnService)
+                                val ovIds = pickOpenVPNCandidates(s, ovNodes)
+                                if (ovIds.isEmpty()) {
+                                    return@withContext "订阅模式失败：没有可用的 OpenVPN 节点" +
+                                        "（节点列表为空、地区无节点或选中节点已失效），" +
+                                        "请到设置 → OpenVPN 出口里刷新或重选"
+                                }
+                                // 一个节点一次 establish：给引擎的候选按顺序排，
+                                // 由引擎在同一个前置里换节点重试（见 connectOpenVPNWithUnderlay）。
+                                val ordered = ovIds.take(OPENVPN_CANDIDATE_CAP)
+                                val head = ordered.first()
+                                val headLabel = nodeSlotLabel(ovNodes, head)
+                                e.setOpenVPNExit(
+                                    ordered.joinToString(",") { it.id },
+                                    headLabel,
+                                    head.cc,
+                                )
+                                EngineBridge.note(
+                                    "[subout] OpenVPN 出口：候选 ${ordered.size} 个，第一个 " +
+                                        "$headLabel（${head.country} ${head.ip}:${head.port}）"
+                                )
+                            } else {
+                                // 非 OpenVPN 出口必须显式清空，否则上一轮选的节点会留着。
+                                e.setOpenVPNExit("", "", "")
+                            }
+                            e.startSubMode(subTun, iface, pickNode, subEgress)
+                        }
+                    } finally {
+                        progressJob.cancel()
                     }
                     EngineBridge.note("[subout] $r")
-                    if (!r.startsWith("订阅出口已启动")) {
+                    if (generation != connectGeneration) {
+                        // 用户已断开/重连：这一轮的结论作废，绝不碰新会话的 tun。
+                        EngineBridge.note("[subout] 本轮已被取消，丢弃订阅模式结果")
+                        return@launch
+                    }
+                    if (!r.startsWith("订阅模式已启动")) {
                         runCatching { e.stopSubExit() }
                         runCatching { e.markSubExitStopped() }
+                        allowTunEstablish = false
                         closeTun()
                         e.setVPNState(false)
                         EngineBridge.refresh(e)
@@ -501,26 +740,35 @@ class WarpVpnService : VpnService() {
                     }
                     // 数据面由 mihomo 接管，不经过 Engine.connect，所以要显式把会话
                     // 置成「已连接」—— 否则首页一直停在「未连接」，看起来像按钮没反应。
-                    runCatching { e.markSubExitConnected(s.subCountry) }
+                    runCatching { e.markSubExitConnected("") }
                     e.setVPNState(true)
                     EngineBridge.refresh(e)
                 } catch (t: Throwable) {
-                    EngineBridge.note("[subout] 订阅出口异常：${t.javaClass.simpleName}: ${t.message}")
+                    EngineBridge.note("[subout] 订阅模式异常：${t.javaClass.simpleName}: ${t.message}")
+                    if (generation != connectGeneration) {
+                        // 断开/重连导致的 JobCancellationException 不是故障：别把
+                        // 新一轮刚建好的 tun 和内核一起关掉。
+                        EngineBridge.note("[subout] 本轮已被取消，不做清理（避免误伤新连接）")
+                        return@launch
+                    }
+                    allowTunEstablish = false
                     runCatching { e.stopSubExit() }
+                    runCatching { e.markSubExitStopped() }
                     closeTun()
                     e.setVPNState(false)
                     EngineBridge.refresh(e)
+                    // 失败同样要收掉前台服务：否则系统 VPN 图标/通知会一直挂着。
+                    updateNotification()
+                    stopForegroundCompat()
+                    stopSelf()
                 }
                 updateNotification()
             }
+            subExitJob = job
+            connectJob = job
             return
         }
 
-        // 出口地区必须在 connect 之前下发：它是 tunnel-core 的启动参数（EgressRegion），
-        // 运行中改不了。空串 = 自动。
-        e.setPsiphonRegion(s.exitRegion)
-        // 分流规则同理：只在本地 SOCKS（仅代理模式）上执行，必须在 connect 之前下发。
-        e.setRules(s.rulePolicy, s.ruleText)
         val endpointExtra = intent?.getStringExtra(EXTRA_ENDPOINT) ?: ""
 
         // 3) 选出口节点 + 4) 拨号 + 5) 出口测速，放进协程里。
@@ -537,12 +785,17 @@ class WarpVpnService : VpnService() {
             // 这是 RuntimeException —— scope 跑在 Main.immediate 上，漏出去就是
             // main 线程未捕获异常，进程直接崩（真机日志里有一整条这种闪退）。
             try {
-                connectLoop(e, s, proto, endpointExtra, psiphon, openvpn)
+                connectLoop(e, s, proto, endpointExtra, psiphon, openvpn, generation)
             } catch (c: kotlinx.coroutines.CancellationException) {
                 throw c
             } catch (t: Throwable) {
                 EngineBridge.note("[vpn] 连接流程异常：${t.javaClass.simpleName}: ${t.message}")
+                if (generation != connectGeneration) {
+                    EngineBridge.note("[vpn] 本轮已被取消，异常收尾跳过（避免误伤新连接）")
+                    return@launch
+                }
                 // 状态机可能停在 connecting：拉回 idle，别让下一次点击也连不上。
+                allowTunEstablish = false
                 runCatching {
                     e.disconnect()
                     e.setVPNState(false)
@@ -578,6 +831,34 @@ class WarpVpnService : VpnService() {
      * 为什么在 Kotlin 侧而不是引擎里：tun 是 VpnService 建的，换点必然要重新
      * establish()，只能在 Java 侧做；而「等结果」需要的是 Engine 的状态。
      */
+    /**
+     * 「用户取消 / 连接已作废」的统一收尾。
+     *
+     * 以前这里只打印一行「连接已取消」就 return，是本轮最要命的 bug：Psiphon /
+     * OpenVPN 的系统 VPN 是 Go 回调在连接中途建的，取消发生时它常常已经建好，
+     * 没人关 tun、没人停前台服务 —— 用户看到的就是「连失败了，VPN 图标还亮着」。
+     * 现在取消与失败走同一条清理路径；只有「本轮仍是当前连接」才有权清理，
+     * 防止断开后立刻重连时旧协程把新 tun 一起关掉。
+     */
+    private fun cleanupCancelled(generation: Long) {
+        EngineBridge.note("[vpn] 连接已取消")
+        if (generation != connectGeneration) {
+            EngineBridge.note("[vpn] 新一轮连接已开始，只丢弃本轮结果，不动系统 VPN")
+            return
+        }
+        allowTunEstablish = false
+        EngineBridge.peek()?.let { e ->
+            runCatching { e.setVPNState(false) }
+            EngineBridge.refresh(e)
+        }
+        // Go 回调可能已经把 tun 建出来：这里统一收掉（幂等）。
+        closeTun()
+        updateNotification()
+        stopForegroundCompat()
+        stopSelf()
+        EngineBridge.note("[vpn] 已关闭系统 VPN（取消/失败不留残留）")
+    }
+
     private suspend fun connectLoop(
         e: com.xiaohe.engine.Engine_,
         s: AppSettings,
@@ -585,6 +866,7 @@ class WarpVpnService : VpnService() {
         endpointExtra: String,
         psiphon: Boolean,
         openvpn: Boolean,
+        generation: Long,
     ) {
         if (!openvpn) {
             // 关的时候必须显式清空，否则上一次选中的节点会留在引擎里，下一次
@@ -601,7 +883,7 @@ class WarpVpnService : VpnService() {
             val state = awaitConnectOutcome(e)
             if (state == "connected") return
             if (state == "idle" || state == "stopping") {
-                EngineBridge.note("[vpn] 连接已取消")
+                cleanupCancelled(generation)
                 return
             }
             teardownAfterFailure("连接失败（引擎状态 $state）")
@@ -681,15 +963,17 @@ class WarpVpnService : VpnService() {
             val state = awaitConnectOutcome(e)
             if (state != "connected") {
                 if (state == "idle" || state == "stopping") {
-                    // 用户点了断开（或看门狗/系统撤销）：不要跟用户抢。
-                    EngineBridge.note("[vpn] 连接已取消")
+                    // 用户点了断开（或看门狗/系统撤销）：不要跟用户抢，
+                    // 但必须把这一轮可能已经 establish 的系统 VPN 收掉。
+                    cleanupCancelled(generation)
                     return
                 }
                 EngineBridge.note("[vpn] 这个节点没连上，换下一个…")
                 // 上一次可能已经 establish 过（握手成功、随后掉线）：先把 tun 关掉，
                 // 再让下一次的 TunProvider 用新地址重新建，别让旧 tun 挂着。
                 EngineBridge.peek()?.let { runCatching { it.setVPNState(false) } }
-                closeTun()
+                // 马上要建新 tun：必须同步等旧 fd 关掉，否则地址会被旧接口占住。
+                closeTun(sync = true)
                 continue
             }
 
@@ -707,7 +991,15 @@ class WarpVpnService : VpnService() {
 
             // 量一次真实下载速度。测不出来（DNS 或端点不可达）返回 0，
             // 这时**不换点** —— 没证据说明它慢。
-            val bps = measureExitBps()
+            //
+            // 刚 establish 时包泵可能还没起稳：真机日志里 4 条流全部
+            // 「failed to connect ... after 5000ms」，而同一条连接过几秒就正常。
+            // 所以 0 分要隔 1.5 秒重测一次再判死，否则会把好节点记成「没数据」。
+            var bps = measureExitBps()
+            if (bps <= 0) {
+                delay(1500)
+                bps = measureExitBps()
+            }
             if (bps <= 0) {
                 EngineBridge.note("[vpn] 出口测速没拿到数据（DNS 或测速端点不可达），本次不换点")
                 return
@@ -758,7 +1050,7 @@ class WarpVpnService : VpnService() {
             e.setVPNState(false)
             EngineBridge.refresh(e)
             // 旧 tun 马上关掉：fd 只归本类所有，晚关一步就可能和新 fd 撞号。
-            closeTun()
+            closeTun(sync = true)
             awaitIdle(e)
         }
     }
@@ -806,17 +1098,32 @@ class WarpVpnService : VpnService() {
      * 一次十几秒的连接无所谓，也不会因为漏掉一条日志而永远卡住。
      */
     private suspend fun awaitConnectOutcome(e: com.xiaohe.engine.Engine_): String {
-        val deadline = System.currentTimeMillis() + CONNECT_OUTCOME_TIMEOUT_MS
+        val started = System.currentTimeMillis()
+        val deadline = started + CONNECT_OUTCOME_TIMEOUT_MS
+        var lastNoteAt = started
         while (System.currentTimeMillis() < deadline) {
             EngineBridge.refresh(e)
             val st = EngineBridge.state.value.state
             if (st != "connecting" && st != "stopping") return st
+            // 每 10 秒报一次进度：赛风建上游可能要一分钟，全程静默会让人
+            // 以为 App 死了，也分不清「还在等」和「真卡住」。
+            val now = System.currentTimeMillis()
+            if (now - lastNoteAt >= 10_000L) {
+                lastNoteAt = now
+                EngineBridge.note("[vpn] 连接中…已等待 ${(now - started) / 1000}s（点断开可随时取消）")
+            }
             delay(200)
         }
         EngineBridge.refresh(e)
-        val st = EngineBridge.state.value.state
-        EngineBridge.note("[vpn] 等连接结果超时（当前状态 $st），交给看门狗继续观察")
-        return st
+        EngineBridge.note(
+            "[vpn] 连接 ${CONNECT_OUTCOME_TIMEOUT_MS / 1000}s 仍无结果，强制收尾" +
+                "（不再挂着系统 VPN 继续等）"
+        )
+        // 取消 Go 侧的拨号 ctx：否则后台 goroutine 还在抢 tun / 本地端口，
+        // 下一次连接会被它污染。放 IO 线程：backend.Close() 可能要等
+        // Psiphon / 包泵退出，别把主线程卡住。
+        withContext(Dispatchers.IO) { runCatching { e.disconnect() } }
+        return "timeout"
     }
 
     /** 等引擎回到 idle/error，才能开始下一次 connect（状态机不允许从 stopping 直接连）。 */
@@ -1035,13 +1342,35 @@ class WarpVpnService : VpnService() {
         //
         // 成功的那个地址会回填给引擎（setOpenVPNLocalAddr），包泵按它做替换，
         // 所以走哪一组都不影响连通性。
+        // IPv6 有个内核硬约束：接口 MTU 必须 ≥ 1280（IPV6_MIN_MTU）。在
+        // mtu < 1280 的接口上 `ip addr add <v6>` 直接 EINVAL，Android 侧看到的
+        // 就是 Vpn.jniSetAddresses: **Cannot set address** —— 而且整个 establish
+        // 一起失败。OpenVPN 出口的 tun MTU 是 1160，于是**每次连接**都必然
+        // 「1/4 带 v6 失败 → 2/4 不带 v6 成功」白建一次 tun（2026-11-24 真机日志
+        // 6 次连接 6 次一模一样）。
+        //
+        // 顺带修掉一个更严重的：旧代码在 s.ipv6=true 时**只给一组**候选（带 v6），
+        // 一旦被拒就整次连接失败 —— 开了 IPv6 的 OpenVPN 出口 100% 连不上。
+        val v6OK = tunMtu >= IPV6_MIN_MTU
+        if (!v6OK) {
+            EngineBridge.note(
+                "[vpn] tun MTU=$tunMtu < $IPV6_MIN_MTU：本轮不配 v6 地址" +
+                    "（内核不允许，硬加会被系统拒绝整次 establish）" +
+                    if (s.ipv6) "；注意：设置里开了 IPv6，这条出口下 v6 只能直连或不可用" else ""
+            )
+        }
         val variants = buildList {
-            add(TunVariant(OPENVPN_TUN_LOCAL, true, "保留地址 + v6"))
-            if (!s.ipv6) {
-                add(TunVariant(OPENVPN_TUN_LOCAL, false, "保留地址，不带 v6"))
-                add(TunVariant("192.0.2.${20 + (Math.random() * 220).toInt()}", false, "换地址，不带 v6"))
-                add(TunVariant("198.18.0.${20 + (Math.random() * 220).toInt()}", false, "换网段，不带 v6"))
-            }
+            add(
+                TunVariant(
+                    OPENVPN_TUN_LOCAL, v6OK,
+                    if (v6OK) "保留地址 + v6" else "保留地址（MTU $tunMtu，不配 v6）",
+                )
+            )
+            // 后面几组一律不带 v6：它们的用途是绕开「上一个 tun 接口还残留着
+            // 同一个地址」（v6 的 fd00:1:... 每次一样，最容易撞）。
+            add(TunVariant(OPENVPN_TUN_LOCAL, false, "保留地址，不带 v6"))
+            add(TunVariant("192.0.2.${20 + (Math.random() * 220).toInt()}", false, "换地址，不带 v6"))
+            add(TunVariant("198.18.0.${20 + (Math.random() * 220).toInt()}", false, "换网段，不带 v6"))
         }
         var last: Throwable? = null
         for ((i, v) in variants.withIndex()) {
@@ -1064,27 +1393,31 @@ class WarpVpnService : VpnService() {
                 // 路由策略复用同一套三档（全局/绕过大陆/黑名单）。
                 vpnStep("路由策略(${s.rulePolicy})") { applyRoutePolicy(b, s) }
 
-                // 防泄漏：v6 不抓就是一条绕过隧道直连的路。这一组没带 v6 时，
-                // 只是这一轮不抓（v6 地址被系统记着），IPv4 的 DNS 仍然强制走隧道。
-                if (v.withV6) {
+                // IPv6 只在用户开启时才抓：隧道没有 v6 出口时，抓进来等于黑洞，
+                // AAAA 优先的应用（Chrome/Google 系）会先卡到超时再回退 v4。
+                if (v.withV6 && s.ipv6) {
                     vpnStep("addAddress($TUN_ADDR_V6)") { b.addAddress(TUN_ADDR_V6, 128) }
                     vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
                 }
                 vpnStep("DNS") { applyDnsGuard(b, s, pushedDns) }
                 vpnStep("分应用") { applySplit(b, s) }
+                // OpenVPN 包泵也在本进程：不排除自身就会被自己的 tun 抓走。
+                vpnStep("排除自身") { excludeSelf(b, s) }
 
                 // 换点会反复走到这里：先把上一个 tun 关掉，再建新的。fd 的所有权始终在
                 // 本类（tunPfd），引擎只借用 —— 否则同一个 fd 号被两边各关一次，就是
                 // 真机日志里那个 fdsan SIGABRT。
-                closeTun()
+                closeTun(sync = true)
                 val pfd = b.establish()
                 if (pfd == null) {
                     last = IllegalStateException("establish 返回 null（VPN 授权可能已被撤销）")
                     continue
                 }
-                tunPfd = pfd
                 val fd = pfd.fd
-                tunFd = fd
+                synchronized(tunLock) {
+                    tunPfd = pfd
+                    tunFd = fd
+                }
                 EngineBridge.peek()?.let { e ->
                     // 必须回填 tun fd：引擎的延迟探测与出口看门狗（needRecover）只在
                     // tunFD>0 时工作 —— 漏掉这一步会得到「能上网但永远不会自动重连」。
@@ -1130,28 +1463,35 @@ class WarpVpnService : VpnService() {
             routesCSV: String,
             dnsCSV: String,
             mtu: Long,
-        ): Long = try {
-            val s = SettingsStore.load(this@WarpVpnService)
-            val fd = establishTun(s, psiphon = true, proto = s.proto)
-            if (fd > 0) {
-                tunFd = fd
-                // 必须回填引擎状态：首页那行「系统 VPN 未启用（流量不会走隧道）」
-                // 和出口看门狗（needRecover）读的都是它。Psiphon 分支是「先上游、
-                // 后建 tun」，startConnect 里那段回填根本没机会执行 —— 漏了这一步
-                // 就会出现「能上网、IP 也是赛风，界面却说没启用」。
-                EngineBridge.peek()?.let { e ->
-                    runCatching {
-                        e.setTunFD(fd.toLong())
-                        e.setVPNState(true)
-                    }
-                    EngineBridge.refresh(e)
-                }
-                EngineBridge.note("[vpn] Psiphon 系统 VPN 已启用（tun fd=$fd）")
+        ): Long {
+            // 取消/断开之后 Go 侧仍可能走到这里：绝不能再建一个没人回收的 tun。
+            if (!allowTunEstablish) {
+                EngineBridge.note("[vpn] 本轮连接已取消，拒绝再建系统 VPN（避免图标/fd 残留）")
+                return -1L
             }
-            fd.toLong()
-        } catch (t: Throwable) {
-            EngineBridge.note("[vpn] Psiphon 建 tun 异常：${t.javaClass.simpleName}: ${t.message}")
-            -1L
+            return try {
+                val s = SettingsStore.load(this@WarpVpnService)
+                val fd = establishTun(s, psiphon = true, proto = s.proto)
+                if (fd > 0) {
+                    // tunFd 已在 establishTun 里随 pfd 一起交接（同一把锁），不要重复写。
+                    // 必须回填引擎状态：首页那行「系统 VPN 未启用（流量不会走隧道）」
+                    // 和出口看门狗（needRecover）读的都是它。Psiphon 分支是「先上游、
+                    // 后建 tun」，startConnect 里那段回填根本没机会执行 —— 漏了这一步
+                    // 就会出现「能上网、IP 也是赛风，界面却说没启用」。
+                    EngineBridge.peek()?.let { e ->
+                        runCatching {
+                            e.setTunFD(fd.toLong())
+                            e.setVPNState(true)
+                        }
+                        EngineBridge.refresh(e)
+                    }
+                    EngineBridge.note("[vpn] Psiphon 系统 VPN 已启用（tun fd=$fd）")
+                }
+                fd.toLong()
+            } catch (t: Throwable) {
+                EngineBridge.note("[vpn] Psiphon 建 tun 异常：${t.javaClass.simpleName}: ${t.message}")
+                -1L
+            }
         }
     }
 
@@ -1162,13 +1502,19 @@ class WarpVpnService : VpnService() {
             routesCSV: String,
             dnsCSV: String,
             mtu: Long,
-        ): Long = establishOpenVpnTun(
-            address,
-            prefixLen.toInt(),
-            routesCSV,
-            dnsCSV,
-            mtu.toInt(),
-        ).toLong()
+        ): Long {
+            if (!allowTunEstablish) {
+                EngineBridge.note("[vpn] 本轮连接已取消，拒绝再建系统 VPN（避免图标/fd 残留）")
+                return -1L
+            }
+            return establishOpenVpnTun(
+                address,
+                prefixLen.toInt(),
+                routesCSV,
+                dnsCSV,
+                mtu.toInt(),
+            ).toLong()
+        }
     }
 
     /**
@@ -1202,14 +1548,25 @@ class WarpVpnService : VpnService() {
         // 现象正是用户报的「已连接、出口 IP 获取中、上下行 0 B/s」。
         // 订阅出口：tun 地址必须等于 mihomo 的 tun 本地地址（dns.FakeIPRange 取 /30
         // → 198.18.0.1/30），否则 gVisor 栈不认这张网卡。
-        val tunV4 = if (s.subExit) SUB_TUN_V4 else TUN_ADDR_V4
-        val tunBits = if (s.subExit) 30 else 32
+        val tunV4 = if (s.isSubscription) SUB_TUN_V4 else TUN_ADDR_V4
+        val tunBits = if (s.isSubscription) 30 else 32
+        // 同上（见 establishOpenVpnTun 的说明）：MTU < 1280 的接口不能配 v6 地址。
+        // MASQUE 走 v6 传输时 tun MTU 是 1160，旧代码在 s.ipv6=true 下只给一组
+        // 候选（带 v6）→ 每次都抛 Cannot set address 且没有任何回退，
+        // 正是 docs/pitfalls.md 第 33 节那串「masque 反复 establish 异常」。
+        val v6OK = mtu >= IPV6_MIN_MTU
+        if (!v6OK && s.ipv6) {
+            EngineBridge.note(
+                "[vpn] tun MTU=$mtu < $IPV6_MIN_MTU：本轮不配 v6 地址" +
+                    "（内核不允许，硬加会被系统拒绝整次 establish）"
+            )
+        }
         val variants = buildList {
-            add(TunVariant(tunV4, true, if (s.subExit) "订阅出口地址 + v6" else "默认地址 + v6"))
-            if (!s.ipv6) {
-                add(TunVariant(tunV4, false, "不带 v6"))
-                add(TunVariant(tunV4, false, "不带 v6，等旧接口回收后重试"))
+            if (v6OK) {
+                add(TunVariant(tunV4, true, if (s.subExit) "订阅出口地址 + v6" else "默认地址 + v6"))
             }
+            add(TunVariant(tunV4, false, if (v6OK) "不带 v6" else "MTU $mtu，不配 v6"))
+            add(TunVariant(tunV4, false, "不带 v6，等旧接口回收后重试"))
         }
         var last: Throwable? = null
         for ((i, v) in variants.withIndex()) {
@@ -1229,31 +1586,42 @@ class WarpVpnService : VpnService() {
                 // 没加的直接走物理网卡。三种规则模式就是三份路由集合。
                 vpnStep("路由策略(${s.rulePolicy})") { applyRoutePolicy(b, s) }
 
-                if (v.withV6) {
-                    // 不给 ::/0 配地址就路由 v6 会把 v6 流量丢进黑洞。
+                // IPv6 只在**用户真的开了 v6** 时才抓进隧道。
+                //
+                // 之前为了「防泄漏」在 v6 关闭时也加 ::/0 + v6 地址（fail closed），
+                // 但隧道本身没有 v6 出口（WARP/MASQUE 走 v4，mihomo tun 只配了
+                // inet4-address）：所有 AAAA 连接进 tun 后直接黑洞。Chrome / Google
+                // 系优先 v6，于是先卡到超时才回退 v4 —— 用户看到的就是
+                // 「能打开百度（只有 A 记录），打不开谷歌/YouTube」。
+                //
+                // 取舍：v6 关闭时不抓，v6 连接走物理网卡（属泄漏，但可用）。
+                // 要既不泄漏又可用，就把设置里的 IPv6 打开。
+                if (v.withV6 && s.ipv6) {
                     vpnStep("addAddress($TUN_ADDR_V6)") { b.addAddress(TUN_ADDR_V6, 128) }
                     vpnStep("addRoute(::/0)") { b.addRoute("::", 0) }
-                    if (!s.ipv6) {
-                        // DNS 防泄漏连带把 v6 抓进来（fail closed）：不抓的时候，凡是走 v6
-                        // 的连接（包括 v6 解析器）都从物理网卡直连出去 —— 这本身就是泄露，
-                        // 而且 leak 测试会把它算在「DNS 泄露」名下。
-                        EngineBridge.note("[dns] IPv6 未开启，但防泄漏已把 ::/0 抓进隧道（不会走物理网卡）")
-                    }
+                } else if (v.withV6 && !s.ipv6) {
+                    EngineBridge.note("[vpn] IPv6 未开启：不抓 ::/0（避免 AAAA 连接进隧道黑洞，导致网页打不开）")
                 }
                 vpnStep("DNS") { applyDnsGuard(b, s, emptyList()) }
                 vpnStep("分应用") { applySplit(b, s) }
+                // 数据面内核和 App 在同一个进程里：必须把自己排除出 VPN，
+                // 否则 mihomo 连节点的 socket 会被自己的 tun 抓走（自己抓自己）。
+                vpnStep("排除自身") { excludeSelf(b, s) }
 
                 // 新的一步之前先把上一个 tun 关掉：fd 只归本类所有。
-                closeTun()
+                closeTun(sync = true)
                 val pfd = b.establish()
                 if (pfd == null) {
                     EngineBridge.note("[vpn] establish 返回 null（VPN 授权可能已被撤销）")
                     continue
                 }
-                tunPfd = pfd
-                tunFd = pfd.fd
+                val fd = pfd.fd
+                synchronized(tunLock) {
+                    tunPfd = pfd
+                    tunFd = fd
+                }
                 EngineBridge.note(
-                    "[vpn] 系统 VPN 已启用（tun fd=${pfd.fd}, MTU=$mtu" +
+                    "[vpn] 系统 VPN 已启用（tun fd=$fd, MTU=$mtu" +
                         (if (i > 0) "，第 ${i + 1} 组：${v.label}" else "") + "）"
                 )
                 return pfd.fd
@@ -1281,6 +1649,13 @@ class WarpVpnService : VpnService() {
      * 所以这里可能还没数据 —— 那就按全局处理并写一行日志，不装作生效了。
      */
     private fun applyRoutePolicy(b: Builder, s: AppSettings) {
+        // 订阅模式直连（非叠加 Psiphon/OpenVPN）由内嵌 mihomo 在数据面统一执行域名与 CIDR 规则；
+        // 系统 VPN 必须把流量导进 tun，避免域名规则或 bypass-cn 自定义覆盖被内核绕过。
+        if (s.isSubscription && !s.psiphon && !s.openvpn) {
+            b.addRoute("0.0.0.0", 0)
+            EngineBridge.note("[vpn] 分流=${s.rulePolicy}：由订阅内核统一按域名与网段执行")
+            return
+        }
         when (s.rulePolicy) {
             "bypass-cn" -> {
                 val cn = loadCNRoutes()
@@ -1380,12 +1755,17 @@ class WarpVpnService : VpnService() {
             if (parts.size != 2 || !parts[0].trim().equals(action, ignoreCase = true)) {
                 return@mapNotNull null
             }
-            val cidr = parts[1].trim()
-            val slash = cidr.indexOf('/')
-            if (slash <= 0) return@mapNotNull null
-            val len = cidr.substring(slash + 1).toIntOrNull() ?: return@mapNotNull null
-            if (len !in 0..32 || ipToInt(cidr.substring(0, slash)) == null) return@mapNotNull null
-            cidr to len
+            val target = parts[1].trim()
+            val slash = target.indexOf('/')
+            if (slash < 0) {
+                if (ipToInt(target) == null) return@mapNotNull null
+                target to 32
+            } else {
+                if (slash == 0) return@mapNotNull null
+                val len = target.substring(slash + 1).toIntOrNull() ?: return@mapNotNull null
+                if (len !in 0..32 || ipToInt(target.substring(0, slash)) == null) return@mapNotNull null
+                target.substring(0, slash) to len
+            }
         }.toList()
 
     private fun ipToInt(s: String): Int? {
@@ -1485,59 +1865,53 @@ class WarpVpnService : VpnService() {
             return emptyList()
         }
 
-        // 候选来源的优先级，是为了让「解析器所在国家」和「出口所在国家」一致 ——
-        // 这正是所有 leak 测试的判定标准：
-        //   ① 服务器 push 的（解析器就在出口那台机器上，必然同国）；
-        //   ② 用户自己填的（默认 1.1.1.1：抗污染，且始终在隧道内解析）。
+        // 0.2.67 实测修复：以前开了防泄漏、节点又 push 了私有解析器（如
+        // 10.211.254.254）时，**只下发这一个**。公共 VPN Gate 节点经常不提供 DNS
+        // 服务，于是 speedtest 能跑 20 Mbps（测速用已解析的地址），网页却全部
+        // 卡在域名解析超时 —— 用户看到的就是「网速没问题、很多网页打不开/加载慢」。
         //
-        // 注意**不要**退回「物理网络的 DNS」：国内运营商的解析器虽然能让
-        // 「出口 CN / 解析器 CN」对上，但它的递归查询本身在墙内，被污染的域名
-        // 会拿到错误 IP —— 那是拿「上网能不能用」换一个测试分数。
-        var candidates = pushed
-        var source = "服务器下发"
-        if (candidates.isEmpty()) {
-            candidates = s.dnsList()
-            source = "用户设置"
-        }
-
-        val dropped: List<String>
-        val kept: List<String>
-        if (s.dnsGuard) {
-            // 服务器下发里如果带「私有解析器」（10/8 等），它就是出口那台机器上的
-            // 解析器，一定和出口同国 —— 只留它。混进 8.8.8.8 这类公共解析器，
-            // leak 测试就会报「部分请求由另一个国家完成」。
-            val priv = if (source == "服务器下发") candidates.filter { isPrivateIp(it) } else emptyList()
-            val pool = if (priv.isNotEmpty()) priv else candidates
-            dropped = pool.filter { it in LEAKY_RESOLVERS }
-            kept = pool.filter { it !in LEAKY_RESOLVERS }
-        } else {
-            dropped = emptyList()
-            kept = candidates
-        }
-        val dns = kept.ifEmpty { listOf("1.1.1.1") }
+        // 现在多个解析器一起下发：用户设置（默认 1.1.1.1）优先、公共兜底
+        // 8.8.8.8、节点私有解析器放最后（同国，leak 判定友好）。Android 的
+        // resolver 会在某个解析器超时后自动切到下一个，并把失败的排到后面。
+        // 注意**不要**退回物理网络 DNS：墙内递归解析污染比慢更糟。
+        val pushedClean = pushed.filter { it !in LEAKY_RESOLVERS }
+        val userDns = s.dnsList().filter { it !in LEAKY_RESOLVERS }
+        val dns = (userDns + listOf("1.1.1.1", "8.8.8.8") + pushedClean)
+            .distinct()
+            .ifEmpty { listOf("1.1.1.1") }
+        val source = if (pushedClean.isEmpty()) "用户设置+公共兜底" else "用户设置+公共兜底+节点下发"
+        val dropped = (pushed + s.dnsList()).filter { it in LEAKY_RESOLVERS }.distinct()
         var added = 0
         for (addr in dns) {
             if (runCatching { b.addDnsServer(addr) }.isSuccess) added++
         }
+        // 解析器地址一律加 /32（/128）主机路由，**不管 dnsGuard 开没开**。
+        //
+        // 这是功能正确性，不是隐私选项（审计 2026-11-25 §2.2）：黑名单模式下
+        // VpnService 只抓规则里写 proxy 的网段，公网解析器（1.1.1.1 / 8.8.8.8）
+        // 根本不在里面 —— 查询从物理网卡出去，墙内必被丢弃，表现就是「VPN 图标
+        // 亮着、域名全解析不出来」。以前这条路由只在 dnsGuard=true 时补，
+        // 关掉防泄漏等于把 DNS 打死。
+        var routed = 0
+        for (addr in dns) {
+            // 只处理 IP 字面量：对主机名调 getByName 会触发一次真实解析，
+            // 而这里正在配 DNS —— 递归解析、还会把日志卡住。
+            val ip = ipLiteral(addr) ?: continue
+            val literal = ip.hostAddress ?: continue
+            val bits = if (ip.address.size == 4) 32 else 128
+            if (runCatching { b.addRoute(literal, bits) }.isSuccess) routed++
+        }
         if (s.dnsGuard) {
-            // 主机路由：黑名单/绕过大陆这两档都不会给「公网解析器」留默认路由，
-            // 不显式加的话，DNS 就从物理网卡直连出去。
-            var routed = 0
-            for (addr in dns) {
-                // 只处理 IP 字面量：对主机名调 getByName 会触发一次真实解析，
-                // 而这里正在配 DNS —— 递归解析、还会把日志卡住。
-                val ip = ipLiteral(addr) ?: continue
-                val literal = ip.hostAddress ?: continue
-                val bits = if (ip.address.size == 4) 32 else 128
-                if (runCatching { b.addRoute(literal, bits) }.isSuccess) routed++
-            }
             EngineBridge.note(
                 "[dns] 防泄漏：下发 ${dns.joinToString(",")}（来源：$source，" +
                     "$routed 条主机路由强制走隧道）" +
                     if (dropped.isEmpty()) "" else "，已剔除国内解析器 ${dropped.joinToString("/")}"
             )
         } else {
-            EngineBridge.note("[dns] 下发 ${dns.joinToString(",")}（来源：$source，防泄漏已关闭）")
+            EngineBridge.note(
+                "[dns] 下发 ${dns.joinToString(",")}（来源：$source，防泄漏已关闭；" +
+                    "解析器仍走隧道：$routed 条主机路由）"
+            )
         }
         if (added < dns.size) {
             EngineBridge.note("[dns] 有 ${dns.size - added} 个解析器格式无效，系统将忽略它们")
@@ -1593,6 +1967,53 @@ class WarpVpnService : VpnService() {
      * 分应用：直接用 VpnService 的原生白/黑名单，等价于电脑版「分应用」三档，
      * 而且内核层生效，没有 mihomo 规则匹配的开销。
      */
+    /**
+     * 把自己（packageName）排除出 VPN。
+     *
+     * 数据面内核（mihomo / OpenVPN 包泵 / Psiphon）都跑在**本进程**里，它们的
+     * 出站 socket 必须直连：不排除的话会被自己的 tun 抓走 —— mihomo 连节点变成
+     * 「客户端 → tun → mihomo → tun → …」的死循环，表现就是「节点测得出延迟、
+     * 一连就完全不通」（2026-11-21 真机）。
+     *
+     * mihomo 官方没有 Android 的 protect 钩子，`interface-name` 走
+     * SO_BINDTODEVICE 在非 root 上又是 EPERM，所以 VpnService 这一条是唯一解法。
+     * 分应用「仅代理所选」模式自身本来就不在 allowed 列表里，无需处理。
+     */
+    private fun excludeSelf(b: Builder, s: AppSettings) {
+        if (s.splitMode == "proxy") return
+        // **只在订阅模式（进程内 mihomo 内核）排除自身。**
+        //
+        // 2026-11-24 真机日志的根因就在这里：0.2.74 把 excludeSelf 一路用到了
+        // WARP / Psiphon / OpenVPN 三条路径上，而那三条路径的每一条出站 socket
+        // 都在创建时 protect 过了（warp/bind.go 的 protectControl、masque 的
+        // ListenConfig.Control、Psiphon 的 BindToDevice），排除自身没有任何收益，
+        // 却把「宿主栈 = 隧道」这个前提推翻了：
+        //
+        //   [tunnel] 出口验证未通过（3 轮：Get "https://1.1.1.1/cdn-cgi/trace": context deadline exceeded）
+        //
+        // 出口验证是「宿主栈的一次普通 HTTPS」。进程被排除后它走物理网卡直连，
+        // 墙内 1.1.1.1 直连必超时 → **每个节点**（含用户钉死的固定节点）都被判成
+        // 「没有真正转发流量」。同一个排除还把这两件事一起弄坏了：
+        //   · 首页延迟探测（ProbeLatency）没进隧道，健康守护误判「出口不可达」；
+        //   · 本地代理 / 局域网共享是「宿主栈 dial → 系统路由进 tun」，排除后
+        //     变成直连（既不是节点出口，也是泄露）。
+        //
+        // 订阅模式必须排除：mihomo 没有 VpnService.protect 钩子，interface-name
+        // 走 SO_BINDTODEVICE 在非 root 上又是 EPERM，不排除就连订阅节点的 socket
+        // 都被自己的 tun 抓回去（0.2.74 的真机现场：测延迟的内核没 tun 能通，
+        // 正式内核有 tun 就全死）。
+        if (!s.isSubscription) {
+            EngineBridge.note(
+                "[vpn] 进程留在隧道内（不在排除名单里）：出口验证 / 延迟探测 / 局域网共享都靠这条路；" +
+                    "隧道自己的 socket 已在创建时 protect"
+            )
+            return
+        }
+        if (packageName == null) return
+        runCatching { b.addDisallowedApplication(packageName) }
+            .onFailure { EngineBridge.note("[vpn] 排除自身包名失败（内核出站可能回环）：${it.message}") }
+    }
+
     private fun applySplit(b: Builder, s: AppSettings) {
 
         val apps = s.splitAppList().filter { it != packageName }
@@ -1631,9 +2052,34 @@ class WarpVpnService : VpnService() {
         watchdog = scope.launch {
             var attempts = 0
             var windowStart = System.currentTimeMillis()
+            var lastRecoverAt = 0L
             while (isActive) {
                 delay(WATCHDOG_TICK_MS)
-                if (!EngineBridge.state.value.needRecover) continue
+                val snapshot = EngineBridge.state.value
+                // 兜底：会话已经结束（idle/error）但系统 VPN 还挂着 —— 任何遗漏的
+                // 失败/取消路径都不能留下「连接失败、状态栏钥匙还亮着」。
+                // 5 秒内自动收掉；连接建立中的 tun 不会命中（同在主线程，状态
+                // 会先变 connecting）。
+                val hasTun = synchronized(tunLock) { tunPfd != null }
+                if (hasTun && (snapshot.state == "idle" || snapshot.state == "error")) {
+                    EngineBridge.note("[vpn] 会话已结束但系统 VPN 仍开启，自动关闭（兜底）")
+                    allowTunEstablish = false
+                    EngineBridge.peek()?.let { e ->
+                        runCatching { e.setVPNState(false) }
+                        EngineBridge.refresh(e)
+                    }
+                    closeTun()
+                    stopForegroundCompat()
+                    stopSelf()
+                    continue
+                }
+                if (!snapshot.needRecover) continue
+                // 只有「真的已连接、且没有正在进行的连接协程」才允许重连。
+                // 旧代码不检查状态，Psiphon 还在建上游 / 订阅出口还在拉订阅时
+                // 就会被当成「出口长时间无数据」，每 5 秒叠一轮新连接 —— 真机
+                // 日志里 [subout] 与 [tunnel] Psiphon 同时跑、tun fd 被反复换，
+                // 最后 fdsan SIGABRT，就是这么来的。
+                if (!snapshot.isConnected || connectJob?.isActive == true) continue
                 // 健康守护关掉时只记录，不自动断开重连（按流量计费/需要绝对稳定的
                 // 场景，重连本身比断流更糟）。
                 if (!SettingsStore.load(this@WarpVpnService).healthGuard) {
@@ -1641,6 +2087,8 @@ class WarpVpnService : VpnService() {
                     continue
                 }
                 val now = System.currentTimeMillis()
+                // 重连本身要几十秒：needRecover 是粘滞标记，不能每 5 秒又触发一轮。
+                if (now - lastRecoverAt < 20_000L) continue
                 if (now - windowStart > RECOVER_WINDOW_MS) {
                     windowStart = now
                     attempts = 0
@@ -1655,8 +2103,12 @@ class WarpVpnService : VpnService() {
                     break
                 }
                 attempts++
+                lastRecoverAt = now
                 EngineBridge.note("[vpn] 出口长时间无数据，自动重连（第 $attempts 次）")
                 val s = SettingsStore.load(this@WarpVpnService)
+                // 让上一轮立即失效：取消它的协程、禁止 Go 回调再建 tun。
+                // 以前只 disconnect 不取消，旧协程还会在 600ms 后把新连接覆盖掉。
+                invalidateConnect()
                 EngineBridge.peek()?.let { e ->
                     // 先断开：关掉 tun，系统 VPN 会短暂消失；紧接着 establish 新的。
                     // 端点缓存由引擎在 Connect 开头清掉（不再优先试死掉的那个）。
@@ -1664,6 +2116,7 @@ class WarpVpnService : VpnService() {
                     e.setVPNState(false)
                     EngineBridge.refresh(e)
                 }
+                closeTun()
                 delay(600)
                 startConnect(
                     Intent(this@WarpVpnService, WarpVpnService::class.java).apply {
@@ -1690,6 +2143,8 @@ class WarpVpnService : VpnService() {
      */
     private fun teardownAfterFailure(reason: String) {
         EngineBridge.note("[vpn] $reason；关闭系统 VPN（失败不留残留）")
+        // 失败之后一律禁止 Go 回调再 establish：这是「失败了图标还在」的最后一环。
+        invalidateConnect(cancelJob = false)
         EngineBridge.peek()?.let { engine ->
             runCatching { engine.disconnect() }
             runCatching { engine.setVPNState(false) }
@@ -1706,9 +2161,9 @@ class WarpVpnService : VpnService() {
         // 停的」还是「上次被崩溃/系统杀掉」。
         EngineBridge.note(CrashGuard.SHUTDOWN_MARK + "（服务停止，OpenVPN establish $tunEstablishCount 次）")
         // 先掐掉还在「等连接结果 / 测速」的那一轮，否则它会在断开之后再
-        // 发起一次 connect（表现就是「点了断开又自己连上」）。
-        connectJob?.cancel()
-        connectJob = null
+        // 发起一次 connect（表现就是「点了断开又自己连上」）；同时让 Go 侧
+        // 的建 tun 回调失效，避免断开之后 tun 又被建出来、VPN 图标不消失。
+        invalidateConnect()
         watchdog?.cancel()
         watchdog = null
         EngineBridge.peek()?.let { engine ->

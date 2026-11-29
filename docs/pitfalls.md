@@ -1743,3 +1743,1396 @@ mihomo 全家桶（含 sing-tun、sing、quic、bbolt）让 `libgojni.so` 从 20
 
 > 判据：选「日本」连上后，`https://chatgpt.com/cdn-cgi/trace` 的 `loc=JP`。
 > 注意公开订阅节点大量被 AI 风控拉黑，`loc` 对了也可能提示 unusual activity。
+
+---
+
+## 37. 0.2.59：连接失败后 VPN 图标不消失、测延迟测不了、订阅出口出口信息永远「获取中」
+
+真机日志 `xhwarp-log-20261114-020308.txt` 三个问题其实是三处「异步结果没人收」：
+
+### 37.1 取消分支漏收尾（图标残留 + fdsan）
+
+```
+[session] connecting -> stopping → idle      ← 用户点了断开
+[vpn] 连接已取消                             ← connectLoop 只打印就 return
+[vpn] 系统 VPN 已启用（tun fd=225, MTU=1500） ← Go 回调随后照样 establish
+```
+
+Psiphon/OpenVPN 是**两段式**：上游就绪后才由 `TunProvider` 回调建系统 VPN。回调跑在 Go 的
+连接 goroutine 上，`psi.Start` 是进程级单例、不认 Kotlin 的 Job 取消。旧代码取消时既不关
+tun、也不停前台服务，且反复 establish 会让 fd 号复用，正是 tombstone 里
+`fdsan: failed to exchange ownership of file descriptor: fd 214 ...`（SIGABRT）的温床。
+
+修法：**连接代数**（`connectGeneration`）+ `allowTunEstablish` 守卫 + 取消/失败统一走
+`cleanupCancelled()`（关 tun、`setVPNState(false)`、停前台服务、`stopSelf`）。断开、热切换、
+看门狗重连都先 `invalidateConnect()` 让旧轮失效；收尾只在「代数仍匹配」时执行，避免旧协程
+把刚重连的新 tun 一起关掉。
+
+### 37.2 状态机竞态喂出野采样器（重连风暴）
+
+`Engine.Connect` 以前在 goroutine 开头采一次 `cancelled := ctx.Err() != nil`，取消晚于采样就
+漏判：`Disconnect` 已把状态收成 idle，这里却照样 `setExit` + `startStats` + 打印「已连接」，
+状态转换只记一行日志不 return。于是日志里出现
+`状态 idle 不能转到 connected` 与 `已连接，出口 … (SG)` 相邻，还留下一个没人 stop 的采样器，
+持续 `markNeedsRecover()`。看门狗又不检查 state/connectJob，每 5 秒叠一轮新连接
+（`[subout]` 和 `[tunnel] Psiphon` 同时跑）。
+
+修法：实时查 ctx 与 `snapshot().State`，转换失败整条作废（`clearExit` + `Close`，绝不
+`startStats`）；采样器连续 3 轮发现不在 connected 自行退出；`Disconnect` 清 `needRecover`；
+看门狗只在「已连接且没有连接协程在跑」时重连，且先取消旧协程、关 tun，20 秒防抖。
+
+### 37.3 测延迟与刷新节点
+
+- UI 的 `probing/refreshing` 只在**正常结尾**复位，抛异常后按钮永久停在「测试中…」；
+  布尔快照也挡不住重组后的旧 lambda → 同一个 38 节点测速被连开 3 次。
+  现在存 Job 句柄 + `try/finally` + 连接中禁止触发。
+- 引擎侧 `tryLongTask()` 同一时刻只放行一个长任务（这些任务都会临时把 warp 包的全局
+  `tunFD` 清 0 再恢复，并发时互相写回过期值）。
+- 测速上游**此前只试 awg**，失败就整批报「WARP 上游建立失败」，而同一时刻刷新节点能靠
+  `awg → wg → masque → masque-h2` 回退成功。现在测速复用同一套回退，验证超时 8s → 10s。
+
+### 37.4 订阅出口的出口信息
+
+订阅出口不经过 `Engine.Connect`，`MarkSubExitConnected` 以前 `setExit("sub", …, "", country)`
+—— `ExitIP` 是空串、`Country` 只是设置里选的国家码。首页 `IpPill` 空 IP 就显示「获取中…」，
+而每秒轮询只重读快照、不会发任何请求，于是**永远**转圈；上一轮的 `egress` 也残留在首页。
+
+现在连上后经内核 mixed-port 并发查 `cdn-cgi/trace`（IP/loc/colo）、`ip-api`（ISP/AS/hosting/
+proxy → 机房・家宽・商网・共享代理）、`ipinfo.io`（兜底），异步写回 `Snapshot` 的
+`exitIP/country/exitOrg/exitType/exitColo/exitInfoState`；失败重试 3 次后明确显示
+「获取失败 · 点此重试」（`RefreshSubExitInfo`），不再拿 WARP 上游的 `104.28.245.200 (CN)`
+冒充出口。查询用代数绑定会话，断开/重连后旧结果不会写回新会话。
+
+> 判据：连订阅出口后日志出现 `[subout] 出口信息：<IP> (<CC>) · <运营商> · <线路类型>`；
+> 取消赛风连接后日志必出现 `[vpn] 已关闭系统 VPN（取消/失败不留残留）`，状态栏钥匙消失；
+> 测延迟日志出现 `测速上游换 <proto> 再试一次…` 而不是整批 `WARP 上游（awg）建立失败`。
+
+---
+
+## 38. 0.2.60：「卡死了」＝没有上限、没有进度、不能中止的等待
+
+0.2.59 修的是「失败之后不留残留」，但用户点完按钮之后的**等待过程**仍然可能几分钟
+没有任何反馈，看起来和界面死掉一模一样。三处硬等待：
+
+1. `awaitConnectOutcome` 等结果的上限是 **6 分钟**，超时后还只写一行
+   「交给看门狗继续观察」——引擎若卡在 Psiphon 单例 / 上游验证，界面就一直停在
+   「连接中」，tun 也可能已经建好却没人关。改成 100 秒硬超时 → `e.disconnect()`
+   （放 IO 线程，`backend.Close()` 可能要等包泵退出）→ 返回 `timeout` 让 connectLoop
+   走 `teardownAfterFailure`；每 10 秒补一行进度日志。订阅出口启动同样加进度，
+   Go 侧 130s/120s 上限收到 100s/90s。
+2. `TestOpenVPNNodes` 的 ctx 是 **10 分钟**且没有任何取消入口；更糟的是派发循环里
+   `sem <- struct{}{}`（8 个 worker 的信号量）**不响应 ctx**：即使超时/被取消，调用也
+   卡在 semaphore 上永远不返回，UI 的「测试中…」就再也不会变。现在派发前检查
+   `ctx.Err()`、`sem <-` 改成 `select` 带 `ctx.Done()`，停止时把已测结果原样返回。
+3. `tryLongTask()` 只防并发，没提供「停止」。新增 `Engine.CancelLongTask()`（导出给
+   Kotlin），把当前长任务的 `context.CancelFunc` 注册在 Engine 上；设置页按钮在
+   运行中变成「停止测试 / 停止刷新」，点一下同时取消 Go ctx 与 Kotlin Job，
+   `try/finally` 负责复位按钮。连接中禁止触发时补 Toast，不再只写日志。
+
+> 判据：连接超过 10 秒能看到 `[vpn] 连接中…已等待 Ns`；到预算上限才出现
+> `强制收尾（不再挂着系统 VPN 继续等）`；点「停止」后日志出现
+> `测速已停止：完成 N/M 个，X 个能握手（已测结果保留）`，按钮立刻变回可点。
+
+### 38.1 0.2.61 修正：掐预算 ≠ 防卡死
+
+0.2.60 把「不卡死」理解成「缩短等待」，于是测速固定 4 分钟、连接 100 秒、
+订阅出口 100 秒。真机上表现变成**「为什么停止，还有很多没完成」**：
+赛风两轮上游各 60s 就吃光 100 秒；全量 97 节点按 8 并发 × 22s 至少要 4.5 分钟，
+4 分钟必然测到一半被 `break dispatch` 掐掉；上游回退还要再吃掉 120 秒。
+
+正确口径：**给足以跑完的预算 + 每 10 秒阶段日志 + 随时可取消**。修法：
+
+- 测速预算按节点数算 `120s 上游 + N×22s/8 + 2min`，clamp 到 5–15 分钟
+  （97 个约 8.5 分钟）；上游回退总预算封顶 120s，`masque` 仍有机会试到。
+- 连接等待 180s、订阅出口 150/140s，都保留进度日志与断开取消。
+- 主按钮运行中保持禁用「测试中…」，「停止」拆成独立小按钮：0.2.60 把主按钮
+  变成「停止测试」，用户想再看一眼进度点第二下就把整轮测速取消了。
+- 日志区分「已测 N/M」「能握手 X」「未测 K」；`NodeProbeStore.rememberAll` 是
+  merge，提前停止不会抹掉未测节点的旧记录。
+
+> 记住一条：**用户说「卡死」时要给反馈和中止手段，不要偷偷缩短任务预算**；
+> 否则下一句反馈就是「为什么停止，还有很多没完成」。
+
+### 38.2 0.2.62：订阅出口的数据面从来没有被采样
+
+`MarkSubExitConnected` 只把状态写成 connected，**没有调用 `startStats()`** ——
+因为那条路径不经过 `Engine.Connect`（数据面交给 mihomo），而 `startStats()` 全仓
+只有 Connect 成功分支在调。后果：
+
+- 首页上下行速率、累计流量、延迟在订阅出口下恒为 0；
+- `needRecover` 永远不置位 → 节点死了不会自动重连，用户只能手动断开重连；
+- `dataCounters()` 走 `warpBackend.Counters()` → `Session.Counters()`，而订阅出口的
+  tun 是 **mihomo 直接读写的**，引擎 Session 根本没接管那个 fd，计数必然是 0。
+
+修法：
+1. `MarkSubExitConnected` 里 `stopStats()`（清掉上一轮残留的野采样器）再
+   `startStats()`；`MarkSubExitStopped` 里 `stopStats()`。
+2. `dataCounters()` 在订阅出口下改问 `GET http://127.0.0.1:<api>/connections` 的
+   `uploadTotal` / `downloadTotal`（800ms 超时，拿不到就退回原计数器）。
+3. 延迟继续用 `ProbeLatency(1.1.1.1:443)`：它走宿主栈 → 系统 tun → mihomo → 节点，
+   是用户实际链路；`throughVPN` 只在 `tunFD>0` 时探测，订阅出口已回填 fd。
+
+同轮补掉 fdsan 的最后一处并发：`tunPfd` / `tunFd` 由 Go 回调线程与主线程同时读写，
+`closeTun()` 和两处建 tun 赋值现在共用 `tunLock`，取走 pfd 是原子的（否则同一 PFD
+被 close 两次 → `failed to exchange ownership of file descriptor` → SIGABRT）。
+
+> 判据：订阅出口连上后首页上下行会随真实流量变化、`ping` 有数值；拔掉节点流量后
+> 约 40 秒出现 `[engine] 隧道连续 5 次探测失败且无数据流动` 与 `[vpn] 出口长时间无数据，
+> 自动重连`。日志里 `[subout] 出口信息：...` 与这些统计互不干扰。
+
+### 38.3 赛风「连接失败」的真相：预算被上游吃光
+
+日志 `Psiphon 在 4.448861334s 内没有建立隧道` 不是「连不上」，是「没给够时间」：
+
+- `psiphonTotalBudget = 90s`；
+- 第一次尝试先花几十秒建 WARP 上游（扫端点 + 验证出口），Psiphon 启动后又要先
+  下载远程服务器列表（真机 2026-11-14：8.9s）再逐协议试拨；
+- 第二轮 attempt 的 `remaining` 只剩 4.4s，`readyTimeout` 被压成 4.4s → 必然失败；
+- 紧接着同一进程里再点一次（远程列表已缓存），10 秒内就连上了 —— 同一条网络。
+
+修法：总预算 90s → 150s；单轮 `readyTimeout` clamp 到 **25–60s**（下限保证能下完
+列表，上限避免单轮静默等两分半）。客户端 180s 的连接等待仍是总闸门。
+
+> 判据：失败日志里不再出现个位数秒的「N 秒内没有建立隧道」；正常连接 20–60s 内
+> 出现 `Psiphon 隧道已建立（1 条）`。
+
+### 38.4 0.2.63：全局 tunFD 的最后一条竞态
+
+`warp` 包的 `tunFD` / `tunMTU` 是包级全局，四个入口都会「保存 → 置 0 → Dial → 恢复」：
+`OpenUnderlay`（OpenVPN 测速/订阅出口）、`dialPsiphonUnderlay`、`OpenPsiphonUnderlay`
+（地区测速/地区列表）、`dialFetchUnderlay`（刷新节点）。
+
+并发时恢复的是**过期值**：A 保存 225 → B 保存 0 → B 先恢复 0 → A 再恢复 225，
+把新一轮已经建好的 fd 覆盖成上一轮的（或 0）。后果不是崩溃，而是新 netstack
+被接进一条已关闭的隧道：端点「握手成功、验证出口超时」，日志里成片
+`数据面不通（隧道内请求超时）`。
+
+修法：`warp/underlay_gate.go` 的 `enterUnderlay(ctx)`（容量 1 的 channel，等待方可按
+ctx 取消），四个入口各自获取/释放。它们只调 `Dial`、互不调用，所以不会嵌套死锁；
+`OpenUnderlayWithFallback` 是逐个调 `OpenUnderlay`，每次独立获取。
+
+同轮还补了两处一致性：
+- 普通连接（WARP/Psiphon/OpenVPN）成功后也跑一遍出口附加信息查询（直连，`proxyPort=0`），
+  首页才能显示「机房/商网 · 运营商」；只补 org/type/colo，不改隧道自己测出的 IP。
+- `prepareAccounts` 协程单独持有：连点两次连接时第二次会取消第一次，不再并发注册账号
+  或抢同一个 tun；`startConnect` 开头还会 `cancelLongTask()` 停掉正在跑的测速/刷新。
+
+> 判据：并发点「刷新节点」+ 连接时，日志不再出现成片的「握手成功…数据面不通」；
+> 任何出口连上后首页出口 IP 下方都有「机房/家宽/商网 · 运营商」一行（查询失败则不显示，
+> 不影响连接）。
+
+---
+
+## 39. 0.2.64：「赛风/OpenVPN 建好了却报失败」「订阅出口两轮 mihomo」「刷新变慢」的真相
+
+日志 `xhwarp-log-20261114-140302.txt` 把四个问题连成了一条线，**与 mihomo 没有关系**。
+
+### 39.1 关旧 tun 时把会话状态打回 idle（赛风/OpenVPN 失败的根因）
+
+```
+[vpn] 系统 VPN 已启用（tun fd=223）        ← Psiphon 回调刚建好 tun
+[session] connecting -> stopping / stopping -> idle   ← closeTun() 里的 markSubExitStopped()
+[engine] 连接结果到达时会话已结束，丢弃结果并回收隧道
+```
+
+`closeTun()` 在**每次换 tun** 时都会调 `MarkSubExitStopped()`，而它无条件把
+connecting 打回 idle。0.2.59 加的状态守卫（「结果到达时会话必须还是 connecting」）
+于是把这次连接判死。OpenVPN 那条完全同构：
+
+```
+第 1 次 establish 失败 → connecting -> stopping -> idle
+第 2 次 establish 成功（fd 201）→ [vpn] 连接已取消 → 关 VPN
+```
+
+**这是老 bug**：0.2.58 也有 `connecting -> stopping -> idle`，只是当时没有守卫，
+`setExit()` 照样把状态写成「已连接」——用户看到的是假成功。0.2.59 的守卫把它暴露成
+失败，看起来就像「引入 mihomo 后坏了」。
+
+修法：`MarkSubExitStopped` 只在 `snap.Proto == "sub"` 时收敛状态（订阅出口自己在
+`MarkSubExitConnecting` 里显式把 Proto 标成 sub）；其他出口换 tun 只是换 fd，不动会话。
+
+### 39.2 订阅出口起了两个 mihomo
+
+```
+[mihomo] [TUN] Tun adapter listening at: xehn-sub(fd=217)...
+[mihomo] [TUN] Tun adapter listening at: tun0(fd=211)...      ← 第二个实例
+[subout] 连接中…已等待 40s / 50s / 60s（两条进度线交错）
+...DoH 全部 context deadline exceeded...
+[subout] 订阅出口失败：节点已加载但无法出网（DNS 或 TCP 不通）
+```
+
+`startSubExit` 是 gomobile 的阻塞调用，Kotlin 取消协程停不下来；两轮各起一个内核、
+各自接管一个 fd（217 是订阅出口的 tun，211 是随后普通连接重建的 tun），互相把
+DNS/出网验证打空。
+
+修法：
+1. Engine 保存 `StartSubExit` 的 `cancel`，`StopSubExit` 先 `cancel()`（取消的是
+   `upCtx`，拉订阅/建上游都会响应），再停内核。
+2. Kotlin 新增 `subExitJob`：新一轮先 `e.stopSubExit()` 取消旧 ctx，再在新协程里
+   `prevSubExit.join()`，然后才 `startSubExit` —— 同一时刻只有一个阻塞调用。
+
+### 39.3 刷新节点从十几秒变一分多钟
+
+`fetchMetaVia` / `ipStack.fetchReason` 的验证顺序是 `/meta`（要 DNS）→ `/trace` →
+IP 字面量，三档共用一个 `reqCtx`。节点不放行 DNS 时，前两档把 8-10s 吃光，IP 字面量
+永远没机会跑，于是每个端点都记成「数据面不通」，awg 的 30s 只够试 2-3 个端点，
+只能一路回退到 masque（注册 + 15s），总耗时 60s+。
+
+修法：**先试 `https://1.1.1.1/cdn-cgi/trace`（不需要 DNS）**，1-2s 出结论；每档独立
+超时、总时长受控；验证超时 8/10s → 6s。数据面真通的端点基本 1 秒内通过，刷新回到
+十几秒；真不通的也能更快换端点。
+
+### 39.4 失败后 VPN 图标不消失
+
+根因是 39.2 的并发把进程拖死（日志在「订阅出口失败」后直接结束，没有 `Mihomo
+shutting down` / `stopSelf`），以及部分失败路径只打日志不关 tun。现在：
+- 订阅出口失败分支 `stopSubExit → markSubExitStopped → closeTun → setVPNState(false)
+  → stopForeground → stopSelf` 一路 runCatching；
+- 看门狗每 5 秒兜底：`state ∈ {idle,error}` 但 `tunPfd != null` → 强制关 tun + 停前台服务。
+
+> 判据：赛风连上时日志顺序必须是 `系统 VPN 已启用` → `Psiphon 隧道已建立` →
+> `[engine] 已连接`，中间不出现 `connecting -> stopping`；OpenVPN establish 之后
+> 不再出现 `连接已取消`；订阅出口只会有一个 `[mihomo] [TUN] Tun adapter listening`；
+> 任何失败/断开后 5 秒内必有 `已关闭系统 VPN` 或兜底的 `会话已结束但系统 VPN 仍开启`。
+
+---
+
+## 40. 0.2.65：订阅出口的「假连接」、假延迟、断开闪退、前置 WARP 慢
+
+日志 `xhwarp-log-20261114-144143.txt` 四个问题，三次「验证方式不对」：
+
+### 40.1 出网验证只测 TCP → 死节点也算「通过」
+
+旧代码：
+
+```go
+c, derr := net.DialTimeout("tcp", "www.gstatic.com:80", 4*time.Second)
+if derr == nil { ok = true }
+```
+
+mihomo 在 **本地**（198.18.0.1 → 订阅节点）就把 TCP 三次握手接掉了，节点是否转发
+完全没被验证。真机日志里 `出网验证通过（DNS + TCP）` 之后，所有 `[TCP] ... -->
+ipinfo.io:443 match Match using 订阅出口[shadowsocks-1870576255]` 全是 EOF / 502 ——
+节点接受连接但不转发。用户看到的就是「连上了、有 IP、网页全打不开」。
+
+修法：必须拿到**真实 HTTP 响应**（`http://www.gstatic.com/generate_204` 的 204/200，
+并读一小段 body）；失败自动 `SwitchGroup` 到组内下一个节点，最多 3 个。
+
+### 40.2 订阅出口的延迟是回环 RTT（1/2ms）
+
+`warp.ProbeLatency(1.1.1.1:443)` 在订阅出口下走系统 tun → mihomo，**TCP 在本地
+就被接受**，测出来是 1-2ms 的假值。改用 mihomo 的
+`/proxies/订阅出口/delay?url=generate_204`（真正经节点发请求），5 秒节流；
+拿不到就不写延迟，而不是显示一个假数字。
+
+### 40.3 点断开闪退
+
+`closeTun()` 在主线程同步调 `e.stopSubExit()` → mihomo `executor.Shutdown()`，
+它会等上百个节点的连接收尾。真机日志停在 `Mihomo shutting down` 之后就没有下文，
+进程被系统判 ANR/杀掉。修法：
+
+- `closeTun(sync=false)`（断开/失败/取消）：把「停内核 → 关 fd」丢到进程级
+  `cleanupScope`（IO，不随 onDestroy 取消），主线程立刻继续收尾；
+- `closeTun(sync=true)`（建新 tun 前）：必须等旧 fd 真正关掉，否则旧接口占着
+  `192.0.2.111` 会让新的 establish 报 `Cannot set address`。
+
+### 40.4 前置 WARP 失败、刷新节点慢
+
+`fetchReason` / `fetchMetaVia` 以前先走 `/meta`（要 DNS），DNS 被节点拦时每个死端点
+要等满 8-10s；awg 的 30s 预算只够试 3 个端点，失败后一路回退 wg（15s）→ masque
+（注册 + 15s），总耗时 60s+，日志里就是「一直在更换前置 WARP」。
+
+修法：出口验证**只做 IP 字面量**（`traceIPURLs`，1.1.1.1 / 1.0.0.1），
+两档共 2.5 秒、失败立即换端点。数据面真通的端点 1-2 秒就返回；不通的 2.5 秒就淘汰。
+30s 能试 6-10 个端点，前置成功率与总耗时同时改善。节点握手超时也从 10s 降到 7s。
+
+> 判据：订阅出口连上后能真正打开网页（不是只有 IP）；首页延迟不再是 1/2ms；
+> 点断开后进程还在（日志有第二次 `[app] 正常退出` 或至少没有 ANR）；
+> 刷新节点日志里每个端点最多 2-3 行（握手成功 → 数据面不通/出口 IP），不再出现
+> 连续 8-10 秒的「验证出口…」。
+
+---
+
+## 41. 0.2.66：订阅出口「只连缓存里已测好的节点」
+
+用户要求：节点都是测好的、有缓存，点击就直接连，每次连接只从缓存节点连，缓存由
+客户端定时自动更新。
+
+### 41.1 旧流程为什么慢
+
+`StartSubExit` 每次连接都要：建 WARP 上游 → 经 WARP 拉订阅（216 条）→
+`ResolveNodeServers` 解析域名（真机 68 个失败）→ 过滤 UDP → `LoadRank` 排序 →
+把 145 个节点全塞进 mihomo → 验证。`speed.go` 的 rank 缓存只存「名字 + 速度」，
+**不存配置**，所以下次还得重新拉一遍订阅才凑得出节点。
+
+### 41.2 缓存的内容与边界
+
+`subout/nodes_cache.go` 存的是**完整节点配置**（`[]map[string]any`，server 已是 IP），
+按 `sha1(country + subURL)` 分文件，最多 `NodeCacheLimit=12` 个，硬过期 6 小时、
+软过期（触发自动更新）1 小时。只允许 `Bps>0` 的节点进缓存 —— 延迟通但下载失败的
+不算「测试好」，否则「点击即连」会退化成「连上一个不转发的节点」。
+
+写入时机三处：
+1. 首次连接出网验证通过 → 用验证通过的节点建最小缓存（第二次连接就能命中）；
+2. 后台 `rankSubExit` 下载测速完成 → 覆盖成按速度排序的完整列表；
+3. 会话内 `keepSubExitFresh` 每 10 分钟重测 → 持续更新。
+
+### 41.3 定时自动更新与并发
+
+`Engine.RefreshSubNodeCache` 在空闲时拉订阅，起一个 **TUNFD=0 的临时内核**（只有
+mixed/controller，不接管系统流量）做真实下载测速，写回缓存后立即 `subout.Stop()`。
+`EngineBridge` 进程内定时器每 30 分钟检查一次，缓存超过 1 小时且当前未连接就刷新；
+设置页提供「立即更新」并显示节点数/更新时间。
+
+**坑**：`subout.Start/Stop` 是进程级单例。刷新收尾的 `subout.Stop()` 若与用户刚启动的
+会话内核交错，会把用户的内核停掉。修法是 `subCacheMu` 串行化「刷新」与「连接启动
+内核」——连接在 `subout.Start` 前先取一次锁等待刷新完全退出；`StopSubExit` 同时
+cancel 正在跑的刷新，让它尽快释放锁。
+
+另外，刷新期间的临时内核会让 `subout.Running()` 为 true。`dataCounters` 与 `startStats`
+读 mihomo 的 `/connections`、`/proxies/.../delay` 时必须同时确认
+`snapshot().Egress == "sub"`，否则普通连接（赛风/OpenVPN）的速率和延迟会被刷新的
+临时内核污染。
+
+> 判据：第二次连订阅出口的日志出现
+> `订阅出口：只用缓存的 N 个已测节点（更新于 …），跳过拉订阅/解析`，
+> 且**不再出现** `拉取订阅` / `可用节点 145 个`；设置页「已测节点缓存」显示节点数与
+> 更新时间；自动刷新日志出现 `节点缓存：已更新 N 个已测节点`。
+
+---
+
+## 42. 0.2.67：能测速却打不开网页，与订阅出口「延迟 10 → 下载 5」
+
+### 42.1 speedtest 20 Mbps、网页全超时（OpenVPN 出口）
+
+日志 `xhwarp-log-20261114-171535.txt`：
+`[dns] 防泄漏：下发 10.211.254.254（来源：服务器下发，1 条主机路由强制走隧道）`。
+`applyDnsGuard` 在 `dnsGuard` 开启且节点 push 了私有解析器时会**只留它**（为了 leak
+测试里「解析器与出口同国」）。但公共 VPN Gate 节点经常根本不跑 DNS 服务，于是所有
+域名解析超时；speedtest 用已解析的地址/IP，所以带宽完全正常。用户描述「不是网速
+问题」非常准确。
+
+修法：多个解析器一起下发（用户设置 → 1.1.1.1 → 8.8.8.8 → 节点 DNS），公共优先，
+每个都加 /32 主机路由。Android resolver 会在某个解析器超时后自动切下一个。
+
+### 42.2 MSS 与 tun MTU 不一致
+
+同一条链路上 tun MTU 只有 1160（OpenVPN 经 WARP 封装算出来的），但 Android 内核在
+tun 设备上仍可能按 1500 的路由 MTU 通告 `MSS=1460`。后果是**接收方向**（测速下载）
+没事，**本机发出**的 TLS ClientHello / POST / 上传大包被丢或分片 —— 网页加载失败。
+
+修法：`clampTCPMSS` 在 `openvpnExit.startPump` 的**出方向 SYN** 与**入方向 SYN-ACK**
+都把 MSS 选项钳到 1080（1160 - 40 头 - 40 封装余量），并调用 `fixTCPChecksum` 重算
+校验和。只处理首片、只改 MSS 选项、非 SYN 不动。`TestClampTCPMSS` 覆盖这些分支。
+
+### 42.3 订阅出口按「延迟 10 → 下载 5」重构
+
+上一版（0.2.66）虽然有了节点缓存，但首次连接还是把 118 个节点**全塞进带 tun 的
+正式内核**：系统 DNS hijack 洪水 + 每个节点的健康检查把内核压住，验证阶段
+`Mihomo shutting down` → `Put /proxies/订阅出口: connection refused`，整次连接失败。
+定时刷新还撞上 GitHub `/raw/main/` 返回 404。
+
+用户给的流程直接解决了这个结构问题：
+
+```
+① 拉订阅 + 域名解析
+② 起一个 TUNFD=0 的临时内核（不接管系统流量，收不到 DNS 洪水）
+③ mihomo /proxies/{name}/delay 并发测 TCP 延迟 → 延迟最好的 10 个
+④ 这 10 个逐个切组做真实下载测速 → 只留最快的 5 个
+⑤ 停临时内核；用这 5 个节点启动正式内核（带 tun）→ 真实 HTTP 出网验证
+⑥ 测速完成才写缓存；以后每次连接只用这 5 个
+```
+
+关键点：
+- **测试之前不缓存**：删掉了 0.2.66 里「出网验证通过就 seed 一份未测速缓存」的逻辑，
+  缓存只能由 ③+④ 产生。
+- `rankTop=10`、`NodeCacheLimit=5`；定时自动更新走同一个 `testSubNodes`，结果一致。
+- `subout.Start/Stop` 是进程级单例：临时内核、正式内核、定时刷新三者不能交错。
+  `StartSubExit` 全程独占 `subCacheMu`，`StopSubExit` 会 cancel 正在跑的刷新。
+- 订阅地址在 `github.com/.../raw/main/...` 失败时自动回退
+  `raw.githubusercontent.com/.../main/...`。
+- 首次测速要 30–90 秒，预算放宽到引擎 240s / 编排 230s；缓存命中仍是十几秒。
+
+> 判据：首次连接日志依次出现 `订阅测速：mihomo 并发 TCP 延迟测试，选有延迟的前 10 个…`
+> → `订阅测速：延迟通过 N 个，下载测速后保留最快的 5 个` → `订阅出口：出网验证通过`；
+> 首次连接**不出现**「已建立初始缓存」；第二次连接只出现 `只用缓存的 5 个已测节点`；
+> OpenVPN 连上后 `[dns] 防泄漏：下发 1.1.1.1,8.8.8.8,...（多条主机路由）`，网页可打开。
+
+---
+
+## 43. 0.2.68：订阅出口 → 订阅模式（直连），以及 debug 开 R8
+
+### 43.1 为什么删除「订阅出口」
+
+订阅出口的数据路径是 `WARP → 本地 SOCKS 桥 → mihomo → 节点`，每条连接都要先建
+WARP 上游（握手 8–30s），再经 WARP 拉订阅、经 WARP 拨节点 —— 两跳，任何一段抖动
+整条链就废。电脑版 xhwarp 的订阅模式早就证明了不需要前置：mihomo 直接从物理网卡
+连节点（`connect_sub.go`：「不使用 WARP」），订阅直连拉取。安卓照搬即可。
+
+### 43.2 两个「自己抓自己」的新坑
+
+改成直连后 VPN 已经开着，Go 进程自己的流量会被自己的 tun 吞掉，两处必须带 protect：
+
+1. **拉订阅**：`fetchSubscription` 用 `warp.ProtectedDialer()`（Dialer.Control 里
+   调 VpnService.protect）构造 http.Transport。桌面/未开 VPN 时 protect 是空操作。
+2. **节点域名解析**：`ResolveNodeServers` 用 `net.DefaultResolver`（UDP 53 → 系统
+   DNS → 进 tun → 此时 mihomo 还没起来没人读 tun → 全超时）。新增
+   `subout.ResolverHook`，由 warpbackend 的 init() 注入带 protect 的 resolver
+   （PreferGo + Dial 直连 1.1.1.1:53）。
+
+缓存的直连测速（RefreshSubNodeCache）只能在**未连接**时跑 —— 刷新期间内核直连，
+开着 VPN 会把自己抓走；`subout.Running()` + `subPorts != nil` 双重守卫。
+
+### 43.3 连接编排
+
+Kotlin 2.5 分支内两段式（都在同一个 IO 协程）：
+
+```
+e.prepareSubNodes(subUrls)   → 失败直接报「订阅模式失败：…」走清理
+e.startSubMode(tunFd, iface, selectedNode)
+```
+
+- `prepareSubNodes`：多订阅合并、同名去重（mihomo 会给重名节点加后缀，
+  SwitchGroup 按名字找不到）、域名解析成 IP、按上次测速排序，暂存 `subPrepared`。
+- `StartSubMode`：**绝不**再拉订阅（VPN 已开）—— 有缓存用缓存，没缓存用
+  prepared 节点，连接成功后后台 rankSubExit 补测写缓存。
+- BuildConfig 的 `BridgeAddr` 留空 = 直连模式：不渲染 SOCKS 桥、删掉订阅里可能带
+  的 dialer-proxy、`interface-name` 绑物理网卡、DNS 加 default-nameserver。
+
+### 43.4 debug 开 R8 瘦身
+
+APK 107 MB 的构成：`libgojni.so` 86 MB（已 -s -w，mihomo+Psiphon+gVisor+OpenVPN+
+WARP 全在内，mihomo 是外部 module 依赖裁不动）+ `classes.dex` 42.6 MB —— 大头是
+未压缩的 Compose / androidx 库代码。给 debug 开 `minifyEnabled + shrinkResources`，
+`proguard-rules.pro` 里 keep 整个 `com.xiaohe.engine.**`（gomobile JNI）与
+`com.xiaohe.vpn.**`（Go 回调的实现类），R8 只裁库代码：dex 42.6 → ~12 MB，
+APK 预期降到 ~80 MB。
+
+---
+
+## 45. 0.2.70：延迟测试 0 响应 —— REST 控制器从未启动
+
+### 45.1 现象与证据
+
+用户日志 `xhwarp-log-20261121-112123.txt`：
+
+```
+[subout] 节点延迟测试：起临时内核并发测试…
+[mihomo] Start initial configuration in progress
+[mihomo] Initial configuration complete, total time: 2ms
+[mihomo] Mixed(http+socks) proxy listening at: 127.0.0.1:40643
+[subout] 节点延迟测试完成：0/14 个节点有响应      ← 几秒内"完成"，没有一条 [TCP]
+```
+
+**关键**：mihomo 起来了，但整个日志里**没有 `RESTful API listening` 那一行**。
+
+### 45.2 根因
+
+`subout.Start` 用的是 `executor.ParseWithBytes` + `executor.ApplyConfig`。
+mihomo 源码里 `executor.ApplyConfig` 的注释是：
+
+> ApplyConfig dispatch configure to all parts **without ExternalController**
+
+也就是说它**不启动 REST 控制器**。控制器只在 `hub.ApplyConfig` 里启动：
+
+```go
+// hub/hub.go
+func ApplyConfig(cfg *config.Config) {
+	applyRoute(cfg)              // route.ReCreateServer → REST API 监听
+	executor.ApplyConfig(cfg, true)
+}
+```
+
+所以 `/proxies/{name}/delay` 与 `/group/{name}/delay` 全部 connection refused，
+`MeasureNodeDelays` 里每个请求立即失败 → 0 响应、耗时几乎为 0。
+
+**修法**：`subout.Start` 改成 `hub.ApplyConfig(cfg)`。
+
+**验证**（本机程序，Windows 上直接跑 subout）：修复后
+`RESTful API listening at: 127.0.0.1:62051`、`API_OK`、
+`/group/订阅出口/delay` 返回 `HTTP 504: all proxies timeout`（节点是 127.0.0.1:1，
+接口本身通了）。这个 504 语义很重要：**全部超时**时 mihomo 返回 504 而不是
+200 空 map。
+
+### 45.3 测延迟的正确姿势（FlClash / Clash Verge 同款）
+
+1. 一次 `GET /group/{组名}/delay?timeout=5000&url=http://www.gstatic.com/generate_204`
+   —— **内核内部并发**探测整组，60 个节点 1-3 秒。
+2. 返回 `{name: delayMs}`；**没出现的节点 = 超时**。
+3. HTTP 504 = 全部超时 → 直接整体标记，**不要**逐节点重测（那要几十秒）。
+4. 逐节点 `/proxies/{name}/delay` 只在控制器不可用/组接口异常时回退。
+5. 测完按延迟升序写 rank 缓存；界面显示「有延迟的升序 → 未测 → 超时」。
+
+> 判据：设置 → 模式 → 节点 → 「测延迟」，日志出现
+> `RESTful API listening at: 127.0.0.1:…` 与 `节点延迟测试完成：N/M 个节点有响应`
+> （N>0），节点行显示 `123 ms`；列表按延迟从小到大排列。
+
+---
+
+## 44. 0.2.69：订阅是「模式」，不是第三种出口（用户纠正）
+
+### 44.1 设计错在哪
+
+0.2.68 把订阅做成了设置页里与「赛风 / OpenVPN」平级的第三个出口开关，
+还强制互斥。电脑版不是这样：`settings.go` 的 `ConnMode` 是**顶层二值**
+（`warp` / `subscription`，normalize 强制），出口是**正交**的第二个维度 ——
+`gui_native_windows.go:1655 exitOK()` 直接写死「订阅模式下出口永远可用」。
+
+结构区别：
+
+```
+电脑版：conn_mode ∈ {warp, subscription}   ← 决定「前置」
+        openvpn / psiphon 开关             ← 决定「最后一跳」，两种模式都能开
+```
+
+### 44.2 订阅模式 + 出口的数据路径（关键）
+
+电脑版 `subconfig.go:70-104` 生成：
+
+```yaml
+proxies: [ …订阅节点…, {name: "OpenVPN Exit", type: openvpn, dialer-proxy: "<节点名>"} ]
+proxy-groups:
+  - {name: SUB-BASE, type: select, proxies: ["<选中节点>"]}
+  - {name: SUB-EXIT, type: select, proxies: ["OpenVPN Exit"]}
+rules: [ IN-TYPE,SOCKS,SUB-BASE, MATCH,SUB-EXIT ]
+```
+
+即：**节点作前置，出口挂在节点之上**，出口 IP 是最后一跳。
+
+安卓的出口是自研实现（openvpn 包泵 / Psiphon tunnel-core），不是 mihomo
+的 outbound，所以用等价形态：
+
+```
+客户端 → tun ← 出口（Psiphon / OpenVPN）→ 本地 SOCKS（mihomo）→ 订阅节点 → 目标
+```
+
+- mihomo 以 `TUNFD=0` 启动，只当 mixed-port 载体（不接管 tun）。
+- Psiphon：`PsiphonOptions.UnderlaySocks` 注入 mihomo 的 mixed-port，
+  走它自己的 `UpstreamProxyURL`（`socks5://…`），tun 由 `psiphonTunProvider`
+  按 Psiphon 的 1500 MTU 建。
+- OpenVPN：`OpenVPNOptions.UnderlaySocks` 注入；握手用 `dialViaSOCKS`
+  （`golang.org/x/net/proxy`）**只支持 TCP 节点** —— UDP 需要 netstack 前置，
+  这一版明确报错不静默降级。tun 用服务器下发的 ifconfig 建。
+- 因此订阅 + 出口时 Kotlin **不能预先 establishTun**（参数不对），
+  建 tun 交给出口自己的 TunProvider。
+
+### 44.3 多订阅与节点分组
+
+- 订阅源 `SubSource{id,name,url,group}` 存 `sub_sources`（JSON，SharedPreferences）。
+  `id` 稳定，改名字/分组/地址不会让节点换归属（电脑版 `newSubID` 同思路）。
+- `prepareSubNodes` 给每个节点打 `__sub / __subname / __subgroup`，**同名节点
+  加「(订阅名)」后缀** —— mihomo 对组内重名会自动改名，界面按名字选节点就会
+  选不中。`BuildConfig` 写 YAML 前复制一份并剥掉 `__` 前缀键。
+- 节点延迟：`subout.MeasureNodeDelays` 16 并发打 `/proxies/{name}/delay`，
+  **保留失败节点（-1）**，界面显示「超时」而不是空白；结果合并进 rank 缓存时
+  保留旧的下载速度（延迟更新不擦掉 bps）。
+
+### 44.4 UI 落点
+
+- 抽屉第一个入口「模式」（`Page.Mode`）：当前模式卡 + 两个模式选项 + 订阅管理
+  + 节点列表（分组标题 + 延迟 + 点选/取消手选）+ 「测延迟」。
+- 首页 `ConnectionCard`：`isSubscription` 时协议下拉换成**节点下拉**
+  （与电脑版首页 pill 变成前置节点选择器同构）；换节点 = 重连。
+- 设置页删掉旧订阅开关，只留「当前模式」入口 + 缓存状态（两处都能改必然不同步）。
+
+> 判据：抽屉第一个是「模式」；切到订阅模式后首页下拉标题是「节点」；
+> 模式页能看到订阅（名称/分组）与节点（分组 + 延迟），可编辑/删除/测延迟；
+> 订阅模式下打开赛风或 OpenVPN 出口能连上（日志有
+> `订阅模式：先起 mihomo 前置…` → `[psiphon] Psiphon 上游：订阅节点…` 或
+> `[openvpn] OpenVPN 上游：订阅节点…` → 出口就绪）。
+
+> 判据：订阅模式连接日志依次出现
+> `订阅模式：直连拉取订阅…`（或缓存命中 `只用缓存的 5 个已测节点`）
+> → `订阅模式：验证能否出网…` → `出网验证通过`
+> → `订阅模式已启动（N 个节点，直连不经 WARP，mixed-port …）`；
+> **不再出现** `先建 WARP 上游` / `WARP 已就绪`；连接时间从 30–90s 降到十几秒；
+> 设置页有「订阅地址（每行一个）」与「选择节点」；APK 明显变小（~80 MB）且
+> 装上启动、连接正常（R8 keep 规则验证）。
+
+## 46. 0.2.76：OpenVPN 出口「每个节点都没有真正转发流量」＝ 我们把自己排除出了 VPN
+
+真机日志 `xhwarp-log-20261124-164858`（0.2.75 / versionCode 77）：
+
+```
+[probe] 握手测试 18/23：kr-221.162.188.86-995 握手成功 1975ms · ≈7271 KB/s（6.0s）
+…
+[tunnel] OpenVPN 已握手，下发地址 10.211.1.241/32，建立系统 VPN…
+[tunnel] 数据面地址替换：tun 192.0.2.111 ↔ 节点 10.211.1.241
+[tunnel] 出口验证未通过（3 轮：Get "https://1.1.1.1/cdn-cgi/trace": context deadline exceeded）
+[tunnel] 节点 kr-221.162.188.86-995 失败：OpenVPN 已连接但出口验证失败（节点没有真正转发流量）
+[engine] 连接失败: 试了 1 个 OpenVPN 节点都失败
+```
+
+**同一批节点在测速阶段是 7.1 MB/s**（`[vpn] 实测 ≈7.1 MB/s`），所以「节点没转发流量」
+这个结论一定是错的。差别只在验证方式：
+
+- 测速阶段：`measureThroughOpenVPN` 起一个临时 gVisor netstack 当 tun，把 OpenVPN
+  客户端接上去拨 HTTPS —— **完全不依赖系统路由**，所以它是对的；
+- 连接阶段：`probeExitViaTun` 用**宿主栈**发一次 HTTPS，前提是「App 自己的流量被系统
+  路由进新 tun」。
+
+0.2.74 为了修 mihomo「自己抓自己」，给三条建 tun 路径都加了
+`excludeSelf → addDisallowedApplication(自身包名)`。订阅模式确实必须这么做，但它被一起
+用到了 **WARP / Psiphon / OpenVPN** 上 —— 那三条路径的每一条出站 socket 都在创建时
+protect 过了（`warp/bind.go` 的 `protectControl`、masque 的 `ListenConfig.Control`、
+Psiphon 的 `BindToDevice`），排除自身没有任何收益，却把「宿主栈 = 隧道」这个前提整个
+推翻了：验证请求走物理网卡直连，墙内 `1.1.1.1` 直连必超时 → 每个节点（包括用户钉死的
+固定节点）都被判死。同一处排除还连带坏了三件事：
+
+1. 首页延迟探测（`ProbeLatency`）没进隧道 → 连续 5 次失败 + 没流量 → 看门狗把**正常**
+   隧道判成「出口不可达」，每 5 秒重连一次（订阅模式 + OpenVPN 出口必中）；
+2. 本地代理 / 局域网共享（`socksPath` 注释写明「宿主 dial 会被系统路由进 tun」）变成
+   直连 —— 既不是节点出口，也是泄露；
+3. WARP fd 模式的出口验证成了假阳性：直连成功时把**本机 IP** 当成出口 IP 显示出来。
+
+**正确做法（0.2.76）**：
+
+- `excludeSelf` 只在 `s.isSubscription` 时调用（进程内 mihomo 没有 protect 钩子）；
+- OpenVPN 出口改成**两段验证**：先 `verifyOpenVPNInBand`（临时 netstack，不经系统路由，
+  证明节点在转发并拿到真实出口 IP），建 tun 起泵后再做一次**端到端复核**；
+- 端到端复核前先用 `hostStackInTun(tunLocal)` 问清楚「宿主栈到底进不进隧道」
+  （connect 一个 udp socket 看源地址，不发包）—— 不进就跳过并写清原因，绝不拿直连的
+  结果当出口证据；
+- 失败日志必须带包泵计数（`本机发包 X B，节点回包 Y B`）：上行 0 说明内核没把包送进
+  tun（路由/排除问题），有上行没下行才是节点的问题。这两种旧日志里长得一模一样。
+
+### 46.1 附带修掉：MTU < 1280 的 tun 不能配 IPv6 地址
+
+```
+[vpn] 第 1 次 establish（1/4 保留地址 + v6：tun=192.0.2.111/32，MTU=1160）…
+[vpn] establish 失败（IllegalArgumentException: Cannot set address）
+[vpn] 第 2 次 establish（2/4 保留地址，不带 v6）… → 成功
+```
+
+**不是「上一个接口残留了同一个地址」**（旧注释的判断），而是内核硬约束：IPv6 要求接口
+MTU ≥ 1280（`IPV6_MIN_MTU`），在 mtu=1160 的接口上 `ip addr add <v6>` 直接 EINVAL，
+Android 侧就是 `jniSetAddresses: Cannot set address`，而且**整个 establish 一起失败**。
+日志里 6 次连接 6 次都是这个模式，每次白建一次 tun（还多 400ms 等待）。
+
+OpenVPN 出口 MTU=1160、MASQUE 走 v6 传输时 1160，都低于这条线。现在的规则：
+`v6OK = mtu >= 1280`，不满足就这轮不配 v6 并写一行日志说明。
+
+顺带修掉一个更严重的：旧代码在 `s.ipv6=true` 时**只给一组**候选（带 v6），一旦被拒就
+没有任何回退 —— 开了 IPv6 的 OpenVPN 出口 / MASQUE-v6 是 100% 连不上的。
+
+### 46.2 判据表（以后按这个查）
+
+| 日志 | 含义 | 下一步 |
+|---|---|---|
+| `隧道内验证通过：出口 X` | 节点在转发 IP 包（最硬的证据） | 继续建 tun |
+| `宿主栈没被路由进隧道（源地址 A，tun B）` | 进程被排除 / 分流没覆盖验证端点 | 看 `excludeSelf` 与分流规则 |
+| `端到端复核失败（本机发包 X B，节点回包 0 B）` | 内核没把包送进 tun | 查 tun 路由 / 地址替换 |
+| `端到端复核失败（本机发包 X B，节点回包 >0 B）` | 节点回来但没到应用 | 查地址替换 / 校验和 |
+| `tun MTU=… < 1280：本轮不配 v6 地址` | 内核不允许，正常跳过 | 无需处理 |
+
+## 47. 0.2.77：按外部审查报告逐项核实（含两处「报告猜错、代码本来是对的」）
+
+审查报告：`D:\work\xhwarp\release\android-audit-2026-11-25.md`（纯静态审查，无真机日志）。
+原则：**先核实再改**。下面把「报告说的」「实际代码」「怎么处置」列清楚，避免下次又照着
+报告改一遍已经正确的东西。
+
+### 47.1 报告 §5：分享链接 `path`/`host` 留在顶层 —— Android **没有**这个问题
+
+报告推测 Android 和 Windows 1.1.34 一样，`vless://...?type=ws&path=/ws&host=x` 解析后
+`path`/`host` 留在顶层被 mihomo 静默丢弃。
+
+核实：`subout.ParseSubscriptionWithSecret` 的 URI 分支走的是 mihomo 自带的
+`convert.ConvertsV2Ray`，而 mihomo v1.19.32 的 `common/convert/v.go::handleVShareLink`
+**已经**把它折成机器可读的结构：
+
+```go
+case "ws", "httpupgrade":
+    wsOpts["path"] = query.Get("path")
+    headers["Host"] = query.Get("host")
+    proxy["ws-opts"] = wsOpts
+```
+
+顶层不会出现 `path`/`host`。Windows 那个 bug 来自它自己的解析器，不是 mihomo。
+证据留在 `engine/subout/transport_test.go::TestVLESSWSFoldedByConverter`（断言顶层无
+path/host、`ws-opts.path == /ws`、`headers.Host` 正确）。**这个测试要长期留着**：
+它锁的是「我们喂给内核的结构」，换解析器或升级 mihomo 改变行为时会立刻炸。
+
+另外加了防御性 `normalizeTransport`（Clash YAML 里出现扁平键时折叠，已有嵌套只补缺），
+必须跑在 `patchTLSHost` **之前** —— 后者只认已存在的 `ws-opts`。
+
+### 47.2 报告 §1.2 A：端点扫描兜底 —— 不适用，端点池是内置静态表
+
+端点不来自 `api.cloudflareclient.com` 扫描接口，而是 `warp/pools.go` 的 `poolsV4`
+（14 个 /24，每次每个网段抽 2 个 = 28 个候选）。`expandPools` 永远返回非空，
+不存在「扫描结果为空的硬失败」。日志里 `[probe]` 扫的是这些内置端点。
+
+### 47.3 报告 §1.2 B：注册被墙 —— 真的是硬失败，而且更糟：把还能用的缓存删了
+
+旧代码（0.2.76 及以前）：
+
+```go
+} else if serr == nil {
+    _ = os.Remove(accountPath)   // 过期就删
+}
+a, err := registerWARP(ctx, client)
+if err != nil { return "", fmt.Errorf("注册 WARP 账号失败…") }   // 硬失败
+```
+
+「缓存过期（14 天） + 注册被墙」= 彻底没凭据，而那份缓存往往还能握手（Cloudflare 不会
+因为我们本地记了 14 天就真注销设备）。现在：过期**不删**，注册失败回退用它继续，日志写
+「注册被墙或超时，改用本地旧账号」；只有「既没缓存也注册不了」才报错。真失效仍由
+`accountFailStreak`（连续 2 次账号相关失败删缓存）兜底。
+
+### 47.4 报告 §2.2：`dnsGuard=false` 时 DNS 没有任何路由保证 —— 黑名单模式下必炸
+
+`applyRoutePolicy` 三档里，只有「全局」和「绕过大陆」会给公网地址留路由；**黑名单**只抓
+规则里写 `proxy` 的网段。而 `applyDnsGuard` 的 `/32` 主机路由只在 `dnsGuard=true` 时补 →
+关掉防泄漏就等于：系统解析器被下发 1.1.1.1，但 1.1.1.1 不在 tun 路由里 → 查询从物理网卡
+出去 → 墙内被丢 → 「VPN 亮着、域名全解析不出来」。
+
+修法：**不管 dnsGuard 开没开**都给解析器加主机路由（功能正确性 ≠ 隐私选项），日志分开写。
+
+### 47.5 报告 §3.2 / §3.3：卡顿的两个真实来源
+
+1. `LOG_KEEP=5000` 且每次发布 `logs + batch` 再 `takeLast` —— **两次**全量复制
+   （`_state.value` 的派发在 Compose 侧还要走一遍快照）。降到 300 行 + `ArrayDeque`
+   环形缓冲 + 只 `toList()` 一次；导出改读文件（全量仍在 `vpn.log`）。
+2. 引擎每 2 秒采样一次，首页**每秒**轮询 `statusJSON`：一半调用拿到完全相同的 JSON，
+   以前照样 `merge` 出新对象 → 整页重组。现在按 JSON 原文去重。
+
+### 47.6 报告 §4.2 A：JNI 边界的 panic 必须自己兜
+
+Go 的 panic 穿过 JNI 不会变成 Java 异常，进程直接 abort（crash.log 里只有 SIGABRT）。
+已给 `Connect` / `Disconnect` / `StatusJSON` / `Logs` + 连接 goroutine 加 `recover`，
+panic 转成 error / 合法 JSON / `error` 状态，并打完整栈。
+
+### 47.7 核实为「本来就对」，不要改的三项
+
+| 项 | 依据 |
+|---|---|
+| 两条建 tun 路径都按 `v6OK = mtu >= 1280` | `WarpVpnService.kt` 只有 `establishOpenVpnTun` / `establishTun` 两处 `addAddress(v6)`，各自都有 `v6OK` 分支 |
+| mihomo `inet4-address` = `198.18.0.1/30` | `subout/config.go:163` 显式写死，0.2.75 的修复没被覆盖 |
+| `onRevoke` / `onDestroy` 收干净 | 两者都走 `shutdown()`：invalidateConnect → disconnect → setVPNState(false) → closeTun → stopForeground |
+
+**补集路由（`complementV4`）用一个等价 Go 实现做了性质检查**（因为项目里没有 JVM 测试
+环境）：对「全空间/两个半区/带重叠+相邻+首尾单点/空集」四种输入，输出前缀覆盖量
+恰好等于 `2^32 - 排除量`，且与任何排除段无交集 —— 说明「绕过大陆」在 API<33 上不会
+漏网段。这个检查脚本没有进仓库（一次性工具），逻辑照抄 Kotlin 实现。
+
+### 47.8 仍然待办
+
+审计的 P0 项「取 `crash.log` / `vpn.log` / `adb logcat -b crash`」需要真机，本轮构建机
+`adb devices` 为空，没取到。闪退根因仍只能等这两份文件；能提前做的（JNI panic 兜底）
+已经做了。
+
+## 48. 0.2.78：订阅模式的四个「看起来像网络问题」的自身 bug
+
+两天真机日志（`xhwarp-log-20261125-121848` / `-122206`）一共暴露四件事，全部在
+我们自己的代码/配置里，节点和网络都是好的。这一节按「日志证据 → 根因 → 判据」记，
+以后看到同样的行别再往网络上找。
+
+### 48.1 订阅模式闪退 = tun fd 两个主人（fdsan）
+
+tombstone 摘要（`[crash] 上次原生崩溃的 tombstone 摘要`）：
+
+```
+Jcom.xiaohe.vpn  SIGABRT  fdsan: failed to exchange ownership of file descriptor:
+fd 190 is owned by ParcelFileDescriptor 0xf07198a, was expected to be unowned
+```
+
+`fd 190` = 这次订阅模式 `establish()` 出来的 tun。链条：
+
+1. `startSubMode(tunFD)` 把**原始** fd 号交给内嵌 mihomo；
+2. mihomo 的 sing-tun 把它当自己的 fd，`Stop()` 时 `listener.Close()` → `close(2)`；
+3. 这个号同时归 Kotlin 的 `ParcelFileDescriptor`，fdsan tag 还在（tag 是进程级、
+   按 fd 号记的，别人 close 了也不清）；
+4. 号被内核回收复用后，任何一次「认领这个号」的操作（下一次 establish 的 PFD）
+   都会 `fdsan_exchange_owner_tag(fd, 0, tag)` 失败 → **SIGABRT**。
+
+**唯一正确的做法**：给会自己 close 的消费者一份**裸 dup(2)** 出来的副本
+（`engine/tunfd_unix.go`）。新号没有 owner tag，关掉不留脏标记。
+**不能用** `detachFd()`（tag 留在号上）、也不能 `dup` 成 `ParcelFileDescriptor`
+再交出去（同样是带 tag 的号）。
+
+### 48.2 `ip version error` = 我们把 IPv6 写进了节点 server
+
+```
+[TCP] dial 订阅出口 … error: [2606:4700:4700::8c37:4602]:443 connect error:
+      dns resolve failed: ip version error        ← 570 行
+```
+
+mihomo 的 `resolver.ErrIPVersion` 只在一种情况下抛：**要的是 IPv4，给的却是
+IPv6 字面量**（`component/resolver/resolver.go` 的 LookupIPv4）。也就是说节点
+`server` 是一个 v6 地址。
+
+来源是我们自己的 `ResolveNodeServers`：`LookupHost` 同时返回 A/AAAA，旧代码
+`p["server"] = ips[0]` 取到 AAAA 就写进去了。后果：63 个节点共用同一个 v6 前置
+域名 → 全部连不上 → 延迟测试只剩 5/63 有响应 → 用户看到的是「误杀节点」。
+
+规则：**有 IPv4 必选 IPv4**（`pickV4First`）；只有 v6 且本机没有全局 v6 时直接
+丢弃并计数。判据：日志里出现 `ip version error` 就是这个毛病。
+
+### 48.3 `[DNS] xxx --> []` = 用了被墙的 DNS
+
+```
+[DNS] resolve f3058171cad.002404.xyz A from udp://1.1.1.1:53
+[DNS] f3058171cad.002404.xyz --> [] A from udp://1.1.1.1:53    ← 54 次
+```
+
+`proxy-server-nameserver`（**节点域名专用**）配的是 8.8.8.8/1.1.1.1 的 UDP 53，
+这条网络里被墙 → 空答案 → 节点连不上。
+
+对照 FlClash 0.9.4（解开 APK 看的）：它 ship 的是 mihomo **v1.19.34**
+（`libclash.so` 里 `go1.27.1 … v1.19.34`），Dart 侧生成的配置里
+`default-nameserver` 默认就是 223.5.5.5（UI 提示原文「如 223.5.5.5, tls://1.1.1.1
+或 https://dns.google/dns-query」）。同一个内核在它那里能用，差别只在这份配置。
+
+现在：
+- 节点域名 → 国内可达 DNS 打头（223.5.5.5 / 119.29.29.29），境外兜底；
+- 应用 DNS → `https://1.1.1.1/dns-query#订阅出口`（经节点组的 DoH，fragment
+  里写组名是 mihomo 的语法，`TestBuildConfigDNSRouting` 用真实解析器锁住了）。
+
+### 48.4 「什么都很慢」= 每轮先烧 80 秒在 awg 上
+
+```
+[vpngate] awg 上游失败：在 30s 内没有找到可用端点 …
+[vpngate] awg 上游不通，改用 masque 成功
+[probe]  awg 失败 60s → wg 失败 20s → masque 成功
+```
+
+masque 次次都能建起来，但下一轮又从 awg 开始。现在 `lastGoodUnderlay` 记住上次
+成功的协议并排到最前；Psiphon 的上游协议表也补上 masque / masque-h2（原来只到
+awg 就结束）。
+
+### 48.5 隧道内验证的判据：TCP 通了就算活
+
+真机诊断一行：
+
+```
+[tunnel] 诊断：WARP 上游 1 流 ≈ 0 KB/s，4 流 ≈ 292 KB/s
+```
+
+单条**冷启动** TCP 在 2.5s 窗口里可能一个字节都不回来，而同一时刻 4 条并发流能
+跑几百 KB/s。拿「单流 + 2.5s」当生死判据 → 成片能用的端点被判死（用户原话
+「不允许误杀节点」）。
+
+现在 `fetchLiteral` 额外返回 `dialed`（至少有一条 TCP 真的建起来了 = 数据面在
+双向转发），两个 trace 端点也改成并行。判据变成：
+
+| 现象 | 结论 |
+|---|---|
+| HTTPS 有响应 | 可用 |
+| TCP 三次握手成功、HTTPS 没跑完 | **可用**（这一跳偏慢），写警告 |
+| TCP 都建不起来 | 数据面不通，换下一个 |
+
+---
+
+## 49. 0.2.80：两份真机日志里的四类失败（地区测延迟 / 订阅延迟 / 前置轮换 / 抓取重试）
+
+### 49.1 「TCP 通了就算活」当上游载体 = 后面每一步全死
+
+0.2.78 为了「不误杀节点」把判据放宽成「TCP 三次握手成功 = 可用」（§48.5），
+对**连接**是对的；但同一个判据被用在了「拿这条隧道当载体」的流程上：
+
+```
+[psiphon] 8.6.112.73:2408 握手成功，验证出口…
+[psiphon] 警告：隧道内 TCP 已连通，但 HTTPS 没在预算内跑完（这一跳偏慢），判为可用
+[psiphon] 地区测速 1/27：NL 失败：… no active tunnels   ← 27 个地区全同
+[vpngate] 警告：… 判为可用                              ← 紧接着抓取 deadline exceeded
+```
+
+- **根因**：半死端点连 Psiphon 的服务器列表（320KB）都下不完，27 条 controller
+  自然一条隧道都建不起来；日志里只有 `no active tunnels`，看不出是上游的问题。
+- **正确做法**：`Options.RequireEgress`（严格口径）。只通 TCP 不算通过，
+  单次窗口 2.5s → 6s 避免误杀慢端点。赛风上游、地区测速上游、VPN Gate 抓取
+  上游必须打开；普通连接保持宽松。
+
+### 49.2 一个 ctx 管一整个列表 = 后面的元素全部被饿死
+
+```
+[subout] 可用节点 63 个（14 个域名转 IP，49 个留给内核解析）
+```
+
+- **根因**：`ResolveNodeServers` 给整段解析只开了一个 8s 的 ctx，前 14 个域名把
+  预算用光，剩下 49 个立刻 `deadline exceeded`，只能留给内核；而内核的 DNS 在
+  这条网络里同样不通 → 延迟测试 0/63。
+- **正确做法**：先收集域名 → 并发解析（每域名独立 4s、10 路、30s 总上限）。
+  列表类操作永远不要共用一个短 ctx。
+
+### 49.3 延迟测试的预算要按「首包成本」给，不是按「ping」
+
+Cloudflare 前置节点从国内拨出去，首包要走 DNS + TCP + TLS + WS，连接日志里
+实测 20s 才握上手。用 5s 单节点超时 + 24 并发去测，等于把「慢」全判成「死」，
+而用户随后点连接用的正是这些「超时」节点。
+
+- 第一轮 10s / 并发 8；失败的第二轮 15s / 并发 6 + 备用目标（`cp.cloudflare.com`）。
+- 失败必须带原因：`/proxies/{name}/delay` 的 504 body 里有 `message`
+  （`dns resolve failed` / `tls handshake failed` / `dial timeout`），
+  只读 `delay` 字段就永远只有「超时」两个字。
+
+### 49.4 订阅模式 + 出口：前置节点也要轮换，出口信息要取出口隧道
+
+- 前置死了却只换出口节点（`换路重试一次`），第二次必然还是超时。现在
+  `rotateSubFront` 用 `PUT /proxies/订阅出口` 切到下一个订阅节点再试。
+- 首页出口信息以前统一经 mixed-port 查，那条路走的是**前置节点** ——
+  OpenVPN 出口是 `112.150.223.49 (KR)`，界面却显示前置的
+  `104.28.156.124 (SG) · Cloudflare WARP`，看起来像「前置还是 WARP」。
+  出口模式下必须用出口隧道实测的 `SubEgressInfo`。
+
+---
+
+## 50. 0.2.81：订阅 0/63 的真正原因（国内 DNS）、订阅模式偷偷走 WARP、上游端点抽奖
+
+### 50.1 mihomo 的解析器是「并行取最快」，所以「国内兜底」= 必然踩坑
+
+- **症状**：63 个节点全部 `An error occurred in the delay test`，连接时
+  「当前节点不通，换下一个」；同一份订阅在电脑版上正常。
+- **根因**：节点是 CDN 前置域名。国内 DNS（223.5.5.5 / 119.29.29.29）给回一个
+  Fastly 边缘（146.75.113.x）—— TCP 能连、但该边缘不承载这个 SNI，TLS 直接拒。
+  mihomo 的 nameserver 组是**并行查询、取最快回来的答案**，不是按列表顺序，
+  所以国内 DNS 即使排在最后也会赢。「国内打头 + 境外兜底」和「境外打头 +
+  国内兜底」在 mihomo 里是同一件事。
+- **证据**（电脑版 subdelay.go 的实测注释）：`119.29.29.29 -> 146.75.113.242`
+  （死路）、`1.1.1.1 -> 151.101.x.x`（可用，1349ms）。
+- **正确做法**：节点域名解析器**只留境外**（1.1.1.1 / 8.8.8.8），宿主解析、
+  临时内核、正式内核三处都要改；正式内核的应用 DNS 用
+  `respect-rules: true` + `IP-CIDR,1.1.1.1/32,<出口组>` 把解析请求送进隧道。
+- **另一个坑**：mihomo 的 `/proxies/{name}/delay` 在「URLTest 报错且 delay=0」时
+  只回 `An error occurred in the delay test`，真正的错误被吞掉。看到这句话
+  先怀疑「节点域名解析到了错误边缘」，不要去调超时。
+
+### 50.2 「订阅模式」必须全程只用订阅节点
+
+用户要求过三次，代码里三次漏在不同的入口：
+
+| 入口 | 之前 | 现在 |
+|---|---|---|
+| 刷新 VPN Gate 列表 | 建 WARP 隧道 | 起临时内核（订阅节点）当载体 |
+| OpenVPN 节点握手测速 | 建 WARP 隧道 | 同上（已连接时直接用会话的 mixed-port） |
+| 赛风地区列表 | 建 WARP 上游 | 同上 |
+
+电脑版的对应实现是 `subscriptionCarrierConfig`：**一个选中的节点 + mixed-port，
+MATCH 到它**，专门用来在「vpngate.net 直连被墙、又不许建 WARP」时抓列表。
+判断「是不是订阅模式」由界面把 `isSubscription` 作为参数传给引擎，不靠引擎猜。
+
+### 50.3 赛风冷启动慢：电脑版带着预热的 datastore，手机版没有
+
+- **症状**：赛风「更新地区」1–2 分钟，日志里
+  `CandidateServers count:0` → 下载 remote server list（320KB）→ 6.7s 拿到 0 字节
+  → EOF → 重试 → 60s 超时。
+- **根因**：`DataRootDirectory` 是空的，tunnel-core 必须先下载服务器列表；
+  而这条 WARP 上游单流只有 16 KB/s。
+- **正确做法**：把电脑版 `core/psiphon-data`（datastore + remote_server_list +
+  osl registry，2.4MB）随包放进 `assets/psiphon/seed/`，首次启动铺到
+  `filesDir/engine/psiphon/`（只在 datastore 不存在时铺）。
+
+### 50.4 上游端点速度差 20 倍，而 Dial 只取「第一个能过验证的」
+
+同一网络、同一份代码的两份日志：
+
+```
+0.2.79 03:33  1 流 ≈ 9708 KB/s   4 流 ≈ 17395 KB/s
+0.2.80 13:12  1 流 ≈   16 KB/s   4 流 ≈   763 KB/s
+```
+
+- **根因**：端点池里好端点/坏端点混在一起，`dialWGTunnel` 以前只取第一个
+  通过出口验证的端点，赛风/OpenVPN 的上游速度全看运气。
+- **正确做法**：`Options.MinSpeedBps` / `SpeedTries` —— 通过验证后量一次
+  **4 流**吞吐（单流会把好端点误判成坏端点），低于地板换下一个，全都不达标
+  时回退到最快的那一个。fd 模式没有进程内 netstack，量不出来时必须放行。
+
+---
+
+## 51. 0.2.82：延迟测试「1 秒全超时」＝ 我们自己的 URL 被 fmt 二次格式化
+
+### 51.1 症状与假象
+
+```
+[subout] 测延迟 优选域名-01 失败原因：An error occurred in the delay test
+…63 个全同，点一下 1 秒内全部结束
+```
+
+- 「1 秒结束」说明**根本没在等网络**，失败发生在发请求之前；
+- `An error occurred in the delay test` 是 mihomo 在「URLTest 报错且 delay=0」
+  时的兜底文案（`hub/route/proxies.go`），真实错误被它吞掉，所以日志里看不出
+  任何线索；
+- 手机日志里既没有 `[DNS] resolve`、也没有 `use specified fingerprint`
+  —— 证明连拨号都没开始。
+
+### 51.2 根因
+
+`engine/subout/speed.go` 拼 URL 时用了两次 `fmt.Sprintf`：
+
+```go
+probe := fmt.Sprintf("%s/proxies/%%s/delay?timeout=%d&url=%s",
+    base, ms, url.QueryEscape(probeURL))   // url 里已经有 %3A %2F
+u := fmt.Sprintf(probe, url.PathEscape(name))  // 第二次把 %3A 当格式动词
+```
+
+结果：
+
+```
+url=https%!A(MISSING)%!F(MISSING)%!F(MISSING)www.gstatic.com%!F(MISSING)generate_204
+```
+
+mihomo 的 `urlToMetadata` 解析失败 → `delay=0` → 每个节点瞬间失败。
+
+### 51.3 正确做法
+
+- 用字符串拼接 + `strconv.FormatInt`，**任何含用户数据/转义结果的字符串都不能
+  再当格式串用**；
+- 回归测试 `TestDelayProbeURLNotCorrupted`：起一个 httptest 假 controller，
+  断言它收到的 `url` 查询参数必须等于 `DelayProbeURL`；
+- 诊断这类问题不要靠读代码猜 —— 本机用真实订阅起内核、直接打
+  `/proxies/{name}/delay`（`XEHN_LIVE=1 go test ./subout -run TestLiveSubscriptionDelay`），
+  一次就能把「代码问题」和「节点问题」分开：修复后 24/63 有响应，其余是
+  订阅里的死域名/非 CF IP/被限流。
+
+### 51.4 另一个同源坑：节点不承载 UDP
+
+同一份日志里「连接成功但网页打不开」：
+
+```
+[DNS Server] Exchange ;app.market.xiaomi.com. IN A failed:
+             all DNS requests failed, first error: ws closed: 1005
+```
+
+vless+ws 的 CDN 前置不转发 UDP，DNS 查询被当 UDP 塞进 WS → 服务端 1005 关闭。
+经节点做 DoH（TCP）也不稳（Worker 转发 Cloudflare/Google 的 443 回 403/502）。
+正确做法是 **fake-ip**：A/AAAA 不发上游查询，域名交给出口侧解析 ——
+这也是 Clash for Android / FlClash 在安卓上的默认形态。
+
+---
+
+## 52. 0.2.83：订阅模式的四个「指标选错了」（断流 / 重连 / 慢 / 全失败）
+
+这一批的共同点：**代码逻辑本身没写错，但用来做决策的指标是错的**。所以读代码
+看不出来，必须把日志和「这个指标到底证明了什么」对齐才看得出来。
+
+### 52.1 下载测速 `Bps>0` 不能证明「TCP 还能用」
+
+`RankNodes` 的流程是「切组 → 下载 1.5s → 按 Bps 排序」，`rankSubExit` 拿
+`ranked[0]` 直接切。但下载测速是在**切过去之后**跑的，`Bps>0` 只能说明
+「那一刻、那个方向还能过一点数据」。
+
+CDN 前置节点有一种非常常见的失效形态：**测速瞬间通、随后 TCP 完全哑掉**，
+而 UDP/QUIC 还活着（所以从外面看不像死节点）。于是：
+
+```
+[mihomo] [TCP] dial 订阅出口 198.18.0.1:49560 --> 142.250.x.x:443
+    error: 104.21.7.133:443 connect error: context deadline exceeded
+```
+
+用户看到的就是「连上用一下就断流、谷歌打不开」。
+
+**判据要换**：切之前发一次**真实 HTTP**（`probeSocksEgress` →
+`http://www.gstatic.com/generate_204`）。不通就试下一个（最多 3 个），全都不通
+就**保持当前节点不动** —— 至少它现在是通的，别把它换掉。
+
+同理，`startSubCarrier` 里也有同一类坑：临时内核的 select 组默认选中
+`proxies[0]`，第一个常常是死节点，于是 37 个 OpenVPN 节点全部
+`read hard reset response after 0 retransmits: EOF`（`retransmits=0` = 第一包就
+EOF，不是超时）。表面是「节点全挂」，真凶是前置。修法同样是「排头 + 真实验证 +
+换节点」。
+
+### 52.2 切节点之后必须清理旧连接
+
+`mihomo` 的 select 组只影响**新建**连接。切到新节点之后，浏览器 / App / HTTP2
+连接池里的旧 TCP 还挂在上一个（已死的）节点上，内核继续往那条死链路写。
+
+用户感受：「刚换完节点还是打不开网页，要等半分钟甚至重连才行」。
+
+`DELETE /connections` 就是干这个的（mihomo `hub/route/connections.go`
+`closeAllConnections`），FlClash 的 `changeProxy` 也是切完必调
+`closeConnections` / `resetConnections`。所有切节点的位置都要跟着清：
+`rankSubExit`、`switchVerified`、`rotateSubFront`、`reselectFrontByBandwidth`。
+
+清理失败不要当错误处理 —— 内核可能正在重启，不该因为清理失败就放弃换节点。
+
+### 52.3 出口模式的链路带宽 = 前置节点的单流带宽
+
+数据路径：
+
+```
+系统 tun ← 出口（赛风/OpenVPN）→ 本地 SOCKS ← 订阅节点 → 目标
+```
+
+**出口自己不产生带宽**，它只是把流量转进这个 SOCKS。所以整条链路的上限就是
+**这一个前置节点的单流速度**。
+
+而 `nodes` 是按**延迟**排的（延迟缓存 / `preferResponsive`），「优选域名」这类
+CDN 前置延迟低到 30ms、单流却只有几百 KB/s。按延迟挑前置 = 稳定地挑到最慢的。
+
+出口模式下 `rankSubExit` 是**不跑的**（注释写着「出口模式下节点测速会抢带宽」），
+所以这个坑一直没人填：纯节点模式按速度排，出口模式按延迟排，而出口模式恰恰
+对单流带宽最敏感。
+
+**修法**：出口叠加前先 `reselectFrontByBandwidth`——优先用已有的下载测速结果
+（缓存里 `Bps>0` 的就是真下载过数据的），没有再现场测前 6 个（每个 1.2s，
+最坏 8s）。这条路径赛风和 OpenVPN 共用。
+
+### 52.4 延迟低 ≠ 值得先试：要记住「刚断过的」
+
+断流后点断开再连，连接流程换了一批端口重新起内核，但节点顺序还是老样子 ——
+第一顺位正是刚断的那个（日志里连续 5 次 `i/o timeout` 打同一个 IP），于是
+「重连也连不上」，只能手动换节点。
+
+`subFailed map[string]time.Time` + `subFailTTL = 10min`：
+- `markSubNodeFailed` 在**真实使用**失败时记一笔（连接验证失败、切组后发不出流量）；
+- `clearSubNodeFailed` 在后来验证确实能用时撤掉 —— 一次偶发抖动不该连累它 10 分钟；
+- `preferResponsive` 排序变成三段：`good`（延迟>0，按延迟升序）→ `rest`（未测）
+  → `bad`（TTL 内断过）。
+
+---
+
+## 53. 0.2.84：赛风数据面通道是「懒触发」的 —— 我上一轮把它当成连接阶段能等到的东西
+
+这一节的重点不是「又一个 bug」，而是**我上一轮修的版本是错的**，以及为什么
+「让健康的连接失败」比原来的 bug 更糟。
+
+### 53.1 真正的失败机制
+
+把系统 tun fd 交给 Psiphon 之后，tun 上的包要走一条**独立**的 SSH 通道
+（`tun@psiphon.ca`），和 SOCKS 用的 `direct-tcpip` 完全是两条通道。这条通道
+拨号失败时：
+
+```go
+// psiphon/packetTunnelTransport.go:234
+NoticeWarning("dial packet tunnel channel failed: %s", err)
+return          // 源码注释：TODO: retry?
+```
+
+之后这个 controller 的 `getChannel()` **永久阻塞**，tun 上的包全部被静默丢弃。
+
+于是出现最难查的一种形态：
+
+| 观察项 | 状态 |
+|---|---|
+| SSH 隧道 | 有（`Tunnels{"count":1}`） |
+| 本地 SOCKS | 在听（`ListeningSocksProxyPort`） |
+| SOCKS 上的出口验证 | **通过**（`probeViaSocks` 拿到出口 IP） |
+| 系统 tun 上的包 | **全部丢弃** |
+
+界面显示「已连接、出口 SG 159.65.4.109」，用户打开网页，国内外全部打不开，
+上下行归 0。这就是 2026-11-28 真机那一幕。
+
+### 53.2 我上一轮的错误
+
+我加了一个 `waitDataPlane(ctx, 20s)`：隧道就绪后再等这条通道的回执，
+等不到就判失败、重建 controller 重试 3 次。
+
+写完对着日志一核，前提就不成立：
+
+```
+4319  [subout] 订阅模式已启动
+4320  [session] connecting -> connected
+4342  [psiphon] Psiphon Warning: dial packet tunnel channel failed: ...#678: EOF
+```
+
+失败回执在 `connected` **之后** 22 行才出现。再看那两次真正能上网的会话
+（订阅+赛风 SG 5277 行起、WARP+赛风 GB 5119 行起）——**全程没有任何**
+`DialPacketTunnelChannel: established channel`。
+
+原因是那条通道**懒触发**：它是数据面在有包要发的时候才去拨的，连接阶段一个包
+都没发。所以：
+
+- 「连接阶段等成功回执」→ 永远等不到 → 每次连接空等 20s，再重试 3 次 →
+  **健康的会话被判死，一分钟起不来**。这比原来的「慢」严重得多。
+- 而且 `psi.Stop()` 重建 controller 时，`already started` 的窗口本来就很紧，
+  连续三次重建会把这个风险放大。
+
+### 53.3 正确的口径：只把关已知的坏
+
+| 连接阶段收到的 | 判定 |
+|---|---|
+| 失败回执 | 立刻失败（这种情况确实上不了网，换前置有意义） |
+| 成功回执 | 通过 |
+| 什么都没收到 | **通过**，交给运行期 |
+
+运行期那一段必须有兜底，否则真出问题时没人管：
+
+1. `Session.DataPlaneFailReason()` 把失败回执暴露出来；
+2. 采样器（每 2 秒）读到非空就**立刻** `markNeedsRecover()`，不等
+   `probeFailLimit` 次探测连败（那要三十多秒，用户早以为卡死了）；
+3. `WarpVpnService` 的看门狗断开 → 换前置 → 重连。
+
+第 3 步是唯一出路：tunnel-core 对这条通道不重试，只能整个 controller 重来。
+
+**教训**：「等一个回执」之前先确认它**什么时候会来**。异步的、懒触发的回执
+不能当成连接条件 —— 能等到的只有确定会来的东西。
+
+### 53.4 同一个 bug 的第二个根因：读数恒为 0
+
+数据路径 `系统 tun ← Psiphon ← 订阅节点` 上，`Session.tn` 是 nil（没有 WARP
+netstack）、`Session.ovpn` 也是 nil，`Counters()` 一路 `return 0`。
+
+Psiphon 自己的 `packet_metrics` / `TotalBytesTransferred` **只在会话结束时**
+输出（`common/tun/tun.go` 的 `Stop` 里 checkpoint）。日志末尾能看到
+`received=5262721 sent=1380507` —— 数据一直在走，只是拿不到实时值。
+
+修法：读网卡统计。**优先级是 `/proc/net/dev` → `/sys/class/net/<iface>/statistics`**：
+
+- `/proc/net/dev` 是主源，untrusted_app 一定能读；
+- `/sys` 那条只在 proc 不可读时兜底 —— 部分 ROM 对 `sysfs_net` 收得很紧。
+  只靠 `/sys` 会让这些机器重新回到「上下行永远 0」。
+
+两边都**只统计 `tun*`**。把 `wlan0` 算进去会让数字一直有、看着在跑，
+其实和隧道无关 —— 比显示 0 更容易骗人。
+
+同一类「假读数」还有一处：出口叠加（赛风/OpenVPN）时 mihomo 只当**前置 SOCKS**，
+它的 `/connections` 记的是「出口 → 前置」这段加密隧道。以前 `dataCounters` 在
+`Egress=="sub"` 时无条件优先用它，于是出口已经断流了首页还在跳数字。
+现在用 `SubEgressKind()` 区分，出口叠加时一律走网卡统计。
+
+### 53.5 「静默返回」让排查变成猜谜
+
+`reselectFrontByBandwidth` 有 4 条静默返回的路径（没有测速缓存 / 最优已经是
+第一个 / 切换失败 / 候选不够）。真机日志里连一行「出口前置」都没有，于是
+「它到底跑没跑」完全没法判断 —— 而它直接决定出口是 0.4 MB/s 还是 40 MB/s。
+
+**规矩**：分支影响用户可见结果时，每一支都要留一行日志，说清「为什么没做
+那件事」。日志的价值不在成功路径，在「什么都没发生」的时候。
+
+### 53.6 阻塞路径上不能做带宽实测
+
+`PickByBandwidth` **只能串行**（切 select 组是全局状态，并发会互相抢），
+单节点正常 1.5s、超时等 12s，4 个节点最坏 48 秒 —— 全部压在「点连接」之后的
+等待里。这就是用户说的「每个节点连接都要跑一段时间」的第二半（第一半是连接前
+无条件拉订阅，见 0.2.84 发布说明第 1 条）。
+
+改成「有历史测速就同步挑（毫秒级），没有就先按延迟连上、后台测完再换前置」。
+`TestReselectFrontNeverBlocksOnLiveProbe` 用必然连不上的端口（`1`）钉住这条：
+如果实测又搬回阻塞路径，测试会超时失败。
+
+---
+
+## 54. HTTP 头名大小写：map 里两个键，取值就是随机的
+
+标记：`vless+ws` / `ws-opts.headers` / `403 Forbidden` / 延迟测试全超时
+
+### 症状
+
+一条 `vless + ws + tls` 的订阅（20 个节点，Cloudflare 反代），在电脑版
+Clash 上 20 个里只有一两个不通，手机端「只有 3 个节点有延迟，其余全部超时」。
+连上延迟最低那个节点后「刚开始有数据，过一会上下行归 0，所有网页打不开」。
+
+日志里两行看着像两件事，其实是一件事：
+
+```
+error: failed to dial WebSocket: unexpected status: 403 Forbidden
+An error occurred in the delay test
+```
+
+### 根因
+
+`ws-opts.headers` 里同时存在 `host`（订阅原文，小写）和 `Host`（我们补的，大写）：
+
+```json
+{"headers":{"Host":"mfa.gov.ua","host":"abc.zey.kdns.fr"}}
+```
+
+`mfa.gov.ua` 是**伪装域名**（`server` 字段），`abc.zey.kdns.fr` 是**真实后端**
+（`servername` 字段）。
+
+我们的 `patchTLSHost` 只查 `hdr["Host"]`，订阅里是小写 `host` → 判定成
+「没配」→ 补一个大写键。而 mihomo 读它的方式是：
+
+```go
+// adapter/outbound/vless.go:172
+for key, value := range v.option.WSOpts.Headers {
+    wsOpts.Headers.Add(key, value)      // http.Header.Add 会归一化键名
+}
+```
+
+```go
+// transport/vmess/websocket.go:398
+if host := request.Header.Get("Host"); host != "" {
+    request.Host = host                 // Get 返回 slice[0]
+}
+```
+
+`Add` 把 `Host` / `host` 归一化成**同一个 key**，两个值进同一个 slice；
+`Get` 返回 `slice[0]` —— 而 **`range` 遍历 map 的顺序是随机的**（Go 故意如此，
+每次进程/每次遍历都不同）。
+
+2 万次采样：真实后端胜出 606 次，伪装域名胜出 4394 次 —— **87.9% 的拨号
+带着错误 Host**。Cloudflare 认不出后端，WS 升级 403。
+
+### 为什么刚好「三个节点通」
+
+每个节点独立抽一次签，87.9% 失败率 × 20 个节点 ≈ 期望 2.4 个能通。
+
+### 为什么是「过一会才归 0」
+
+抽签发生在**每次新建连接**（`StreamConnContext` 每次拨号都重新 `Add`）。
+第一批请求侥幸抽对的把页面骨架拉下来了，数字动起来；后续资源逐个抽错、
+全部 403，数字停在 0。换节点 = 重新开局，又能跑一小会 —— 所以「换节点能救
+一下、但很慢」（慢在 403 后的重试）。
+
+### 规矩
+
+**HTTP 头名大小写不敏感，判「有没有配」必须用 `strings.EqualFold`。**
+
+写这类 map 时的标准动作：
+
+```go
+// 取：大小写不敏感，顺手 trim
+func wsHeaderValue(hdr map[string]any, key string) string {
+    for k, v := range hdr {
+        if strings.EqualFold(k, key) {
+            if s, _ := v.(string); strings.TrimSpace(s) != "" {
+                return strings.TrimSpace(s)
+            }
+        }
+    }
+    return ""
+}
+
+// 写：无则补，且复用已存在的键名（别造第二种写法）
+func setWSHeader(hdr map[string]any, key, val string) {
+    for k, v := range hdr {
+        if strings.EqualFold(k, key) {
+            if s, _ := v.(string); strings.TrimSpace(s) != "" { return }
+            hdr[k] = val
+            return
+        }
+    }
+    hdr[key] = val
+}
+```
+
+`normalizeTransport` 里把扁平 `host` 折进 `ws-opts.headers` 时同样要这样写 ——
+否则同一个 bug 会从另一个入口再犯一次。
+
+### 补值也不能乱补
+
+修键名之后还有个更容易漏的点：**补什么值**。
+
+对 CDN 反代节点，`server` 是伪装域名（`mfa.gov.ua` / `openai.com` /
+`cf.0sm.com`），拿它当 Host 去升级 WS 一定 403。正确的值在 `servername`
+（`abc.zey.kdns.fr`）。mihomo 自己在 TLS 分支里也是用 Host 头兜底当 SNI：
+
+```go
+// adapter/outbound/vless.go:180
+serverName := host                                   // host = server 的 IP
+if v.option.ServerName != "" {
+    serverName = v.option.ServerName
+} else if host := wsOpts.Headers.Get("Host"); host != "" {
+    serverName = host                                // ← 两者本就该一致
+}
+```
+
+所以补值顺序是 **`servername` → `sni` → 原域名**，只有订阅两个都没配
+（非 CDN 的直连节点）才该退回原域名。
+
+### 验证方式
+
+这条 bug **不会在单元测试里自然暴露**，因为它是「map 顺序随机」这类概率问题。
+必须用真实订阅起临时内核实测（`XEHN_LIVE=1`）：
+
+```
+# 延迟：修复前 0/6，修复后 20/20（78ms ~ 1952ms）
+XEHN_LIVE=1 go test ./subout/ -run TestLiveSubscriptionDelay -v
+
+# 真实流量：连续 10 次强制新建连接，必须 10/10
+XEHN_LIVE=1 go test ./subout/ -run TestLiveRealTraffic -v
+```
+
+注意「延迟测试通过」不等于「数据能搬」：延迟只证明 WS 握手能过。**能传数据
+才算修好**，所以必须跑 `TestLiveRealTraffic`（`DisableKeepAlives: true`，
+每次都是全新握手，正好覆盖抽签场景）。

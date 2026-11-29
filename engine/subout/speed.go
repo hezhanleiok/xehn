@@ -3,11 +3,13 @@ package subout
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,8 +29,9 @@ var RankDir = ""
 // rankMaxDelay 超过这个延迟的节点不进入下载测速（跨境 3 秒还没握上手，下载也不会快）。
 const rankMaxDelay = 3000 * time.Millisecond
 
-// rankTop 是进入下载测速的节点数上限：再多收益很小，时间却线性增长。
-const rankTop = 6
+// rankTop 是「并发延迟测试后进入下载测速」的节点数。
+// 用户定的流程：先 TCP 延迟筛出有延迟的 10 个 → 再真实下载测速 → 留最好 5 个。
+const rankTop = 10
 
 // rankCacheTTL 是缓存有效期。公共订阅每小时刷新，排名能稳住半天左右。
 const rankCacheTTL = 6 * time.Hour
@@ -55,6 +58,217 @@ var speedURLs = []string{
 //
 // group 必须渲染成 select —— 只有 select 支持通过 controller API 手动切换。
 // 返回的 note 非空表示「没测出速度」的原因（全失败 / 控制器不可达）。
+// ProbeController 探一次内核 REST API（/version）。测延迟全部失败时用它区分
+// 「API 根本没起来」和「节点全不通」—— 这两种表现都是 0 响应，但修法完全不同。
+func ProbeController(apiPort int) error {
+	if apiPort <= 0 {
+		return fmt.Errorf("缺少 controller 端口")
+	}
+	cli := &http.Client{Timeout: 3 * time.Second}
+	resp, err := cli.Get(fmt.Sprintf("http://127.0.0.1:%d/version", apiPort))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// GroupDelays 一次调用 `/group/{组名}/delay`，由 **mihomo 内核自己并发**测整组。
+//
+// 这是 FlClash / Clash Verge 等客户端测延迟的方式：一次 HTTP、内核内部并发，
+// 60 个节点通常 1-3 秒出结果。
+//
+// **注意：界面已经不用它了**（2026-11-25）。它只有「全部节点测完」才返回一个
+// map，界面上只能干等 15–20 秒；用户要求「测一个显示一个」，所以改走
+// [MeasureNodeDelaysStream]（逐节点 + 回调）。这里保留是因为它仍是「只要最终
+// 结果、不要进度」时最省资源的一条路（例如后台刷新排名）。
+//
+// 返回里**没出现的节点就是超时/失败**（调用方给 -1）。
+func GroupDelays(apiPort int, group string, timeout time.Duration) (map[string]int64, error) {
+	if apiPort <= 0 {
+		return nil, fmt.Errorf("缺少 controller 端口")
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	u := fmt.Sprintf("http://127.0.0.1:%d/group/%s/delay?timeout=%d&url=%s",
+		apiPort, url.PathEscape(group), timeout.Milliseconds(),
+		url.QueryEscape("https://www.gstatic.com/generate_204"))
+	cli := &http.Client{Timeout: timeout + 5*time.Second}
+	resp, err := cli.Get(u)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var raw map[string]int64
+	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// MeasureNodeDelays 对每个节点单独测一次延迟（mihomo /proxies/{name}/delay）。
+//
+// 与 RankNodes 的初筛逻辑相同（16 并发、gstatic generate_204、4s 单节点超时），
+// 但**保留失败节点**：节点列表要把「超时」也显示出来，而不是让那一行空着。
+// 返回 name → 毫秒；-1 表示测过但失败/超时（界面显示「超时」）。
+func MeasureNodeDelays(apiPort int, names []string, timeout time.Duration) map[string]int64 {
+	out := make(map[string]int64, len(names))
+	if apiPort <= 0 || len(names) == 0 {
+		return out
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	var mu sync.Mutex
+	MeasureNodeDelaysStream(apiPort, names, timeout, 16, func(name string, ms int64) {
+		mu.Lock()
+		out[name] = ms
+		mu.Unlock()
+	})
+	return out
+}
+
+// MeasureNodeDelaysStream 与 MeasureNodeDelays 探测方式相同（逐节点
+// `/proxies/{name}/delay`），但**每测完一个就回调一次**。
+//
+// 为什么不用 `/group/{组名}/delay`（一次请求、内核内部并发、更快）：那个接口要
+// **全部节点都测完**才返回一个 map，界面上只能干等 —— 63 个节点、单节点 5s，
+// 全死的场景要 20s 才有第一行结果。用户明确要求「测一个显示一个」。
+//
+// 并发 8：以前是 24。24 条 TLS 握手同时在手机网络上跑，丢包会把整批拖到超时 ——
+// 真机 2026-11-28 的 0/63 就是这么来的（同一批节点连接时是好的）。
+// onResult 在该节点的探测 goroutine 上同步执行，实现里别做长时间阻塞
+// （界面侧只是更新一个 map + 打一行日志）。
+func MeasureNodeDelaysStream(
+	apiPort int, names []string, timeout time.Duration, workers int,
+	onResult func(name string, ms int64),
+) {
+	MeasureNodeDelaysStreamWith(apiPort, names, DelayProbe{Timeout: timeout, Workers: workers}, onResult)
+}
+
+// DelayProbe 是一轮节点延迟测试的参数。
+type DelayProbe struct {
+	// URL 是测延迟的目标；空 = DelayProbeURL。
+	URL string
+	// Timeout 是单节点超时。
+	Timeout time.Duration
+	// Workers 是并发数。
+	Workers int
+	// OnReason 在失败时回调一次（节点名 + mihomo 给出的原因），可为 nil。
+	// 没有它，日志里只有「超时」两个字，分不清「节点死了」「域名解析失败」
+	// 「TLS 被拒」—— 这三种的修法完全不同。
+	OnReason func(name, reason string)
+}
+
+// DelayProbeURL 是延迟测试的默认目标：204 无内容，够判「通/不通」。
+// 与 FlClash 一致（它的 Dart 侧字符串里就是这个地址）。
+const DelayProbeURL = "https://www.gstatic.com/generate_204"
+
+// DelayProbeFallbackURL 是补测用的备用目标：gstatic 在部分出口上会被拦，
+// 而 Cloudflare 的 204 只要节点能上网就一定通。
+const DelayProbeFallbackURL = "http://cp.cloudflare.com/generate_204"
+
+// MeasureNodeDelaysStreamWith 是 MeasureNodeDelaysStream 的可配置版本
+// （自定义目标 / 超时 / 并发 / 失败原因回调）。
+func MeasureNodeDelaysStreamWith(
+	apiPort int, names []string, p DelayProbe,
+	onResult func(name string, ms int64),
+) {
+	if apiPort <= 0 || len(names) == 0 {
+		return
+	}
+	timeout := p.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	workers := p.Workers
+	if workers <= 0 {
+		workers = 8
+	}
+	probeURL := strings.TrimSpace(p.URL)
+	if probeURL == "" {
+		probeURL = delayProbeURL
+	}
+	base := fmt.Sprintf("http://127.0.0.1:%d", apiPort)
+	cli := &http.Client{Timeout: timeout}
+	// **不要用 fmt.Sprintf 拼模板**（2026-11-28 真机 0/63 的根因）。
+	//
+	// 旧代码是：
+	//	probe := fmt.Sprintf("%s/proxies/%%s/delay?timeout=%d&url=%s", base, ms, url.QueryEscape(probeURL))
+	//	u := fmt.Sprintf(probe, url.PathEscape(name))
+	// 第二次 Sprintf 会把 url 里已经转义好的 `%3A` / `%2F` 当成格式动词重新解释：
+	//	url=https%!A(MISSING)%!F(MISSING)%!F(MISSING)www.gstatic.com%!F(MISSING)generate_204
+	// mihomo 拿到这个 url 后 urlToMetadata 直接报错 → delay=0 →
+	// 接口回 `An error occurred in the delay test`，**每个节点都瞬间失败**。
+	// 表现就是「点一下 1 秒内全部超时」。
+	suffix := "/delay?timeout=" + strconv.FormatInt(timeout.Milliseconds(), 10) +
+		"&url=" + url.QueryEscape(probeURL)
+	sem := make(chan struct{}, workers)
+	var wg sync.WaitGroup
+	for _, n := range names {
+		wg.Add(1)
+		go func(name string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ms, reason := probeOneDelayDetail(cli, base+"/proxies/"+url.PathEscape(name)+suffix)
+			if ms <= 0 && reason != "" && p.OnReason != nil {
+				p.OnReason(name, reason)
+			}
+			if onResult != nil {
+				onResult(name, ms)
+			}
+		}(n)
+	}
+	wg.Wait()
+}
+
+// delayProbeURL 是内部默认目标（对外暴露成 DelayProbeURL）。
+const delayProbeURL = DelayProbeURL
+
+// probeOneDelay 打一次 controller 的 delay 接口，返回毫秒；失败/超时为 -1。
+func probeOneDelay(cli *http.Client, u string) int64 {
+	ms, _ := probeOneDelayDetail(cli, u)
+	return ms
+}
+
+// probeOneDelayDetail 与 probeOneDelay 相同，但把 mihomo 给出的失败原因带出来。
+//
+// mihomo 的 /proxies/{name}/delay 失败时返回 HTTP 504 + `{"message":"..."}`，
+// 里面写着真正的死因（`dial tcp ... i/o timeout` / `dns resolve failed` /
+// `tls handshake failed`）。旧代码只看 `delay` 字段，于是日志里全是「超时」，
+// 分不清是节点死了还是我们自己的 DNS 没配好。
+func probeOneDelayDetail(cli *http.Client, u string) (int64, string) {
+	resp, err := cli.Get(u)
+	if err != nil {
+		return -1, err.Error()
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Delay   int    `json:"delay"`
+		Message string `json:"message"`
+	}
+	if derr := json.NewDecoder(resp.Body).Decode(&body); derr != nil {
+		return -1, fmt.Sprintf("HTTP %d（响应不是 JSON）", resp.StatusCode)
+	}
+	if body.Delay <= 0 {
+		msg := strings.TrimSpace(body.Message)
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return -1, msg
+	}
+	return int64(body.Delay), ""
+}
+
 func RankNodes(apiPort, mixedPort int, group string, names []string, timeout time.Duration) ([]RankResult, string) {
 	if apiPort <= 0 || mixedPort <= 0 {
 		return nil, "缺少 controller/mixed 端口"
@@ -87,7 +301,7 @@ func RankNodes(apiPort, mixedPort int, group string, names []string, timeout tim
 			defer func() { <-sem }()
 			u := fmt.Sprintf("%s/proxies/%s/delay?timeout=4000&url=%s",
 				base, url.PathEscape(name),
-				url.QueryEscape("http://www.gstatic.com/generate_204"))
+				url.QueryEscape("https://www.gstatic.com/generate_204"))
 			resp, err := cli.Get(u)
 			if err != nil {
 				return
@@ -165,6 +379,35 @@ func SwitchGroup(apiPort int, group, name string) error {
 	return nil
 }
 
+// CloseAllConnections 让内核把已经建立的连接全部断掉（DELETE /connections）。
+//
+// **切节点之后必须调**（2026-11-28 真机「断开重连连不上 / 用一下就断流」）。
+//
+// mihomo 的 select 组只影响**新建**连接：切到新节点之后，浏览器、App、
+// HTTP/2 连接池里那些旧 TCP 仍然挂在上一个（已经死掉的）节点上，内核会继续
+// 往那条死链路里写 —— 用户看到的就是「刚换完节点还是打不开网页，要等半分钟
+// 甚至重连才行」。FlClash 的 changeProxy 也是这个套路（closeConnections /
+// resetConnections），不清理就等于只换了一半。
+//
+// 失败不算错误：内核可能刚好在重启，调用方不该因为清理失败而放弃换节点。
+func CloseAllConnections(apiPort int) error {
+	if apiPort <= 0 {
+		return nil
+	}
+	req, err := http.NewRequest(http.MethodDelete,
+		fmt.Sprintf("http://127.0.0.1:%d/connections", apiPort), nil)
+	if err != nil {
+		return err
+	}
+	cli := &http.Client{Timeout: 3 * time.Second}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return nil
+}
+
 // APIAvailable 探一下控制器还在不在（内核停了就返回 false）。
 func APIAvailable(apiPort int) bool {
 	if apiPort <= 0 {
@@ -180,6 +423,10 @@ func APIAvailable(apiPort int) bool {
 }
 
 // downloadBps 经代理下载一段固定内容并算速率（字节/秒），多源回退。
+//
+// 这是**快速模式**：单流、短窗口，用于「测 20 个节点、界面上一行一行填数字」。
+// 它的绝对值不可信（见 downloadBpsOne 的说明），只适合排相对顺序。
+// 要拿来做「选出口前置」这种关键决策，用 downloadBpsExact。
 func downloadBps(cli *http.Client) int64 {
 	for _, u := range speedURLs {
 		if bps := downloadBpsOne(cli, u); bps > 0 {
@@ -189,7 +436,95 @@ func downloadBps(cli *http.Client) int64 {
 	return 0
 }
 
+// downloadBpsExact 用多条并发流测带宽，专供「挑出口前置」这种关键决策。
+//
+// 为什么必须多流：单条 TCP 的吞吐上限是 min(接收窗口, 拥塞窗口)/RTT。这条链路
+// RTT 约 250ms、内核接收窗口 8 MB 量级，理论上限 ≈ 256 Mbps，而慢启动还要几秒
+// 才爬到那个窗口。真机上「单流 236 KB/s、同一节点多流 300+ Mbps」就是这么来的
+// —— 单流量到的是窗口，不是链路。开 4 条流各有各的窗口，累加才接近真实可用带宽。
+//
+// 代价：每个节点约 1.9s（0.35s 预热 + 1.5s 计时）。所以只给
+// PickByBandwidth（4 个候选、后台跑）用，界面上的「测延迟」列表仍走快速模式。
+func downloadBpsExact(cli *http.Client, streams int) int64 {
+	for _, u := range speedURLs {
+		if bps := downloadBpsMultiOne(cli, u, streams); bps > 0 {
+			return bps
+		}
+	}
+	return 0
+}
+
+// downloadBpsMultiOne 同时开 streams 条流下同一个地址，返回累加带宽。
+func downloadBpsMultiOne(cli *http.Client, u string, streams int) int64 {
+	if streams < 1 {
+		streams = 1
+	}
+	const warm = 350 * time.Millisecond
+	const window = 1500 * time.Millisecond
+	counts := make([]int64, streams)
+	var wg sync.WaitGroup
+	for i := 0; i < streams; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			resp, err := cli.Get(u)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return
+			}
+			buf := make([]byte, 64<<10)
+			// 预热：各条流自己爬自己的慢启动，不计时。
+			warmEnd := time.Now().Add(warm)
+			for time.Now().Before(warmEnd) {
+				if _, rerr := resp.Body.Read(buf); rerr != nil {
+					return
+				}
+			}
+			// 计时窗口。
+			deadline := time.Now().Add(window)
+			var n int64
+			for time.Now().Before(deadline) {
+				k, rerr := resp.Body.Read(buf)
+				n += int64(k)
+				if rerr != nil {
+					break
+				}
+			}
+			counts[idx] = n
+		}(i)
+	}
+	wg.Wait()
+	var total int64
+	for _, n := range counts {
+		total += n
+	}
+	if total <= 0 {
+		return 0
+	}
+	// 所有流共用同一个 1.5s 窗口，所以直接除窗口长度；某条流提前结束只会
+	// 让结果偏低（是下限），不会虚高。
+	return int64(float64(total) / window.Seconds())
+}
+
 // downloadBpsOne 从单个地址读 1.5 秒（不等它下完，慢节点也能出数）。
+//
+// **必须预热，否则量到的是「窗口/RTT」而不是节点带宽**（2026-11-29 真机根因）。
+//
+// 这条链路是「手机 → CDN 边缘 → 反代后端」，单程 RTT 约 250ms。原来直接计时
+// 1.5 秒 —— 只够 6 个往返，TCP 窗口还在慢启动的 10→20→40 MSS 上爬，平均值
+// 就是 50 MSS / 250ms ≈ 290 KB/s。真机日志里 20 个节点「最快的」只有
+// 236 KB/s，而同一批节点单独用订阅模式能跑 300+ 兆，差了两个数量级。
+//
+// 用这种数据挑前置等于随机挑：`reselectFrontByBandwidth` 会对着失真的 Bps
+// 说「已是最快，不用换」，出口于是被钉在一个单流几百 KB/s 的节点上 ——
+// 用户看到的正是「订阅 + 出口只有几兆」。
+//
+// 预热 350ms（≈1.4 个 RTT，窗口翻到 20-40 MSS）之后才计时，量到的更接近
+// 真实可用带宽。预热阶段的字节也要留着：万一流很短（10 MB 的测速文件在
+// 高速节点上 300ms 就读完），预热本身就是全部数据，不能判 0。
 func downloadBpsOne(cli *http.Client, u string) int64 {
 	resp, err := cli.Get(u)
 	if err != nil {
@@ -199,8 +534,31 @@ func downloadBpsOne(cli *http.Client, u string) int64 {
 	if resp.StatusCode != http.StatusOK {
 		return 0
 	}
-	deadline := time.Now().Add(1500 * time.Millisecond)
 	buf := make([]byte, 64<<10)
+
+	// ① 预热：只灌数据、不计时。
+	warmStart := time.Now()
+	warmDeadline := warmStart.Add(350 * time.Millisecond)
+	var warm int64
+	eof := false
+	for time.Now().Before(warmDeadline) {
+		n, rerr := resp.Body.Read(buf)
+		warm += int64(n)
+		if rerr != nil {
+			eof = true
+			break
+		}
+	}
+	// 预热阶段就读完了：这条流本身就是全部样本。
+	if eof {
+		if el := time.Since(warmStart); el > 0 && warm > 0 {
+			return int64(float64(warm) / el.Seconds())
+		}
+		return 0
+	}
+
+	// ② 计时窗口。
+	deadline := time.Now().Add(1500 * time.Millisecond)
 	var total int64
 	start := time.Now()
 	for time.Now().Before(deadline) {
@@ -215,6 +573,11 @@ func downloadBpsOne(cli *http.Client, u string) int64 {
 	el := time.Since(start)
 	if total <= 0 || el <= 0 {
 		return 0
+	}
+	// 窗口过短会把一次调度抖动放大成几倍误差：文件在计时窗口开头就读完时
+	// el 可能只有几十毫秒。用 200ms 当地板，宁可比实际略低也不虚高。
+	if el < 200*time.Millisecond {
+		el = 200 * time.Millisecond
 	}
 	return int64(float64(total) / el.Seconds())
 }
@@ -315,4 +678,62 @@ func SaveRank(country string, ranked []RankResult) bool {
 		return false
 	}
 	return os.WriteFile(p, buf, 0o644) == nil
+}
+
+// PickByBandwidth 从候选里挑出**单流带宽最大**的几个节点（做前置用）。
+//
+// **为什么不能只看延迟**（2026-11-28 真机「赛风换节点能连但只有几兆」）：
+// 出口模式的数据路径是
+//
+//	系统 tun ← 出口（赛风/OpenVPN）→ 本地 SOCKS ← 订阅节点 → 目标
+//
+// 整条链路的带宽 = **这一个前置节点的单流带宽**（出口自己不产生带宽，
+// 它只是把流量转进这个 SOCKS）。而按延迟排序挑出来的前置常常是 CDN 优选域名：
+// 延迟 30ms 很漂亮、单流却只有几百 KB/s —— 用户看到的就是「连上了、只有几兆」。
+// 延迟低和带宽大是两件事，做前置必须看后者。
+//
+// 只测前 maxProbe 个（默认 6）：这是连接前的一步，测太多会把「点连接」拖成
+// 一分钟。每个节点读 sampleFor（默认 1.2s），最坏也就 6 × 1.2s ≈ 8s。
+//
+// 返回按带宽降序的结果；全都测不出速度时返回 nil，调用方保持原顺序。
+func PickByBandwidth(apiPort, mixedPort int, group string, names []string, maxProbe int) []RankResult {
+	if apiPort <= 0 || mixedPort <= 0 || len(names) == 0 {
+		return nil
+	}
+	if maxProbe <= 0 {
+		maxProbe = 6
+	}
+	if len(names) > maxProbe {
+		names = names[:maxProbe]
+	}
+	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	if err != nil {
+		return nil
+	}
+	proxyCl := &http.Client{
+		Timeout: 12 * time.Second,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			DisableKeepAlives: true,
+		},
+	}
+	out := make([]RankResult, 0, len(names))
+	for _, name := range names {
+		if err := SwitchGroup(apiPort, group, name); err != nil {
+			continue
+		}
+		// 多流精确模式：这里是「选出口前置」，整条出口链路的上限就是这个
+		// 节点的带宽，单流量到的窗口值会把快慢节点排成一样（见 downloadBpsExact）。
+		bps := downloadBpsExact(proxyCl, 4)
+		if bps <= 0 {
+			// 一个字节都下不来：这条链路做前置必然带不动出口，直接淘汰。
+			continue
+		}
+		out = append(out, RankResult{Name: name, Bps: bps})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Bps > out[j].Bps })
+	return out
 }

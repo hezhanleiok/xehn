@@ -69,6 +69,29 @@ type Options struct {
 	HandshakeTimeout time.Duration
 	// 出口验证超时（隧道内一次真实 HTTPS 往返）。
 	VerifyTimeout time.Duration
+	// RequireEgress 要求出口验证**必须真的拿到 HTTPS 响应**才算通过。
+	//
+	// 默认 false（宽松）：隧道内 TCP 拨号成功就判可用，只写一行警告。这是为了
+	// 不误杀「单流冷启动慢、多流其实能跑」的端点（真机 1 流 ≈0 KB/s、4 流
+	// ≈292 KB/s）。但这条宽松规则对「拿它当载体」的流程是有害的：
+	//
+	//	赛风地区测速：上游只通了 TCP、HTTPS 一个字节都没回来，27 个地区的
+	//	controller 全部「no active tunnels」—— 真机 2026-11-28 日志。
+	//	刷新 VPN Gate：同一条上游，抓取直接 context deadline exceeded，
+	//	连试 3 次全失败。
+	//
+	// 所以「上游要真的传数据」的调用方（赛风上游 / 抓取上游）必须显式打开它，
+	// 让坏端点当场被跳过，而不是带着它把后面几十步全拖死。
+	RequireEgress bool
+	// MinSpeedBps > 0 时，端点通过出口验证后还要量一次 4 流吞吐；低于这个值
+	// 就换下一个端点（最多 SpeedTries 个），全都不达标时回退到最快的那一个。
+	//
+	// 为什么要它：端点池里既有 17 MB/s 的好端点，也有 0.7 MB/s 的坏端点
+	// （2026-11-28 两份日志对比），而以前只取「第一个能过验证的」—— 上游速度
+	// 全看运气，用户看到的就是「以前 100 多兆，现在几兆」。
+	MinSpeedBps int64
+	// SpeedTries 是最多测几个端点的速度（默认 2）。
+	SpeedTries int
 	// 整次拨号的时间预算。手机网络里端点成功率不高（这个网络实测约 20%），
 	// 如果不设上限，一个被墙的网络可以让界面转十几分钟。到点就老实报失败。
 	Budget time.Duration
@@ -115,7 +138,8 @@ type Options struct {
 // 桌面版的历史 bug 就是拿「基础协议端点的国家」当出口国家，结果 Psiphon 出口
 // 在澳洲却显示成别的国家。
 type Session struct {
-	tn tunnel
+	tn            tunnel
+	UnderlayProto string
 	// ln 是「内部」监听：目前只有 Psiphon 的上游用它（tunnel-core 必须有一个
 	// 本地 SOCKS 才能挂上去）。它对用户没有意义，地址也不会暴露给界面。
 	ln net.Listener
@@ -235,6 +259,49 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 	deadline := time.Now().Add(o.Budget)
 	attempts := 0
 	var lastErr error
+
+	// accept 把一条已通过验证的隧道封装成 Session（出口信息、本地 SOCKS 都在这里）。
+	accept := func(endpoint, body, why string, start time.Time) (*Session, error) {
+		s := &Session{
+			tn:       tn,
+			Endpoint: endpoint,
+			RTT:      time.Since(start),
+		}
+		s.applyMeta(body)
+		if s.ExitIP == "" && s.Country == "" {
+			if why != "" {
+				// why 非空说明这次「通过」没有证据：不是端点拒了 /meta，
+				// 而是我们根本没法验证（最典型的就是进程被排除出 VPN）。
+				// 绝不能顺手填一个 IP —— 那正是「显示已连接、出口却是本机 IP」。
+				o.report("警告：" + why + "；本次不给出口 IP（界面会显示「获取中」）")
+			} else {
+				o.report("警告：出口信息解析为空（/meta 被拒），但数据面已验证")
+			}
+		} else {
+			o.report(fmt.Sprintf("出口 %s (%s)", s.ExitIP, s.Country))
+		}
+		// 本地 SOCKS 两种模式都要开：仅代理模式是唯一入口，fd 模式是
+		// 「本地代理 / 局域网共享」的入口（以前这里按 stack() != nil 跳过，
+		// 导致 VPN 模式的开关形同虚设）。
+		if o.SocksListen != "" {
+			if !s.startSocksAt(ctx, o.SocksListen, o.report, o.Rules, o.SocksInternal) && o.SocksRequired {
+				// 端口是后续流程的必经之路（Psiphon 上游）：不能静默降级，
+				// 否则调用方会拿到一条「隧道通了、但没人能用」的会话。
+				return nil, fmt.Errorf("本地 SOCKS 端口 %s 起不来，而它这次是必需的（后续流程要连它）", o.SocksListen)
+			}
+		}
+		return s, nil
+	}
+
+	// 速度择优的记账：测过的端点里最快的那个（全都不达标时回退到它）。
+	speedTries := o.SpeedTries
+	if speedTries <= 0 {
+		speedTries = 2
+	}
+	speedTried := 0
+	var bestEndpoint string
+	var bestBps int64
+
 	for _, port := range o.Ports {
 		for _, ip := range cands {
 			if ctx.Err() != nil {
@@ -253,7 +320,7 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			}
 			o.report(fmt.Sprintf("%s 握手成功，验证出口…", endpoint))
 			start := time.Now()
-			body, why, passed := egressProbeReason(ctx, tn, o.VerifyTimeout)
+			body, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
 			if !passed {
 				// 握手成功但过不了数据 —— 这正是「连上了却打不开网页」的那类
 				// 半死端点，继续换下一个，绝不报成功。
@@ -261,31 +328,61 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 				o.report(fmt.Sprintf("%s 数据面不通（%s），换下一个", endpoint, why))
 				continue
 			}
-			s := &Session{
-				tn:       tn,
-				Endpoint: endpoint,
-				RTT:      time.Since(start),
-			}
-			s.applyMeta(body)
-			if s.ExitIP == "" && s.Country == "" {
-				o.report("警告：出口信息解析为空（/meta 被拒），但数据面已验证")
-			} else {
-				o.report(fmt.Sprintf("出口 %s (%s)", s.ExitIP, s.Country))
-			}
-			// 本地 SOCKS 两种模式都要开：仅代理模式是唯一入口，fd 模式是
-			// 「本地代理 / 局域网共享」的入口（以前这里按 stack() != nil 跳过，
-			// 导致 VPN 模式的开关形同虚设）。
-			if o.SocksListen != "" {
-				if !s.startSocksAt(ctx, o.SocksListen, o.report, o.Rules, o.SocksInternal) && o.SocksRequired {
-					// 端口是后续流程的必经之路（Psiphon 上游）：不能静默降级，
-					// 否则调用方会拿到一条「隧道通了、但没人能用」的会话。
-					return nil, fmt.Errorf("本地 SOCKS 端口 %s 起不来，而它这次是必需的（后续流程要连它）", o.SocksListen)
+			// 速度门槛：端点池里既有 17 MB/s 的好端点，也有 0.7 MB/s 的坏端点
+			// （同一条网络，见 measureUnderlayBps 的注释）。只取「第一个能过验证
+			// 的」等于抽奖 —— 赛风/OpenVPN 的上游速度全看运气。
+			//
+			// 只在 netstack 模式下测：fd 模式（系统 VPN）的隧道没有进程内 stack，
+			// 量不出来 —— 那种情况必须放行，不能把 0 当成「太慢」。
+			if o.MinSpeedBps > 0 && speedTried < speedTries && tn.stack() != nil {
+				bps := measureUnderlayBps(ctx, tn, 4, 6*time.Second)
+				speedTried++
+				// bps == 0 = 测不出来（测速端点不可达等），不是「太慢」：
+				// 没有证据就不能否决一个已经通过出口验证的端点。
+				if bps > 0 && bps < o.MinSpeedBps {
+					if bps > bestBps {
+						bestBps, bestEndpoint = bps, endpoint
+					}
+					o.report(fmt.Sprintf("%s 上游实测 ≈%d KB/s（低于 %d KB/s 地板），换下一个端点…",
+						endpoint, bps/1024, o.MinSpeedBps/1024))
+					continue
 				}
+				if bps > 0 {
+					o.report(fmt.Sprintf("%s 上游实测 ≈%d KB/s，达标", endpoint, bps/1024))
+				} else {
+					o.report(fmt.Sprintf("%s 上游吞吐测不出来，按可用处理", endpoint))
+				}
+			}
+			s, aerr := accept(endpoint, body, why, start)
+			if aerr != nil {
+				return nil, aerr
 			}
 			ok = true
 			return s, nil
 		}
 	}
+
+	// 所有测过的端点都没达到速度地板：回到最快的那个再握一次手。
+	// 不这么做的话，一次「全是慢端点」的扫描会把整次连接变成失败，
+	// 而慢总比连不上强。
+	if bestEndpoint != "" && ctx.Err() == nil {
+		o.report(fmt.Sprintf("没有端点达到 %d KB/s 地板，改用最快的 %s（≈%d KB/s）",
+			o.MinSpeedBps/1024, bestEndpoint, bestBps/1024))
+		if tn.handshake(ctx, bestEndpoint, o.HandshakeTimeout) {
+			start := time.Now()
+			body, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
+			if passed {
+				s, aerr := accept(bestEndpoint, body, why, start)
+				if aerr != nil {
+					return nil, aerr
+				}
+				ok = true
+				return s, nil
+			}
+			o.report(fmt.Sprintf("%s 复测没通过（%s）", bestEndpoint, why))
+		}
+	}
+
 	if lastErr != nil {
 		return nil, fmt.Errorf("没有可用端点（%d 次尝试，最后一个错误：%v）", attempts, lastErr)
 	}

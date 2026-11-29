@@ -99,6 +99,66 @@ func fixTCPChecksum(tcp []byte, src, dst [4]byte) {
 	tcp[16], tcp[17] = byte(s>>8), byte(s)
 }
 
+// clampTCPMSS 把 IPv4 TCP SYN / SYN-ACK 里通告的 MSS 钳到上限。
+//
+// VpnService 的 tun MTU 只有 1160（OpenVPN 经 WARP 封装后的安全值），但 Android
+// 内核在 tun 上仍可能按 1500 的路由 MTU 通告 MSS=1460。结果是：测速（接收大包）
+// 完全正常，网页的 TLS ClientHello / POST 这类**本机发出**的大包被丢或分片，
+// 表现为「speedtest 20 Mbps、很多网页却加载失败」。
+// 双向都要钳：出方向 SYN 决定对端发多大的包，入方向 SYN-ACK 决定本机发多大的包。
+func clampTCPMSS(pkt []byte, maxMSS uint16) bool {
+	if len(pkt) < 40 || pkt[0]>>4 != 4 || pkt[9] != 6 {
+		return false
+	}
+	ihl := int(pkt[0]&0x0F) * 4
+	total := int(pkt[2])<<8 | int(pkt[3])
+	if ihl < 20 || total <= ihl+20 || total > len(pkt) {
+		return false
+	}
+	// 后续分片不带 TCP 头；片偏移非 0 直接跳过。
+	if (uint16(pkt[6]&0x1F)<<8 | uint16(pkt[7])) != 0 {
+		return false
+	}
+	tcp := pkt[ihl:total]
+	if tcp[13]&0x02 == 0 { // 只处理 SYN / SYN-ACK
+		return false
+	}
+	doff := int(tcp[12]>>4) * 4
+	if doff < 20 || doff > len(tcp) {
+		return false
+	}
+	changed := false
+	for i := 20; i+1 < doff; {
+		kind := tcp[i]
+		if kind == 0 {
+			break
+		}
+		if kind == 1 { // NOP
+			i++
+			continue
+		}
+		l := int(tcp[i+1])
+		if l < 2 || i+l > doff {
+			break
+		}
+		if kind == 2 && l == 4 { // TCPOPT_MAXSEG
+			cur := uint16(tcp[i+2])<<8 | uint16(tcp[i+3])
+			if cur > maxMSS {
+				tcp[i+2], tcp[i+3] = byte(maxMSS>>8), byte(maxMSS)
+				changed = true
+			}
+		}
+		i += l
+	}
+	if !changed {
+		return false
+	}
+	src := [4]byte{pkt[12], pkt[13], pkt[14], pkt[15]}
+	dst := [4]byte{pkt[16], pkt[17], pkt[18], pkt[19]}
+	fixTCPChecksum(tcp, src, dst)
+	return true
+}
+
 // fixUDPChecksum 重算 UDP 校验和；IPv4 下校验和为 0 表示「未计算」，保持不管。
 func fixUDPChecksum(udp []byte, src, dst [4]byte) {
 	if len(udp) < 8 || udp[6] == 0 && udp[7] == 0 {

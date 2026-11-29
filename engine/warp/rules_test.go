@@ -103,3 +103,30 @@ func TestNilRuleSetIsAllProxy(t *testing.T) {
 		t.Errorf("nil RuleSet accessors misbehave")
 	}
 }
+
+func TestRuleSetBypassCNCIDRs(t *testing.T) {
+	rs, skipped := NewRuleSetWithCIDRs("bypass-cn", "proxy,1.2.3.4", []string{
+		"1.2.0.0/16",
+		"114.114.114.0/24",
+		"114.114.115.0/24",
+	})
+	if skipped != 0 {
+		t.Fatalf("skipped = %d, want 0", skipped)
+	}
+	// Custom rule overrides CN CIDR.
+	if got := rs.Decide("", mustIP(t, "1.2.3.4")); got != ActionProxy {
+		t.Fatalf("override IP: got %s, want proxy", got)
+	}
+	// Other IP inside CN CIDR must bypass directly.
+	if got := rs.Decide("", mustIP(t, "1.2.9.9")); got != ActionDirect {
+		t.Fatalf("CN CIDR IP: got %s, want direct", got)
+	}
+	// Adjacent merged range bypasses directly.
+	if got := rs.Decide("", mustIP(t, "114.114.115.115")); got != ActionDirect {
+		t.Fatalf("merged CN CIDR IP: got %s, want direct", got)
+	}
+	// Foreign IP proxies.
+	if got := rs.Decide("", mustIP(t, "8.8.8.8")); got != ActionProxy {
+		t.Fatalf("foreign IP: got %s, want proxy", got)
+	}
+}
