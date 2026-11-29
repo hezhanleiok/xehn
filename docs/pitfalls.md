@@ -3770,3 +3770,171 @@ if s == nil || s.psiphon == nil {
 `connected` 之后直接静止，说明静默时间还没到 60s 或者泵根本没起来。
 
 
+
+---
+
+## 61. 0.2.90：把上一轮「发现了但没修」的两项修掉，并禁止自动换前置
+
+这一节是第 60.7 节的结转。三件事：用户要求禁止自动切换节点；把 60.7 里的
+第 1、2 项修掉；顺带查清「电脑版为什么没遇到反复断线」。
+
+### 61.1 先纠正一个误判：日志里并没有发生「自动切换前置」
+
+用户说「它在反复地跳节点」，但在 `xhwarp-log-20261129-211807.txt` 里：
+
+```
+$ grep -c "换前置\|换节点"   → 0
+```
+
+4 次连接，每次都只有这一行：
+
+```
+[subout] 出口前置：没有可用的下载测速记录（候选 20 个），按延迟排的第一个「HK-trojan」先用
+```
+
+`rotateSubFront`（失败换前置）没跑过，`probeFrontInBackground`（后台测完换）也没
+跑过 —— 因为没有历史测速缓存，`highestBpsNode` 返回空。
+
+那「跳节点」是什么？是**同一条出口被反复重连**：
+
+```
+560 [subout] 出口信息：122.21.44.249 (JP)（出口隧道实测，不是前置节点）
+582 [engine] 出口数据面已失效：上行写进节点失败（EOF）
+584 [vpn] 出口长时间无数据，自动重连（第 1 次）
+```
+
+**教训**：用户的描述是**体验**（「在跳节点」），不是**机制**。不能拿体验当机制去
+改代码；要先去日志里找机制，找不到机制就先回答「没有发生这件事」，再解释体验
+从哪来。这次如果直接照着「有自动切换」去删代码，会把一个真问题（反复重连）留在
+原地。
+
+不过用户的要求本身仍然成立并且已经执行：自动切换这套设计是风险，即使这次没触发。
+
+### 61.2 电脑版为什么没遇到：少了一层 `checkDataPlane`
+
+`warp-client/health.go`：
+
+```go
+func judgeHealth(fails int, ok bool) healthVerdict {
+	if ok {
+		return healthVerdict{fails: 0, recovered: fails > 0}   // 一次成功清零全部
+	}
+	fails++
+	if fails < healthFailLimit {          // 3
+		return healthVerdict{fails: fails} // 只记，不动会话
+	}
+	return healthVerdict{fails: 0, repair: true}
+}
+```
+
+它判断出口死活的依据是 `checkDataPlane(mixedPort)` —— **经本地 mixed-port 发一次
+真实 HTTPS 请求**。这条路和用户流量完全同一条：`mixed-port → mihomo → 前置 →
+出口 → 目标`。
+
+Android 侧的链条是：
+
+1. 订阅模式必须让 mihomo 直连节点，于是 `addDisallowedApplication` 把自身排除出 VPN；
+2. `warp.HostStackProbeInTunnel()` 为假 → `hostProbe = false`；
+3. `engine.startStats` 的健康判定整段被 `if hostProbe && now.Sub(started) >= probeGrace`
+   包住 → **一次都不跑**；
+4. 出口模式只剩 `DataPlaneFailReason()`（泵自己报错）；
+5. 0.2.89 拿到这个回执就**立刻** `markNeedsRecover()`。
+
+对照表：
+
+| | 电脑版 | Android 0.2.89 |
+|---|---|---|
+| 判据 | 经 mixed-port 真实请求 | 泵是否报错 |
+| 抖动容忍 | 一次成功清零全部失败 | 无（一次报错即断） |
+| 动手门槛 | 连续 3 次 | 1 次 |
+| 出口断流但泵未报错 | 探测会发现 | **永远发现不了** |
+
+这就是「同一批节点、同一台机器，电脑版稳、手机版反复断」的完整解释。
+
+### 61.3 EOF 的方向：`currentError()` 返回的是已存的读错误
+
+`mux.write()`（`third_party/mihomo/openvpn/mux.go:129`）第一句：
+
+```go
+if err := m.currentError(); err != nil {
+	return err
+}
+```
+
+`currentError()` → `terminalError()` → 返回 `m.closeErr`。而 `closeErr` 只有两个
+写入点：
+
+- `Run()` 读到错误 → `closeWithReadError(err)` ← **物理读侧**
+- `write()` 里自己的 ctx 取消 / 写失败 → `closeWithError(err)`
+
+`Run()` 是唯一的物理读者（注释写明 "Run is the sole physical reader"）。
+所以只要看到 `EOF`（不是 `use of closed network connection`），基本可以判定是
+**读侧先收到 EOF** —— 对端（前置节点或 mihomo）关掉了这条 TCP 流。
+
+原来写「上行写进节点失败（EOF）」，会让人去查「SOCKS 出口写不进去」「订阅节点
+质量差」——方向完全错了。现在这条日志是：
+
+```
+与节点的连接已被对端关闭（读侧先出错，mux 已停：EOF）
+```
+
+**排查手法**：以后看到这条，不要查出口节点质量，要查「谁关了那条长连接」。
+如果错误是 `net.ErrClosed` 而不是 `EOF`，那才是我们自己关的。
+
+### 61.4 counters 方向：注释与代码对调，导致首页上下行报反
+
+字段注释原写：
+
+```go
+txBytes atomic.Uint64 // 写进 tun 的字节 = 从节点收下来的
+rxBytes atomic.Uint64 // 从 tun 读出的字节 = 发往节点的
+```
+
+实际累加点：
+
+- `e.rxBytes.Add(uint64(n))` 在 `e.file.Read(buf)`（**从 tun 读出**）之后；
+- `e.txBytes.Add(uint64(len(pkt)))` 在 `e.file.Write(pkt)`（**写进 tun**）之后。
+
+即：**注释写反了，代码是对的**。而 `counters()` 按字段顺序
+`return e.txBytes, e.rxBytes`，外部约定是 `tx=上传、rx=下载`，于是返回的
+`(tx, rx)` 实际含义是 `(上传, 下载)` —— 名字对，但被注释误导的人会以为要对调，
+一改就把数字整个报反。
+
+这里踩过一个坑：修的时候先按「注释是对的」去对调 `counters()`，写完 5 个用例
+才发现是自己把方向搞反了 —— 用例直接把矛盾暴露出来（`tx=2222, 期望 1111`）。
+**这就是「先写用例再改实现」的价值：它挡住了我自己的错误推断。**
+
+现在的口径（四处一致，看 `docs` 与 `openvpn.go` 的注释）：
+
+```
+tx = 从 tun 读出 = 手机上传
+rx = 写进 tun   = 手机下载
+```
+
+### 61.5 出口模式的两条判据，分工必须清楚
+
+改完之后出口模式有三条判据，各管一段，**不要合并**：
+
+| 判据 | 触发时间 | 能发现什么 | 不能发现什么 |
+|---|---|---|---|
+| `DataPlaneFailReason` | 泵报错后 ≤4s（2 轮确认） | 泵退出、对端关闭（EOF） | 泵静默卡死 |
+| `probeEgressHealth` | 每 8s，连续 3 次 ≈ 24s | 端到端不能出网（含泵静默） | 单次抖动（会被下次成功清零） |
+| 零流量兜底 | 30s | 连保活都没回包 | 用户没在用 vs 出口死了 |
+
+**为什么不能只用 `SubExitDelay`**：它打的是
+`/proxies/订阅出口/delay`，测的是**前置订阅节点**经 mihomo 的延迟。出口
+（OpenVPN 隧道）断流时，这条请求照样正常返回 —— 拿它当出口健康判据是假阴性，
+会把死出口判成活。
+
+**为什么不能只用宿主探针**：出口模式下进程被排除出 VPN，`warp.ProbeLatency` 走
+物理网卡直连，墙内 1.1.1.1 必超时（0.2.74 的老坑），会把健康出口判死。
+
+### 61.6 仍然没解决的：EOF 的源头
+
+已排除 8 项（见 `docs/release-0.2.90.md` 的表格），包括最像的「配置热重载」
+（`Start initial configuration` 7 次逐次对应连接动作，连上之后无新内核）和
+「`egressCancel()` 掐包泵」（`startPump` 三处都是 `context.Background()`）。
+
+下一步该做的取证：在 `mux.closeWithErrorMode` 里 `debug.Stack()` 打一次调用栈
+（只打第一次，避免刷屏），跑一次真机复现，就能确定是 `Run()` 的读错误还是
+`write()` 的 ctx 取消分支先动手。**这条留到下一轮，因为需要真机复现才有意义。**

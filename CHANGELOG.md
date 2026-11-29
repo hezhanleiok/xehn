@@ -5,6 +5,67 @@
 
 ---
 
+## 0.2.90
+
+用户要求的三件事，逐条落地。完整依据（含被排除的怀疑项）见
+[`docs/release-0.2.90.md`](docs/release-0.2.90.md)。
+
+### 1. 禁止出口模式自动切换前置节点
+
+用户明确要求「禁止这种设计」。真机日志其实证明**这次运行并没有切换过前置**
+（4 次连接都只有「按延迟排的第一个先用」，`换前置` 零命中）——用户感知的
+「反复跳节点」是同一出口被反复重连。但自动切换这套设计本身是风险，一并移除：
+
+| 改动 | 文件 |
+|---|---|
+| `reselectFrontByBandwidth` 删除 `SwitchGroup` + `CloseAllConnections`，只写日志 | `engine/warpbackend.go` |
+| 删除 `probeFrontInBackground` 的生产调用点（会话期间不再换前置） | `engine/warpbackend.go` |
+
+`rotateSubFront` 保留，但只用于**连接失败重试**（连不上换一个再试），
+不属于会话期间切换。
+
+### 2. 反复重连的真因：Android 缺了电脑版那一层健康判定
+
+电脑版 `health.go` 的 `judgeHealth`：**一次成功清零全部失败，连续 3 次才修**，
+靠 `checkDataPlane` 经 mixed-port 发真实请求判断。
+
+Android 0.2.89 之前：订阅模式把自身排除出 VPN → `hostProbe=false` →
+`startStats` 里 `if hostProbe && …` **整段探活被跳过** → 出口模式只剩「泵报错」
+一个信号 → 而拿到回执就**立刻**重连。这就是「同一批节点，电脑版稳、手机版反复断」。
+
+| 改动 | 文件 |
+|---|---|
+| 新增 `probeEgressHealth`：经 mixed-port 发真实请求（= 电脑版 `checkDataPlane`） | `engine/engine.go` |
+| 出口模式每 8s 探一次，一次成功清零、连续 3 次才判死 | `engine/engine.go` |
+| 出口模式零流量兜底 30s，只对 `SubEgressKind != ""` 生效 | `engine/engine.go` |
+| `DataPlaneFailReason` 改为连续 2 轮确认才重连（原为一次就断） | `engine/engine.go` |
+
+顺带修正一处**误导排查**的日志：`mux.write` 开头 `currentError()` 返回的是已存的
+`closeErr`（只能由 `Run()` 的读错误写入），所以那个 `EOF` 是**读侧先死**，
+不是「我们写不出去」。文案改为「与节点的连接已被对端关闭（读侧先出错）」。
+
+### 3. 上一轮「发现了但没修」的两项
+
+- **`counters()` 方向**：字段注释与累加代码恰好对调（`txBytes` 注释写「写进 tun」，
+  而代码在「从 tun 读出」时加它），导致首页上下行报反。统一为 tx=上传、rx=下载，
+  注释/累加点/`counters()`/`statLine` 四处一致，5 个用例锁死。
+- **出口模式探活为空**：已由上面第 2 项一并解决。
+
+### 测试
+
+`go test ./...` 全绿，新增 8 个用例（`egress_probe_test.go` 4 个、
+`egress_idle_test.go` 3 个、`warp/openvpn_counters_test.go` 5 个，
+其中 `subfront_guard_test.go` 改写 1 个）。
+
+### 没做的
+
+- **吞吐参数一个没动**（`openVPNMSS=1080`、`openVPNTunMTU=1160` 从 0.2.85 起未变）。
+  「卡」的主要来源是反复重连（每次 30–70s 网页打不开），本轮探活改造会显著减少它。
+- **EOF 的最终源头仍未定位**（已排除 8 项，见 release 文档表格）。下一轮需要在
+  `mux.closeWithErrorMode` 打调用栈，用真机复现一次。
+
+---
+
 ## 0.2.89
 
 只修一个问题：**OpenVPN 出口（订阅模式 / WARP 模式都算）用一会儿就断网，首页
