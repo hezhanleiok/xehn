@@ -3426,3 +3426,202 @@ cleanupScope.launch {
 
 **排查手法**：日志里同一条 `[app] 正常退出` 连续出现两次，就是这条路径。
 
+---
+
+## 59. 0.2.88：电脑版为什么「不断线」，我们为什么断 —— 逐条比对
+
+用户要求先查工作区电脑版（`D:\work\xhwarp\warp-client`），分析它为何稳定，再决定改什么。
+结论是：**我们缺的不是某一个参数，而是四层结构**。逐条对着代码说。
+
+### 59.1 电脑版真正的稳定来源：`health.go` 的数据面守卫
+
+`health.go:24` 那段注释把契约写得很直白：
+
+> the only honest definition of connected is "a real request through the proxy
+> completed just now". Everything nearer the tunnel —— a WG handshake, a
+> listening mixed port, mihomo answering /version —— is a precondition, never
+> proof: an endpoint torn down after connect keeps every sign of life while
+> dropping payloads
+
+它的判定是 `checkDataPlane(mixedPort, family)`（`health.go:195`）：**经本地代理端口
+发一个真的 HTTPS 请求**，连得通才算活着。周期 `healthInterval = 10s`，
+容错 `healthFailLimit = 3`。
+
+关键是 `judgeHealth`（`health.go:175`）这个三态判决：
+
+```go
+func judgeHealth(fails int, ok bool) healthVerdict {
+	if ok {
+		// 一次成功 clears the lot：DNS 抖动、单个 EOF、一次慢响应都不算死
+		return healthVerdict{fails: 0, recovered: fails > 0}
+	}
+	fails++
+	if fails < healthFailLimit { return healthVerdict{fails: fails} }
+	return healthVerdict{fails: 0, repair: true}
+}
+```
+
+**一次成功清零全部失败**，三次连续失败才动手。这就是「网页一直能打开」的体感来源：
+短暂的抖动不会被当成断线。
+
+### 59.2 我们这边对应的是什么
+
+`engine.go:1330` 的采样器注释已经写对了三件事：
+
+```
+3) 只要 tun 还在进出字节（flowed），探测失败就不计数 —— 那是探测包
+   被丢（DNS/ICMP/端口被拦都会这样），不是隧道死了。
+```
+
+参数：`statsInterval = 2s`、`probeFailLimit = 5`、`probeFlowSlack = 512`。
+**窗口上比电脑版更宽松**（5 次 × 2s = 10s vs 3 次 × 10s = 30s，都远比「一秒判死」温和），
+而且多了「有流量就不计数」这条电脑版没有的保护。
+
+所以「判死太快」这个假设**不成立**，真机日志也印证：
+判死前后 Psiphon 的 `TotalBytesTransferred` 只有 `received: 337941`（330 KB），
+`ActiveTunnel: FRONTED-MEEK-OSSH`，`close tunnel ssh error: MeekConn.Read#1129:
+meek connection has closed` —— 隧道是真的死了，不是误判。
+
+### 59.3 真正的差距一：恢复动作只有「整条重连」
+
+电脑版分三层修（`health.go:857` 主循环）：
+
+| 会话类型 | 坏在哪 | 电脑版动作 |
+|---|---|---|
+| 普通 WARP | 端点死 | `repairOnce` → 换缓存里下一个端点，核心里只换 endpoint，**端口不变** |
+| Psiphon | underlay 死 | `repairOnce(psiphonMode)` → 换基础端点 + 重启 Psiphon |
+| Psiphon | underlay 好、出口死 | `restartPsiphon`（`psiphon_health.go`）→ **同端口重启 sidecar，不碰 underlay** |
+| OpenVPN | 中继死 | `repairOpenVPNOnce` → 先换 VPN Gate 中继，全失败才换 WARP 端点 |
+
+我们只有一条路：`WarpVpnService.startWatchdog()` → `invalidateConnect()` →
+`e.disconnect()` → `closeTun()` → `delay(600)` → `startConnect(...)`。
+
+**这是整条重建**：关 tun（系统 VPN 消失，所有 App 的连接全断）→ 重连 → 重扫端点
+→ 重新握手 → 重新叠出口。日志里一次重连要 30–70 s，而电脑版换端点只需几秒，
+且**系统代理端口始终不变**，浏览器不用重连。
+
+`grep -rn "restartPsiphon" engine/ app/` 在 Android 侧**零命中** —— 我们没有
+「只重启出口层」这个能力，这是结构性缺失，不是参数问题。
+
+### 59.4 真正的差距二：重连时不排除刚死的端点
+
+`Connect` 里有这段（`engine.go:1568`）：
+
+```go
+if prev := e.sess.snapshot(); prev.NeedRecover {
+	if wb := e.warpBackendOf(); wb != nil {
+		wb.forgetEndpoint(req.Proto)     // ← 按 proto 删 lastGood
+	}
+	...
+}
+```
+
+两个问题：
+
+1. **`forgetEndpoint` 按 `proto` 删「上次成功端点」，不保证等于这次实际失败的那个。**
+   日志两次都是 `协议=wg`、实际跑的是 masque 上游（`复用已登记的 MASQUE 凭据`），
+   而 `rememberEndpoint(req.Proto, sess.Endpoint)` 在 1719 行记的是 req.Proto——
+   键能对上，但删掉的是「上次成功的」，不是「刚刚失败的」。
+2. **日志里的端点是空的**：`[engine] 自动重连：wg 端点  已从优选缓存移除`
+   （`端点 ` 后两个空格）。`prev.Endpoint` 为空说明 `setExit` 没被调到——
+   因为取消竞态下 `连接结果到达时会话已结束，丢弃结果并回收隧道` 走了另一条返回。
+   端点为空时 `forgetEndpoint` 仍然按 proto 删掉了一个**用户根本没失败过**的端点。
+
+电脑版是显式传 `dead`（`repairOnce(ctx, opts, st.Endpoint, ...)`，`health.go:411`），
+并且只在「核心进程还活着」时才标记死亡（`health.go:457`）：
+
+```go
+coreWasAlive := perr == nil && prev.CorePID > 0 && processAlive(prev.CorePID)
+if coreWasAlive {
+    markEndpointDead(opts, ce)     // 核心死了就不是端点的错
+} else {
+    logf("核心进程已消失（非端点问题），不淘汰 " + dead)
+}
+```
+
+这条判断我们完全没有。
+
+### 59.5 真正的差距三：快协议 60s 预算 + 5 分钟失败记忆 = 长期挂在 masque
+
+日志（161513）里 awg/wg 的失败模式高度一致：
+
+```
+[psiphon] 候选端点 29 个 × 端口 [2408 500 1701 4500]（awg），预算 45s
+[psiphon] 地区测速上游 awg 失败：在 45s 内没有找到可用端点
+          （最后一个错误：8.39.125.83:2408 握手成功但数据面不通）
+[psiphon] 地区测速上游换 wg 再试…          ← 又 20s
+[psiphon] 地区测速上游 wg 失败：在 20s 内没有找到可用端点
+[psiphon] 地区测速上游换 masque 再试…
+```
+
+单个 awg 端点「握手成功但数据面不通」= 白烧 **45s**；加上 wg 的 20s，
+一次决策要 **65s 才轮到 masque**。这正是用户说的「刷新节点、测延迟特别慢，
+还报端点失败无效」。
+
+而一旦失败，`fastProtoFailedWindow = 5 * time.Minute`（`openvpn.go:826`）内
+后续每条路径都会先试 masque：
+
+```
+[vpngate] 抓取上游：awg 刚失败过，这轮先试 masque（稍后会再试 awg）
+[probe]   上游协议：awg 刚失败过，这轮先试 masque（省时间，稍后会再试 awg）
+```
+
+用户观察到的「它还是用 masque 端点当前置」就是这个窗口。**注释里 821 行
+已经写明「太长：换了网络还一直不试 wg/awg，等于永久降级到 masque（就是本次的
+bug）」** —— 上一轮已经从 30 分钟收到 5 分钟，但 5 分钟对「刷新 → 测延迟 → 测速
+→ 连接」这一串连续操作来说，仍然覆盖了全过程。
+
+根因不在窗口长度，在 **awg 单端点判定太慢**：45s 预算 × 29 个候选，
+只要前几个都是「握手成功、数据面不通」，就必然吃满预算。
+
+### 59.6 真正的差距四：电脑版的任务根本没有「串行长任务抢全局状态」
+
+电脑版每个动作是独立进程（`guard` 子进程、`connect` 进程），状态在 `state.json`。
+互斥靠 `health-owner` 文件（`health.go:102` `claimHealthOwner`，O_EXCL + pid 存活校验）。
+
+我们把 mihomo / OpenVPN 泵 / Psiphon 全放在 App 同一个进程里，共享
+`tunFD` / `tn` / `outer` / `masqueNest` 这些全局指针。于是「地区测延迟 → 刷新节点
+→ 节点测速 → 连接」这几条长任务必须靠 `ResetTransient()` 手工清场
+（本轮已补三处，第 59.7）。
+
+### 59.7 本轮据此做的三处修改（都有真机日志依据）
+
+| 修改 | 依据 |
+|---|---|
+| `psiphon.go` 连接路径 `DisableTactics=true` + 3 条 OSSH | 日本失败那次 `ActiveTunnel: FRONTED-MEEK-OSSH`、传输 330 KB；新加坡成功那次 `ActiveTunnel: SSH`、传输 46.3 MB。**140 倍** |
+| `RefreshVPNGateNodes` / `TestOpenVPNNodes` / `ProbePsiphonRegions` 补 `warp.ResetTransient()` | 连续跑三条路径后 awg 18 次里 16 次「握手成功、数据面不通」（89%），每条白烧 30–70s |
+| `NodeProbeStore` 加 `sub|` / `warp|` 前缀 | 同一节点两条链路速度差一个数量级：`kr-14.54.110.94` WARP ≈239 KB/s vs 订阅 ≈129 KB/s；`kr-222.106.62.185` WARP ≈59 vs 订阅 ≈287（有反向） |
+
+**关于 `DisableTactics` 与电脑版的分歧，必须记清楚**：电脑版 `psiphon.go:201`
+反而是「config 有就不覆盖」：
+
+```go
+// Respect the base config's own protocol list when it has one; only fall back
+// to the V1 TCP set when it does not.
+if _, ok := cfg["LimitTunnelProtocols"]; !ok {
+	cfg["LimitTunnelProtocols"] = append([]string(nil), psiphonV1Protocols...)
+}
+```
+
+它不设 `DisableTactics`。两者的差别在于**我们这份 client.config 自带 8 条含 4 条
+MEEK**，而电脑版注释假设的是「config 里那条列表是可信的」。tactics 一旦下发
+（`LimitTunnelProtocolsProbability` 默认 1.0，`controller.go:2696`
+`Initial- and LimitTunnelProtocols may be set by tactics`），
+`config.makeConfigParameters()`（`config.go:2651`）塞进去的列表会被 tactics 覆盖，
+MEEK 重新回到候选池 —— 这就是日本那次挑到 `FRONTED-MEEK-OSSH` 的路径。
+
+### 59.8 还没改、需要下个版本验证的（用户要求先只修这五个问题）
+
+1. **增量热切换端点**：把「关 tun + 整条重连」换成「只换 WARP 端点，tun 不动」。
+   这是电脑版秒级恢复的核心，也是 30–70s 重连耗时的唯一解。改动面大（要动
+   `WarpVpnService` 的 tun 生命周期），必须单独一轮 + 真机验证。
+2. **`restartPsiphon` 等价能力**：underlay 正常时只重启出口层，不碰 tun。
+3. **`probeFailLimit` 是否该按会话类型分**：现在是全局 5，Psiphon 出口
+   （tunnel-core 自己不重试那条 packet tunnel 通道）也许该更快触发。
+4. **awg 单端点「数据面不通」的加速**：45s 预算 × 29 候选是慢的直接原因。
+   可以考虑「连续 N 个端点同样错因就提前跳出」，但要防止误杀慢网。
+
+**排查手法**：下次再看到「刷新/测延迟只出 masque」，先 `grep "刚失败过"` 日志，
+确认是不是 5 分钟窗口；再数 `握手成功但数据面不通` 出现过几次 —— 超过 5 次
+基本就是吃满预算了。
+

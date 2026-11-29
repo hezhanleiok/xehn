@@ -406,7 +406,10 @@ object EngineBridge {
         // 实测速度记忆在 Kotlin 侧（见 NodeSpeedStore）：引擎那份节点 JSON 里没有
         // 这个字段，读的时候按 id 贴上去 —— 排序与界面看到的是同一份数据。
         val speeds = NodeSpeedStore.snapshot(context)
-        val probes = NodeProbeStore.snapshot(context)
+        // 探测结果按**当前模式**读：WARP 与订阅是两条不同链路，同一节点的吞吐
+        // 差一个数量级，混读会让列表显示另一条链路的速度（见 NodeProbeStore.keyOf）。
+        val subMode = runCatching { SettingsStore.load(context).isSubscription }.getOrDefault(false)
+        val probes = NodeProbeStore.snapshot(context, subMode)
         buildList {
             for (i in 0 until arr.length()) {
                 val n = arr.optJSONObject(i) ?: continue
@@ -704,9 +707,10 @@ object EngineBridge {
      */
     fun testOpenVpnNodes(context: Context, ids: List<String>): List<NodeProbeResult> {
         if (ids.isEmpty()) return emptyList()
+        // 订阅模式下握手测速也经订阅节点前置，与用户随后连接走的链路一致。
+        // 提到函数级：下面写探测结果时要用它决定存到哪条链路的键下。
+        val subMode = runCatching { SettingsStore.load(context).isSubscription }.getOrDefault(false)
         val raw = try {
-            // 订阅模式下握手测速也经订阅节点前置，与用户随后连接走的链路一致。
-            val subMode = runCatching { SettingsStore.load(context).isSubscription }.getOrDefault(false)
             engineOrCreate(context).testOpenVPNNodes(ids.joinToString(","), subMode)
         } catch (t: Throwable) {
             note("[ui] 握手测速调用失败：${t.message}")
@@ -741,6 +745,7 @@ object EngineBridge {
         val now = System.currentTimeMillis()
         NodeProbeStore.rememberAll(
             context,
+            subMode,
             out.map { it.id to NodeProbeStore.Probe(it.ms, it.ok, it.bps, now) },
         )
         val ok = out.count { it.ok }

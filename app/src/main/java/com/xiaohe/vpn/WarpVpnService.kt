@@ -1269,7 +1269,10 @@ class WarpVpnService : VpnService() {
         // 「刚测出握手失败」的节点不进候选：它们的 TCP 端口是开的（所以列表里看着
         // 有延迟），但 OpenVPN 控制通道根本不应答 —— 用户点它等于白等二十秒。
         // 只跳过 30 分钟内的失败，见 NodeProbeStore.DEAD_SKIP_MS。
-        val dead = NodeProbeStore.snapshot(this)
+        //
+        // 必须按**当前模式**读（见 NodeProbeStore.keyOf）：WARP 模式下的失败是
+        // 「经 WARP 连不上」，不代表订阅模式经前置也连不上，反之亦然。
+        val dead = NodeProbeStore.snapshot(this, s.isSubscription)
             .filterValues { !it.ok && now - it.at < NodeProbeStore.DEAD_SKIP_MS }
             .keys
         fun usable(n: VpnGateNode) = n.id !in dead

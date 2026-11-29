@@ -211,6 +211,17 @@ func (b *warpBackend) VPNGateNodeConfig(id string) string {
 // subscriptionCarrierConfig 一致。用户已经明确要求过三次「订阅模式只能走订阅
 // 节点」，这里不能再偷偷走 WARP。
 func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, report func(string)) (int, error) {
+	// 清掉上一轮留下的外层状态（outer / masqueNest / metaAddr）。
+	//
+	// 真机 2026-11-29 日志（161513）：连续跑「赛风地区测延迟 → VPN Gate 刷新 →
+	// 节点测速」三条路径后，awg 变成「握手成功、数据面不通」，18 次尝试里 16 次
+	// 是这个错（89%），每条路径都要白烧 30–70 秒预算才回落 masque。而单独跑其中
+	// 任何一条时同样的端点却正常 —— 差别就是这一层残留：这些指针指向上一条已经
+	// 关闭的会话，新的 UDP 被塞进去就发不出来。
+	//
+	// 以前只有 connectPsiphon 清（见那边的注释），刷新/测速两条路没清。
+	warp.ResetTransient()
+
 	b.mu.Lock()
 	handshake := b.handshake
 	accountJSON := b.accountJSON
@@ -629,6 +640,9 @@ func (b *warpBackend) TestOpenVPNNodes(
 	if len(ids) == 0 {
 		return nil, errors.New("没有要测试的节点")
 	}
+	// 见 RefreshVPNGateNodes 开头的说明：这条路径同样要清外层残留，
+	// 否则 awg 会成片「握手成功、数据面不通」，每个节点都白等到超时。
+	warp.ResetTransient()
 	cfgByID := make(map[string]string, len(ids))
 	order := make([]string, 0, len(ids))
 	for _, id := range ids {
@@ -1357,6 +1371,9 @@ func (b *warpBackend) ProbePsiphonRegions(
 	if cfg == "" || len(regions) == 0 {
 		return out
 	}
+	// 见 RefreshVPNGateNodes 开头的说明：这条路径同样要清外层残留。
+	// 地区测延迟是「连着跑 24 个地区」的长任务，残留会让整批上游都判成数据面不通。
+	warp.ResetTransient()
 	b.probingRegions.Store(true)
 	defer b.probingRegions.Store(false)
 

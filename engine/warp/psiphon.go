@@ -695,7 +695,35 @@ func buildPsiphonConfigWithMode(
 	}
 
 	if preferFastProtocols && upstream != "" {
-		// 流量已经在 WARP 上游里，不需要 MEEK CDN 轮询降速；优先高速 OSSH 族协议。
+		// 流量已经在 WARP 上游里，不需要 MEEK CDN 轮询降速；优先高速直连 OSSH 族。
+		//
+		// **必须同时 DisableTactics，否则这份收紧会被 tactics 覆盖掉。**
+		//
+		// 2026-11-29 真机（0.2.87，日志 161513）铁证：WARP 前置 + 赛风选日本，
+		// 连上约 10 秒后整条隧道静默 → 探测连续失败 → 出口不可达 → 自动重连，
+		// 反复。日志里用的协议是：
+		//
+		//	[tunnel] Psiphon[ActiveTunnel] {"protocol":"FRONTED-MEEK-OSSH","region":"JP"}
+		//
+		// 而同一次会话里能把 4 MB 跑完的新加坡用的是 SSH：
+		//
+		//	[tunnel] Psiphon[ActiveTunnel] {"protocol":"SSH"}
+		//	[tunnel] Psiphon[TotalBytesTransferred] {"received":4129167,...}
+		//
+		// 为什么会挑到 MEEK —— 看 tunnel-core 的实现：
+		//
+		//	controller.go:  p := controller.config.GetParameters().Get()
+		//	                limitTunnelProtocols: p.TunnelProtocols(parameters.LimitTunnelProtocols)
+		//	parameters.go:  p.snapshot.getValue(name, &value)   // 读的是 tactics 合并后的快照
+		//
+		// 也就是说**配置里写的 LimitTunnelProtocols 只在 tactics 没下发时有效**。
+		// tactics 一下发（LimitTunnelProtocolsProbability 默认 1.0），我们收窄
+		// 到三条直连协议的意图就被整个替换回 client.config 的 8 条（含 4 条 MEEK）。
+		// 日志里那条 initialLimitTunnelProtocols=[INPROXY-WEBRTC-*] 就是 tactics 在生效。
+		//
+		// 单测 TestConnectPathExcludesMeekProtocols 之所以是绿的，正是因为它不跑
+		// tactics —— 只有真机才会暴露。所以这行 DisableTactics 不是可选项。
+		cfg["DisableTactics"] = true
 		cfg["LimitTunnelProtocols"] = []string{"OSSH", "TLS-OSSH", "SHADOWSOCKS-OSSH"}
 	}
 
