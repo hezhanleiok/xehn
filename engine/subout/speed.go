@@ -48,7 +48,19 @@ type RankResult struct {
 // 只用 speed.cloudflare.com 不够：实测（2026-11-13）延迟都通的节点在那个地址上
 // 全部下不动（TLS 被拦或限速），于是所有节点都被判 0。多源回退能让
 // 「至少有一个源能出数据」的节点正常排上名次。
+//
+// **proof.ovh.net 必须排第一**（2026-11-29 真机实测）。同一条订阅、同一个节点：
+//
+//	cachefly.cachefly.net/10mb.test      HTTP 200，读到 0 字节（连上就没数据）
+//	speedtest.tele2.net/10MB.zip         超时
+//	speed.cloudflare.com/__down          EOF（TLS 就被断）
+//	proof.ovh.net/files/10Mb.dat         正常，单流 3.4 MB/s
+//
+// 三个旧源全灭时 `downloadBps` 返回 0，而 0 在排序里等于「这个节点不能用」——
+// 于是「按带宽挑前置」拿到的是全零，出口被钉在延迟第一的那个节点上，
+// 用户看到的就是「订阅 + 出口只有几兆」。
 var speedURLs = []string{
+	"https://proof.ovh.net/files/10Mb.dat",
 	"http://cachefly.cachefly.net/10mb.test",
 	"http://speedtest.tele2.net/10MB.zip",
 	"https://speed.cloudflare.com/__down?bytes=20000000",
@@ -438,13 +450,20 @@ func downloadBps(cli *http.Client) int64 {
 
 // downloadBpsExact 用多条并发流测带宽，专供「挑出口前置」这种关键决策。
 //
-// 为什么必须多流：单条 TCP 的吞吐上限是 min(接收窗口, 拥塞窗口)/RTT。这条链路
-// RTT 约 250ms、内核接收窗口 8 MB 量级，理论上限 ≈ 256 Mbps，而慢启动还要几秒
-// 才爬到那个窗口。真机上「单流 236 KB/s、同一节点多流 300+ Mbps」就是这么来的
-// —— 单流量到的是窗口，不是链路。开 4 条流各有各的窗口，累加才接近真实可用带宽。
+// 为什么必须多流（2026-11-29 真机实测，同一条订阅、同一个节点）：
 //
-// 代价：每个节点约 1.9s（0.35s 预热 + 1.5s 计时）。所以只给
-// PickByBandwidth（4 个候选、后台跑）用，界面上的「测延迟」列表仍走快速模式。
+//	1 流   3.4 MB/s  ( 27.8 Mbps)
+//	2 流   6.8 MB/s  ( 55.5 Mbps)
+//	4 流  13.6 MB/s  (111.1 Mbps)
+//	8 流  27.1 MB/s  (221.9 Mbps)
+//
+// 完美线性 —— 单条 TCP 的吞吐被「窗口/RTT」钉死（这条链路 RTT 约 250ms），
+// 量到的是窗口不是链路。旧代码用单流，真机日志里 20 个节点「最快的」只有
+// 236 KB/s，而同一批节点单独用订阅模式能跑 300+ 兆，差近千倍。拿这种数据
+// 挑前置等于随机挑 —— 出口于是被钉在一个单流几百 KB/s 的节点上。
+//
+// 代价：每个节点约 3.5s（0.5s 预热 + 3s 计时）。只给 PickByBandwidth
+// （后台、6 个候选）用，界面上的「测延迟」列表仍走快速模式。
 func downloadBpsExact(cli *http.Client, streams int) int64 {
 	for _, u := range speedURLs {
 		if bps := downloadBpsMultiOne(cli, u, streams); bps > 0 {
@@ -455,13 +474,21 @@ func downloadBpsExact(cli *http.Client, streams int) int64 {
 }
 
 // downloadBpsMultiOne 同时开 streams 条流下同一个地址，返回累加带宽。
+//
+// 计时口径：**用各条流自己的实际耗时，取最长的那个当分母**。
+// 不能固定除以窗口长度 —— 10 MB 的测速文件在 200 Mbps 上 0.4 秒就读完了，
+// 除以 3 秒会把快节点算成慢节点（这正是「快慢都测成一样」的另一个来源）。
 func downloadBpsMultiOne(cli *http.Client, u string, streams int) int64 {
 	if streams < 1 {
 		streams = 1
 	}
-	const warm = 350 * time.Millisecond
-	const window = 1500 * time.Millisecond
-	counts := make([]int64, streams)
+	const warm = 500 * time.Millisecond
+	const window = 3 * time.Second
+	type result struct {
+		n int64
+		el time.Duration
+	}
+	results := make([]result, streams)
 	var wg sync.WaitGroup
 	for i := 0; i < streams; i++ {
 		wg.Add(1)
@@ -475,16 +502,38 @@ func downloadBpsMultiOne(cli *http.Client, u string, streams int) int64 {
 			if resp.StatusCode != http.StatusOK {
 				return
 			}
-			buf := make([]byte, 64<<10)
+			buf := make([]byte, 16<<10)
 			// 预热：各条流自己爬自己的慢启动，不计时。
-			warmEnd := time.Now().Add(warm)
+			warmStart := time.Now()
+			warmEnd := warmStart.Add(warm)
+			var warmN int64
+			warmEOF := false
 			for time.Now().Before(warmEnd) {
-				if _, rerr := resp.Body.Read(buf); rerr != nil {
-					return
+				k, rerr := resp.Body.Read(buf)
+				warmN += int64(k)
+				if rerr != nil {
+					warmEOF = true
+					break
 				}
 			}
+			// 预热阶段就读完了：这条流本身已经是全部样本，不能判 0
+			// （否则「快节点」会因为「读得太快」被判成「测不出来」）。
+			if warmEOF {
+				if warmN > 0 {
+					el := time.Since(warmStart)
+					// 极快链路（本地回环、万兆内网）上 128 KB 可能几微秒就读完，
+					// time.Since 落到纳秒精度会给出 0 —— 直接判 0 等于「越快越测不出」。
+					// 给 10ms 地板：结果仍然是「很快」的量级，又不会除零。
+					if el < 10*time.Millisecond {
+						el = 10 * time.Millisecond
+					}
+					results[idx] = result{n: warmN, el: el}
+				}
+				return
+			}
 			// 计时窗口。
-			deadline := time.Now().Add(window)
+			start := time.Now()
+			deadline := start.Add(window)
 			var n int64
 			for time.Now().Before(deadline) {
 				k, rerr := resp.Body.Read(buf)
@@ -493,20 +542,26 @@ func downloadBpsMultiOne(cli *http.Client, u string, streams int) int64 {
 					break
 				}
 			}
-			counts[idx] = n
+			results[idx] = result{n: n, el: time.Since(start)}
 		}(i)
 	}
 	wg.Wait()
 	var total int64
-	for _, n := range counts {
-		total += n
+	var longest time.Duration
+	for _, r := range results {
+		total += r.n
+		if r.el > longest {
+			longest = r.el
+		}
 	}
-	if total <= 0 {
+	if total <= 0 || longest <= 0 {
 		return 0
 	}
-	// 所有流共用同一个 1.5s 窗口，所以直接除窗口长度；某条流提前结束只会
-	// 让结果偏低（是下限），不会虚高。
-	return int64(float64(total) / window.Seconds())
+	// 太短的窗口会把一次调度抖动放大成几倍：给 300ms 地板，宁可比实际略低。
+	if longest < 300*time.Millisecond {
+		longest = 300 * time.Millisecond
+	}
+	return int64(float64(total) / longest.Seconds())
 }
 
 // downloadBpsOne 从单个地址读 1.5 秒（不等它下完，慢节点也能出数）。
@@ -549,9 +604,13 @@ func downloadBpsOne(cli *http.Client, u string) int64 {
 			break
 		}
 	}
-	// 预热阶段就读完了：这条流本身就是全部样本。
+	// 预热阶段就读完了：这条流本身就是全部样本（同 downloadBpsMultiOne 的地板处理）。
 	if eof {
-		if el := time.Since(warmStart); el > 0 && warm > 0 {
+		if warm > 0 {
+			el := time.Since(warmStart)
+			if el < 10*time.Millisecond {
+				el = 10 * time.Millisecond
+			}
 			return int64(float64(warm) / el.Seconds())
 		}
 		return 0
@@ -724,7 +783,7 @@ func PickByBandwidth(apiPort, mixedPort int, group string, names []string, maxPr
 		}
 		// 多流精确模式：这里是「选出口前置」，整条出口链路的上限就是这个
 		// 节点的带宽，单流量到的窗口值会把快慢节点排成一样（见 downloadBpsExact）。
-		bps := downloadBpsExact(proxyCl, 4)
+		bps := downloadBpsExact(proxyCl, 8)
 		if bps <= 0 {
 			// 一个字节都下不来：这条链路做前置必然带不动出口，直接淘汰。
 			continue

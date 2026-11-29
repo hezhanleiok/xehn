@@ -2,9 +2,11 @@ package warp
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/amnezia-vpn/amneziawg-go/conn"
@@ -39,7 +41,8 @@ func (b *deviceBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		return nil, 0, err
 	}
 	c := pc.(*net.UDPConn)
-	tuneUDPBuffers(c)
+	rcvKB, sndKB := tuneUDPBuffers(c)
+	bindDiag.Store(fmt.Sprintf("隧道 UDP socket 缓冲 rcv=%dKB snd=%dKB", rcvKB, sndKB))
 	b.conn = c
 	actual := uint16(c.LocalAddr().(*net.UDPAddr).Port)
 	return []conn.ReceiveFunc{b.receive}, actual, nil
@@ -54,19 +57,41 @@ func (b *deviceBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 // 缓冲设大以后同一段突发能先存住再慢慢处理。
 //
 // 拿不到更大值时不报错：非 root 最多只能到 net.core.rmem_max，按系统上限跑即可。
-func tuneUDPBuffers(c *net.UDPConn) {
+func tuneUDPBuffers(c *net.UDPConn) (rcvKB, sndKB int) {
 	const want = 8 << 20
-	for _, sz := range []int{want, 4 << 20, 1 << 20} {
+	for _, sz := range []int{want, 4 << 20, 1 << 20, 512 << 10, 256 << 10} {
 		if err := c.SetReadBuffer(sz); err == nil {
+			rcvKB = sz / 1024
 			break
 		}
 	}
 	// 发送侧不需要那么大（上行突发小得多），但 4 MB 足够吸收积压。
-	for _, sz := range []int{4 << 20, 1 << 20} {
+	//
+	// 多给两档小值（512K / 256K）：Android 的 net.core.wmem_max 常常只有
+	// 1 MB 上下，原来只试 4M/1M，两个都失败就一个字节都没设上 —— 而
+	// UDP 发送缓冲太小正是「上行被压在几兆」的典型原因（100 Mbps × 250ms
+	// RTT 要在途 3 MB）。设不上时 rcvKB/sndKB 会是 0，日志里能直接看出来。
+	for _, sz := range []int{4 << 20, 1 << 20, 512 << 10, 256 << 10} {
 		if err := c.SetWriteBuffer(sz); err == nil {
+			sndKB = sz / 1024
 			break
 		}
 	}
+	return rcvKB, sndKB
+}
+
+// bindDiag 记录最近一次隧道 UDP socket 的实际缓冲（KB）。
+//
+// 它只服务排查：真机上「下行 700 兆、上行几兆」如果伴随 snd 很小，
+// 就说明发送缓冲没设上，而不是加密或 netstack 慢。
+var bindDiag atomic.Value // string
+
+// BindDiagNote 返回最近一次隧道 UDP socket 的缓冲摘要（没有就是空串）。
+func BindDiagNote() string {
+	if v, ok := bindDiag.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 func (b *deviceBind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
@@ -116,3 +141,4 @@ func (e *sourceEndpoint) DstToString() string { return e.dst.String() }
 func (e *sourceEndpoint) DstToBytes() []byte  { b, _ := e.dst.MarshalBinary(); return b }
 func (e *sourceEndpoint) DstIP() netip.Addr   { return e.dst.Addr() }
 func (e *sourceEndpoint) SrcIP() netip.Addr   { return netip.Addr{} }
+
