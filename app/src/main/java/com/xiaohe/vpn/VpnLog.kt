@@ -34,6 +34,15 @@ object VpnLog {
     private const val TRIM_KEEP_BYTES = 256L * 1024L
     private const val TRIM_CHECK_EVERY = 200
 
+    /** logcat 镜像用的 tag；抓日志：`adb logcat -s XEHN:I`。 */
+    private const val LOGCAT_TAG = "XEHN"
+
+    /**
+     * logcat 单条消息有长度上限（约 4 KB），超了会被静默截断。
+     * 我们的日志单行一般几十字节，只有崩溃堆栈会超，那种按块切开。
+     */
+    private const val LOG_CHUNK = 3000
+
     private val lock = Any()
     private var writer: BufferedWriter? = null
     private var cachedFile: File? = null
@@ -52,6 +61,11 @@ object VpnLog {
 
     /** 追加一行并立刻 flush。线程安全（Go 的多个 goroutine 会同时写）。 */
     fun append(ctx: Context, line: String) {
+        // 先镜像到 logcat：这台机器上 adb 读不到应用私有目录
+        // （设备无 root、release 包不是 debuggable，`run-as` 直接拒绝），
+        // logcat 是**唯一**能让调试者直接抓取日志的通道。
+        // 放在写文件之前：即使后面文件 IO 失败，logcat 里也已经有了。
+        mirrorToLogcat(line)
         synchronized(lock) {
             try {
                 if (++writesSinceCheck >= TRIM_CHECK_EVERY) {
@@ -66,6 +80,34 @@ object VpnLog {
                 // 写日志失败不能影响连接本身；关掉句柄等下次重开。
                 closeLocked()
             }
+        }
+    }
+
+    /**
+     * 把一行日志同时写进 logcat（`adb logcat -s XEHN:I` 就能抓到）。
+     *
+     * 为什么需要：设备没有 root、release 包不是 debuggable，`run-as` 报
+     * "package not debuggable"，`/data/data/<pkg>/files/logs/vpn.log` 读不到 ——
+     * 而用户每次都要手工点「分享日志」再把文件导出来，来回一轮就是几分钟。
+     * 镜像到 logcat 之后调试者可以直接 `adb logcat` 落盘、按时间对齐。
+     *
+     * 边界：logcat 只是**旁路**，文件仍然是权威来源（行序、全量都在那里）。
+     * 这里任何失败都吞掉，绝不能因为打日志把连接带崩。
+     */
+    private fun mirrorToLogcat(line: String) {
+        try {
+            if (line.length <= LOG_CHUNK) {
+                android.util.Log.i(LOGCAT_TAG, line)
+            } else {
+                // 超长按块切：logcat 单条上限约 4 KB，超了会被截断而不是报错。
+                var i = 0
+                while (i < line.length) {
+                    val end = (i + LOG_CHUNK).coerceAtMost(line.length)
+                    android.util.Log.i(LOGCAT_TAG, line.substring(i, end))
+                    i = end
+                }
+            }
+        } catch (_: Throwable) {
         }
     }
 

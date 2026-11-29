@@ -3,6 +3,7 @@ package openvpn
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -64,10 +65,14 @@ func (m *PacketMux) Run() {
 				return
 			}
 		}
-		if err != nil {
-			m.closeWithReadError(err)
-			return
-		}
+	if err != nil {
+		// 把「是谁先动手」留在错误里。PacketMux 只有物理读协程会走这条路径
+		// （closeWithReadError），它决定了 closeErr 的值 —— 后续任何 write()
+		// 都会原样返回这个 err。不标出来，日志里只看到 EOF，会被误读成
+		// 「我们写不出去」，排查方向直接跑偏到 SOCKS 出口质量上。
+		m.closeWithReadError(fmt.Errorf("物理读侧先失败（io.ReadPacket）: %w", err))
+		return
+	}
 	}
 }
 

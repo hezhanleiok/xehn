@@ -387,14 +387,24 @@ type openvpnExit struct {
 	// 零值 = 不做替换（测速用的 netstack 路径就是这样）。
 	natTo netip.Addr
 
-	// txBytes / rxBytes 按**对外口径**命名：tx = 手机上传，rx = 手机下载。
-	// 累加点也严格按这个口径写（见 startPump：从 tun 读出加 tx，写进 tun 加 rx），
-	// counters() 直接按字段顺序返回，**不需要任何对调**。
+	// txBytes / rxBytes 按**物理读写方向**命名，与对外口径（tx=上传、rx=下载）
+	// **正好相反**，所以 counters() 出口处必须对调：
 	//
-	// 这里曾经写反过（注释写成「txBytes = 写进 tun」），于是有人以为 counters()
-	// 该对调 —— 一改就把首页上下行报反。约定只有一条：tx=上传、rx=下载。
-	txBytes atomic.Uint64 // 从 tun 读出 = 手机上传（发往节点）
-	rxBytes atomic.Uint64 // 写进 tun = 手机下载（从节点收下）
+	//	txBytes += 写进 tun 的包 → 节点发给手机 = 手机**下载**
+	//	rxBytes += 从 tun 读出的包 → 手机发给节点 = 手机**上传**
+	//
+	// 名字为什么这么反：历史遗留。这一对字段最初只给 statLine 用，那里关心的是
+	// 「数据面搬了多少」，命名跟着 syscall 视图走（syscall.NetlinkRIB 的
+	// TunTap{Read,Write} 字段同样是「从 tun 读 / 往 tun 写」）。对外接口是后来
+	// 才接上 Session.Counters 的，交接处就漏了对调。
+	//
+	// 2026-11-30 真机日志把这个 bug 钉死了：「已存活 3m25s，上行 10396840 B，
+	// 下行 1517181 B」——只是浏览网页，上行不可能比下行大 6.8 倍。
+	// 修之前 0.2.90 的用例是靠「把字段注释写成自己期望的方向」通过的
+	// （同义反复：用它自己的假设去验证它自己），所以一直绿着漏着。
+	// 现在的用例改为按真实语义给字段赋值：txBytes 代表下载、rxBytes 代表上传。
+	txBytes atomic.Uint64 // 写进 tun = 手机下载（从节点收下）
+	rxBytes atomic.Uint64 // 从 tun 读出 = 手机上传（发往节点）
 
 	// failReason 记录**泵为什么退出**。空 = 还活着。
 	//
@@ -403,6 +413,12 @@ type openvpnExit struct {
 	// 现在把原因留在会话上，由健康守护读出来写日志并触发重连。
 	failMu     sync.Mutex
 	failReason string
+
+	// startedAt 是这条数据面开始搬包的时刻，只用于给失败原因补上
+	// 「活了多久」。真机日志里「连上就用一会儿断」到底是 3 秒还是 3 分钟，
+	// 光看日志行时间戳只能靠人算，而这两者的根因完全不同：
+	// 秒级多是握手/认证被拒或前置节点立刻掐流，分钟级才是链路被中途掐。
+	startedAt time.Time
 }
 
 // setFail 记下泵的退出原因（只记第一次：几条泵会先后退出，第一条才是根因）。
@@ -429,14 +445,17 @@ func (e *openvpnExit) FailureReason() string {
 
 // counters 返回 (tx, rx) = (手机上传, 手机下载)，与 Session.Counters 口径一致。
 //
-// 字段本身就是按这个口径命名的（txBytes = 从 tun 读出 = 上传，rxBytes = 写进
-// tun = 下载），所以这里**不需要对调**，按字段顺序返回即可。
+// **必须对调**：txBytes 累加的是「写进 tun」＝手机下载，rxBytes 累加的是
+// 「从 tun 读出」＝手机上传。字段名跟着 syscall 视图走（从 tun 读 / 往 tun 写），
+// 与对外口径正好相反，交接处漏了这一次对调。
 //
-// 这段历史必须记住，免得下次又「顺手对调」把它改错：字段注释曾经写反
-// （写成「txBytes = 写进 tun」），看上去与 counters 的返回顺序矛盾，很容易
-// 让人以为要对调。真正的约定只有一条 —— 外部看到 tx=上传、rx=下载。
+// 这段历史必须记住，否则会反复改错：0.2.90 曾经把字段注释改成「txBytes = 从 tun
+// 读出」，让**注释和代码自洽** —— 但代码本身就是错的，注释一改，那个用自己假设
+// 验证自己的用例就绿了，bug 原样留在真机上。
+//
+// 真正的判据只有真机数据：浏览网页时下行必须远大于上行。
 func (e *openvpnExit) counters() (tx, rx uint64) {
-	return e.txBytes.Load(), e.rxBytes.Load()
+	return e.rxBytes.Load(), e.txBytes.Load()
 }
 
 func (e *openvpnExit) close() {
@@ -487,6 +506,31 @@ func (e *openvpnExit) statLine() string {
 	return fmt.Sprintf("本机发包 %d B，节点回包 %d B", up, down)
 }
 
+// diagLine 给出这条数据面的现场摘要：活了多久、搬了多少字节、多久没收到包。
+//
+// 为什么必须带：真机日志里所有失败路径原来只写一个错误值（EOF / ErrClosed），
+// 而「连上就用一会儿断」在不同的存活时长下根因完全不同，只靠日志行的时间戳
+// 让人自己相减，排查时几乎必然走弯路（这个 EOF 已经被误读成「写不出去」过）。
+//
+// 任何一项取不到都退化成占位符，绝不返回空串、也不因为 nil 指针 panic：
+// 这条路径本身就在故障处理里，诊断代码自己再崩就什么证据都没了。
+func (e *openvpnExit) diagLine() string {
+	if e == nil {
+		return "无诊断信息"
+	}
+	alive := "未知"
+	if !e.startedAt.IsZero() {
+		alive = time.Since(e.startedAt).Truncate(time.Second).String()
+	}
+	up, down := e.counters()
+	silent := "未知"
+	if e.client != nil {
+		silent = e.client.SinceReceive().Truncate(time.Second).String()
+	}
+	return fmt.Sprintf("已存活 %s，上行 %d B，下行 %d B，距上次收到包 %s",
+		alive, up, down, silent)
+}
+
 // startPump 在 tun fd 与 OpenVPN 客户端之间双向搬运 IP 包。
 //
 // ctx 用**会话级**的 background context，不能用这次 Connect 的 ctx：Connect
@@ -494,6 +538,9 @@ func (e *openvpnExit) statLine() string {
 func (e *openvpnExit) startPump(ctx context.Context) {
 	pumpCtx, cancel := context.WithCancel(ctx)
 	e.cancel = cancel
+	if e.startedAt.IsZero() {
+		e.startedAt = time.Now()
+	}
 	// 4 条：上行、下行、保活 ping、对端静默看门狗。
 	// detach（隧道内验证的临时泵）只跑 3 条：它活在一个 8s 预算里，由验证
 	// 自己超时收尾，不需要第二条判死线；而且它的 close 会把 client 留着交给
@@ -525,12 +572,20 @@ func (e *openvpnExit) startPump(ctx context.Context) {
 				if werr := e.client.WriteIPPacket(pumpCtx, pkt); werr != nil {
 					// **措辞要点**：PacketMux.write 一开头就 `currentError()`，
 					// 命中时返回的是**已经存下来的 closeErr** —— 而 closeErr 只能由
-					// 唯一的物理读者 Run() 在 io.ReadFull 失败时写入。
+					// 唯一的物理读者 Run() 在 io.ReadFull 失败时写入（mux.go 的
+					// Run 已把来源标成「物理读侧先失败」）。
 					// 所以在这个位置看到 EOF / ErrClosed，绝大多数情况是
 					// **读侧先死**（对端或本机 mihomo 关掉了这条 TCP 流），
 					// 而不是「我们写不出去」。写「上行写进节点失败」会把人往
 					// SOCKS 出口/订阅节点质量上引，方向就错了。
-					e.setFail("与节点的连接已被对端关闭（读侧先出错，mux 已停：%v）", werr)
+					//
+					// 附上三项现场数据：活了多久 / 搬了多少字节 / 多久没收到包。
+					// 这三项一次就能把根因分开：
+					//   - 活了 2 秒、几乎零字节 → 认证/会话冲突，节点立刻关旧会话
+					//   - 活了 30 秒、上行远大于下行 → 前置节点单向掐流
+					//   - 活了很久、刚静默 60 秒 → 链路空闲被中间设备回收
+					e.setFail("与节点的连接已被对端关闭（读侧先出错，mux 已停：%v；%s）",
+						werr, e.diagLine())
 					return
 				}
 			}
@@ -555,7 +610,8 @@ func (e *openvpnExit) startPump(ctx context.Context) {
 			if err != nil {
 				// **这里就是「用一会儿就断网、日志静止」的落点**：对端被掐时
 				// mux 返回错误（或永久阻塞，由下面的静默看门狗兜住）。
-				e.setFail("从节点读包失败（%v）", err)
+				// 同样带上现场数据，和上行那条路径的口径保持一致。
+				e.setFail("从节点读包失败（%v；%s）", err, e.diagLine())
 				return
 			}
 			// 节点发回来的目的地址是它下发的那个 → 换回 tun 上的本机地址，
