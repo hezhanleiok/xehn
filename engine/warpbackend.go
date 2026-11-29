@@ -346,7 +346,6 @@ func (b *warpBackend) PrepareAccounts(ctx context.Context, proto string, report 
 //
 // ids 是 VPN Gate 节点 ID（按尝试顺序）；配置原文由引擎自己从节点缓存里取，
 // 不需要经过 Kotlin（一份 .ovpn 约 13 KB，来回搬没有意义）。
-
 func (b *warpBackend) SetOpenVPNExit(enabled bool, ids []string, label, country string) {
 	b.mu.Lock()
 	// enabled 记的是「用户要 OpenVPN 出口」这件事，ids 记的是「眼下有几份能用的
@@ -360,6 +359,45 @@ func (b *warpBackend) SetOpenVPNExit(enabled bool, ids []string, label, country 
 		b.openvpnIDs, b.openvpnLabel, b.openvpnCountry = nil, "", ""
 	}
 	b.mu.Unlock()
+}
+
+// isCurrentEgress 判断某个 OpenVPN 节点 ID 是不是「当前正在用的出口」。
+//
+// 用途只有一个：**取证**。OpenVPN 服务端通常只保留同证书的一条会话，用同一份
+// 证书再握手一次会把手上那条踢掉（表现：用一会儿突然 EOF，重连又能连上）。
+// 后台测速恰好会对候选节点做真实握手 —— 如果测到当前出口自己，就会自伤。
+//
+// 为什么现在只记日志不改行为：真机日志里每次断开前都有探测活动，但那些探测
+// 走的是 `订阅出口[前置节点]`，一个字节都不经过 OpenVPN 出口，和出口无关。
+// 只有真的二次登录才能解释 EOF，而这一点还没有现场证据。按「先取证再动手」
+// 的约定，先把事实变成可观测的日志，确认之后再决定要不要跳过（用户要求）。
+//
+// 判定口径：openvpnIDs 是「本次连接可尝试的候选，按顺序」，第一个即当前出口
+// （真机日志：候选 1 个 + 出口标签 4/4 次一致）。配置 ID 与节点名不同，
+// 这里两种都比一次，宁可多报一行日志，也不要漏掉。
+func (b *warpBackend) isCurrentEgress(id string) bool {
+	if id == "" {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.openvpnWanted || len(b.openvpnIDs) == 0 {
+		return false
+	}
+	// 第一个就是当前在用的那个（见函数注释的口径说明）。
+	if b.openvpnIDs[0] == id {
+		return true
+	}
+	// 也容忍按名字匹配：调用方可能传节点名而不是配置 ID。
+	if b.openvpnLabel != "" && b.openvpnLabel == id {
+		return true
+	}
+	for _, want := range b.openvpnIDs {
+		if want == id {
+			return true
+		}
+	}
+	return false
 }
 
 // SetOpenVPNTunProvider 装上「用服务器下发参数建系统 VPN」的回调。
@@ -746,10 +784,29 @@ dispatch:
 			var bps int64
 			var stage string
 			var perr error
+			// **是否在测「当前正在用的那个出口节点」**（2026-11-30）。
+			//
+			// 为什么必须记：OpenVPN 服务端通常只保留同证书的一条会话，第二次
+			// 握手会把手上的那条踢掉 —— 表现就是「用一会儿突然 EOF，重连后又
+			// 能连上」。真机日志里每次断开前都有探测/测速活动，需要能区分
+			// 「只是探测（走前置节点，与出口无关）」和「真的二次登录了同一个节点」。
+			//
+			// 这里只**记录**，不改变行为：先取证，确认是不是这条路径再决定
+			// 要不要跳过（用户明确要求「先别改，等验证完再说」）。
+			if b.isCurrentEgress(id) {
+				report(fmt.Sprintf(
+					"[测速] 注意：正在测的节点「%s」就是当前 OpenVPN 出口 —— "+
+						"这一步会用同一份证书再握手一次，可能踢掉正在用的会话", id))
+			}
 			if frontSocks != "" {
 				d, bps, stage, perr = warp.ProbeOpenVPNSpeedViaSOCKS(ctx, frontSocks, cfg, probeTimeout, 12*time.Second)
 			} else {
 				d, bps, stage, perr = warp.ProbeOpenVPNSpeed(ctx, under, cfg, probeTimeout, 12*time.Second)
+			}
+			if b.isCurrentEgress(id) {
+				report(fmt.Sprintf(
+					"[测速] 上面这个节点是当前出口：测速结束（%v，%d B/s），"+
+						"若随后出现 EOF 应与这次重复登录有关", perr, bps))
 			}
 			p := OpenVPNProbe{ID: id, MS: d.Milliseconds(), Bps: bps, OK: perr == nil}
 			if perr == nil && bps <= 0 {
