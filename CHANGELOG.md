@@ -5,6 +5,110 @@
 
 ---
 
+## 0.2.87
+
+0.2.86(89) 真机日志（2026-11-29 12:33）里用户一次提交的六个问题 + 两个附加要求。
+完整根因与日志证据见 [`docs/release-0.2.87.md`](docs/release-0.2.87.md)。
+
+前五条是同一个根因的两个侧面，后两条各自独立。
+
+### masque 被永久钉在第一顺位（问题 1-5 共同根因）
+
+日志第 2298 行：`[probe] 上游协议：上次 masque 成功，本轮先试它`。
+
+`lastGoodUnderlay` 只有一条记忆：谁最后建成就永远先试谁。一次「awg 被封、
+masque 通了」之后 masque 就锁死第一位，wg/awg 再没机会上。同一韩国节点：
+
+| 场景 | 实测 |
+|---|---|
+| 订阅模式 | `≈19059 KB/s` |
+| WARP 模式（masque 前置） | `≈90 KB/s` |
+
+**212 倍**。masque / masque-h2 是用户态 HTTP/3，wg / awg 是内核态 WireGuard，
+两者定位不对等 —— masque 是逃生通道，不是常规传输。
+
+→ 换成「双记录 + 排序」：`lastGoodUnderlay`（提示）+ `lastFastProtoFail`
+（快协议失败时刻，5 分钟窗口）。快协议默认优先，masque 只在「用户点名」
+或「快协议刚失败过」时抢首位。四种场景的实测输出：
+
+```
+masque 成功过但快协议未失败 → [awg wg masque masque-h2]   ← 修复前是 [masque …]
+快协议刚失败过              → [masque awg wg masque-h2]
+用户选 masque               → [masque awg wg masque-h2]
+无记忆                      → [awg wg masque masque-h2]
+```
+
+### 单流测速把 39 Mbps 判成 2 Mbps（问题 2、5、6）
+
+日志第 2207-2215 行：
+
+```
+[tunnel] 当前 awg 上游单流 ≈164 KB/s（偏慢），自动对比 masque 提速…
+[tunnel] masque 单流 ≈247 KB/s（快于 awg ≈164 KB/s），切换为当前上游
+```
+
+而同一 awg 上游的多流实测是 `≈4877 KB/s`。**同一条链路差 30 倍**。
+
+链路 RTT ≈ 250 ms，1 秒窗口只够 4 个往返，单流量到的是
+`min(接收窗口, 拥塞窗口) / RTT`，不是带宽：
+
+```
+50 × 1460 B / 250 ms ≈ 292 KB/s
+```
+
+于是「单流 164 KB/s 偏慢」→ 切到 masque（247 KB/s 看着更快），
+**实际把 39 Mbps 换成了 2 Mbps**。
+
+→ `measureUnderlaySingleBps` 整个删除，四处调用点改 `measureUnderlayBps(4 流, 8s)`。
+加源码级测试禁止生产代码再出现单流带宽探测。
+
+### 出口就绪后还在后台测速换前置（问题 3、4）
+
+日志第 2006 行，出口**已连上之后**：
+
+```
+[subout] 出口前置：后台实测后换成「JP-trojan」（单流 ≈39176 KB/s），原来是「KR-trojan」
+[app] 正常退出（服务停止，OpenVPN establish 1 次）
+```
+
+后台复核（6 候选 × 8 流）在会话 connected 后才启动：既让「连上很慢」，
+测速流又与出口载体抢同一条前置，测完还把 select 组切走，而载体长连接仍挂在
+旧前置上。代码里原本就写着「出口模式下 rankSubExit 是不跑的」，是它自己没遵守。
+
+→ 启动条件加 `egress == ""`。出口模式仍会选前置，只是走出口启动**之前**那条同步路径。
+
+### 点按钮没反应：长任务锁永不释放（附加要求 A）
+
+`TryLock()` + `defer Unlock()`，解锁依赖 goroutine 走到 defer；而长任务内部有
+`net.LookupIP` / DNS / 底层 socket 等不响应 ctx 的阻塞调用，一旦卡住锁就永久持有，
+之后每次点刷新/测延迟都返回「已有任务在进行」。只能重启 App。
+
+→ 换 **channel 令牌 + 代数校验**，三条归还路径：正常释放、**ctx 取消即刻归还**、
+超 90 秒强制接管。四个调用点统一「先建 ctx 再取令牌」。
+`longTaskStuckAfter` 从 const 改 var，便于测试注入毫秒级阈值。
+
+### 断开后整机断网：tun fd 等 mihomo Shutdown（附加要求 A）
+
+`closeTun(sync=false)` 里 `p.close()` 排在 `stopSubExit()` 之后，而后者会进
+`subout.Stop()` → `executor.Shutdown()`，日志停在 `Mihomo shutting down` 之后
+能拖几十秒。**这期间 tun fd 一直开着、系统 VPN 的 0.0.0.0/0 路由仍然有效，
+所有包塞进没有读者的 tun —— 界面「未连接」但整机上不了网。**
+
+顺序不能简单调换（sing-tun 对着已关闭的 fd 读会刷 `use of closed file`），
+所以加 2 秒看门狗兜底：超时就强制关 fd。正常运行不触发，无日志噪音。
+
+顺带：`onRevoke` 和 `onDestroy` 都会调 `shutdown()`，日志里
+`[app] 正常退出…` 每次成对两遍。加 `shuttingDown` 标志收敛（那是 CrashGuard
+判断上次是否正常结束的唯一依据）。
+
+### mihomo 内核升级评估（附加要求 B）
+
+**v1.19.34 已是最新稳定版，没有可升级的更高版本。** `go list -m -versions` 与
+`git ls-remote --tags` 两条路径互相确认，无更高 tag、无更高 alpha/beta。内嵌的是
+`third_party/mihomo` 源码快照而非模块依赖，没有更高版本就没有升级动作。
+
+---
+
 ## 0.2.86
 
 0.2.85(88) 真机日志（2026-11-29 03:09 / 03:16 / 11:00）里的速度与断流问题。

@@ -166,6 +166,18 @@ class WarpVpnService : VpnService() {
         private const val RECOVER_MAX = 3
 
         /**
+         * 「停内核」最长等多久，超时就强制关 tun fd。
+         *
+         * mihomo 的 Shutdown 要等所有连接的协程收尾。订阅节点多、连接多时实测能
+         * 拖到几十秒（日志停在 `Mihomo shutting down`），而系统 VPN 的 0.0.0.0/0
+         * 路由在 fd 关闭前一直有效 —— 这段时间整机断网，表现就是用户说的
+         * 「显示未连接，但上不了网，只能杀进程」。
+         *
+         * 2 秒足够正常收尾（内核对已断开的连接是立即返回的），只在真的卡住时兜底。
+         */
+        private const val KERNEL_STOP_WATCHDOG_MS = 2_000L
+
+        /**
          * 一次连接最多交多少个候选给引擎。
          *
          * 引擎单轮只试 5 个，但会跳过 10 分钟内失败过的节点，所以给足 24 个才能覆盖
@@ -285,6 +297,16 @@ class WarpVpnService : VpnService() {
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
+     * 收尾是否已经开始。
+     *
+     * [onRevoke] 和 [onDestroy] 在系统撤销授权时**都会**被调用，真机日志里
+     * `[app] 正常退出…` 每次成对出现两遍。重复跑一遍 disconnect/closeTun 本身
+     * 无害（都幂等），但会重复写「正常退出」标记 —— 那是 CrashGuard 判断
+     * 上次是否正常结束的唯一依据，不该被写两次。
+     */
+    private var shuttingDown = false
+
+    /**
      * 关闭系统 tun（幂等）。只有这里关 —— 引擎侧一律不关。
      *
      * [sync] = true：建新 tun 之前调用，必须等旧 fd 真正关掉（否则旧接口还占着
@@ -299,18 +321,45 @@ class WarpVpnService : VpnService() {
             tunFd = -1
             cur
         } ?: return
-        val cleanup = {
+        val stopKernel = {
             engine?.let { e ->
                 runCatching { e.stopSubExit() }
                 // 会话状态也要收回去，否则断开后首页还显示「已连接」。
                 runCatching { e.markSubExitStopped() }
             }
-            runCatching { p.close() }
         }
         if (sync) {
-            cleanup()
+            stopKernel()
+            runCatching { p.close() }
         } else {
-            cleanupScope.launch { cleanup() }
+            cleanupScope.launch {
+                // 顺序仍然是「先停内核、再关 fd」（sing-tun 对着已关闭的 fd 读会刷
+                // 一串 "use of closed file"），但**绝不能让 fd 等停内核等到天荒地老**。
+                //
+                // 真机现场（2026-11-29，用户报「点断开/连接失败后显示未连接，但上
+                // 不了网，只能杀进程」）：mihomo 的 Shutdown 要等上百条订阅节点连接
+                // 收尾，日志停在 `Mihomo shutting down` 之后几十秒都收不完；而
+                // p.close() 排在它后面 —— fd 一直没关，系统 VPN 的 0.0.0.0/0 路由
+                // 还在，包全被塞进这个没有读者的 tun，整机断网。
+                //
+                // 看门狗兜底：超过 KERNEL_STOP_WATCHDOG_MS 还没停完就强制关 fd。
+                // 正常情况（内核几毫秒就放手）它根本不会触发，所以平时没有日志噪音。
+                val watchdog = launch {
+                    delay(KERNEL_STOP_WATCHDOG_MS)
+                    EngineBridge.note(
+                        "[vpn] 停内核超过 ${KERNEL_STOP_WATCHDOG_MS}ms 仍未完成，" +
+                            "强制关闭 tun fd（否则系统 VPN 残留会让整机断网）"
+                    )
+                    // close() 幂等：这里关掉后下面那次就是空操作。
+                    runCatching { p.close() }
+                }
+                try {
+                    stopKernel()
+                } finally {
+                    watchdog.cancel()
+                    runCatching { p.close() }
+                }
+            }
         }
     }
 
@@ -2157,6 +2206,12 @@ class WarpVpnService : VpnService() {
     }
 
     private fun shutdown() {
+        // 幂等：onRevoke（系统撤销 / 起了别的 VPN）和 onDestroy 都会走到这里，
+        // 真机日志里 `[app] 正常退出…` 每次都成对打两遍。重复执行本身不算错
+        // （disconnect / closeTun 都幂等），但「正常退出」标记是 CrashGuard 判断
+        // 上次是否正常结束的依据，重复写会掩盖真正的异常次数，也没必要。
+        if (shuttingDown) return
+        shuttingDown = true
         // 正常退出的标记：下次启动时 CrashGuard.markStart 靠它区分「上次是自己
         // 停的」还是「上次被崩溃/系统杀掉」。
         EngineBridge.note(CrashGuard.SHUTDOWN_MARK + "（服务停止，OpenVPN establish $tunEstablishCount 次）")

@@ -3244,3 +3244,185 @@ mihomo —— 这就是「清连接」这个动作的特征。
    - `deviceBind.BatchSize()` 太小：实测改成 16 后**更慢**（下行 333→200、
      上行 145→112），已回滚；
    - MTU 不一致：日志里 WARP 1280 / OpenVPN 1160 / 赛风 1500，都对。
+
+---
+
+## 56. 0.2.87：「上次成功的协议」被当成「下次优先的协议」
+
+用户现象：WARP 模式无论赛风还是 OpenVPN 出口，刷新节点/测延迟都慢，连上后
+下行只有一两兆；而订阅模式测同一批节点能到十几兆。
+
+日志第一句就是答案：
+
+```
+[probe] 上游协议：上次 masque 成功，本轮先试它
+```
+
+### 56.1 一条记忆带来的锁死
+
+`lastGoodUnderlay` 原本只有一条记忆：谁最后建成上游，下一轮就永远先试谁。
+在用户网络里发生过一次「awg 被封、masque 通了」之后，masque 就被钉死在第一顺位，
+wg/awg 再没有机会上。同一韩国节点的对照：
+
+| 场景 | 实测 |
+|---|---|
+| 订阅模式（不经 WARP 上游） | `≈19059 KB/s` |
+| WARP 模式（masque 前置） | `≈90 KB/s` |
+
+**212 倍。**
+
+关键认知：`masque` / `masque-h2` 是**用户态 HTTP/3**（QUIC CONNECT-IP，
+一包一包封装全在用户态），`wg` / `awg` 是**内核态 WireGuard**。这两类不该对等 ——
+masque 的定位是**逃生通道**（wg/awg 被运营封锁时唯一能过的路），不是常规传输。
+
+**规矩**：协议排序里「快协议」和「逃生协议」必须分开对待。逃生协议只在
+「用户点名」或「快协议刚失败过」时才能抢首位，且窗口要有保质期
+（`fastProtoFailedWindow = 5 分钟`）—— 太长等于永久降级，太短等于白烧 60s+20s。
+
+排序函数的实际输出（单测打印）：
+
+```
+masque 成功过但快协议未失败 → [awg wg masque masque-h2]   ← 修复前是 [masque …]
+快协议刚失败过              → [masque awg wg masque-h2]
+用户选 masque               → [masque awg wg masque-h2]
+无记忆                      → [awg wg masque masque-h2]
+```
+
+### 56.2 单流测速：量到的是窗口，不是带宽
+
+同一份日志里，同一条 awg 上游出现两个数字：
+
+```
+[tunnel] awg 上游 ≈4877 KB/s，达标              ← 多流
+[tunnel] 当前 awg 上游单流 ≈164 KB/s（偏慢）     ← 单流，1 秒窗口
+```
+
+差 30 倍。RTT ≈ 250 ms 时，1 秒窗口只够 4 个往返，慢启动还在 10→20→40 MSS 上爬，
+单流量到的是 `min(接收窗口, 拥塞窗口) / RTT`：
+
+```
+50 × 1460 B / 250 ms ≈ 292 KB/s
+```
+
+**这个数字与节点带宽无关**，只与 RTT 有关。拿它做「快慢对比」的结论就是：
+`164 KB/s`（实际 39 Mbps）被 `247 KB/s`（实际 2 Mbps）判成「更慢」，于是切过去，
+**39 Mbps 换成 2 Mbps**。
+
+**规矩**：量带宽只能用多流（≥4 流 + 预热 + 长窗口）。单流只适合量「通不通」和延迟。
+`measureUnderlaySingleBps` 已删除，`TestNoSingleStreamBandwidthProbeInProduction`
+扫描生产代码禁止 `speedProbeVia(..., 1, ...)` 复活 —— 这类错误 review 拦不住。
+
+### 56.3 出口就绪后不能再跑「后台测速换前置」
+
+日志里出口**已经连上之后**还有这一行：
+
+```
+[subout] 出口前置：后台实测后换成「JP-trojan」（单流 ≈39176 KB/s），原来是「KR-trojan」
+```
+
+两个后果：① 这十几秒测速发生在「连接成功」之后，用户感知成「连上很慢」；
+② 测速流与出口载体抢同一条前置链路，测完还把 select 组切走，而 OpenVPN / 赛风
+的载体长连接仍挂在旧前置上。
+
+代码里原本就写着「出口模式下 rankSubExit 是不跑的（它测速会跟出口抢带宽）」，
+是它自己没遵守。
+
+**规矩**：`reselectFrontByBandwidth` 的后台复核启动条件必须含 `egress == ""`。
+出口模式仍然选前置，但走出口启动**之前**那条同步路径（那时还没有隧道连接可抢）。
+`TestReselectTakesEgress` 做源码扫描，防止这个判据被改回去。
+
+---
+
+## 57. 0.2.87：长任务锁靠 defer 释放 = 界面「点了没反应」
+
+`tryLongTask` 原本是 `TryLock()` + `defer Unlock()`：
+
+```go
+if !longTaskMu.TryLock() {
+    return nil, errors.New("已有任务在进行")
+}
+defer longTaskMu.Unlock()
+```
+
+解锁完全依赖 goroutine 走到 `defer`。而长任务内部有 `net.LookupIP`、DNS、
+底层 socket 等**不响应 ctx 的阻塞调用** —— 一旦卡住，锁永久持有，之后每次点
+「刷新节点 / 测延迟」都返回「已有任务在进行」。表现就是「点了没反应」，
+只能重启 App。
+
+### 57.1 修法：channel 令牌 + 代数校验 + 三条归还路径
+
+```go
+longTaskToken = make(chan struct{}, 1)   // 不再是 sync.Mutex
+longTaskState struct{ mu sync.Mutex; heldAt time.Time; gen uint64 }
+```
+
+1. **正常释放**：defer 里按代数释放；
+2. **ctx 取消即刻归还**：`go func(){ <-ctx.Done(); releaseLongTaskGen(gen) }()`，
+   微秒级，不等 goroutine 自己走到 defer；
+3. **超阈值强制接管**：持有超过 `longTaskStuckAfter`（90s）就换新代数强行接管。
+
+代数（gen）用来防止「旧 goroutine 的 defer 把新持有者的令牌放掉」——
+释放时校验 gen 是否还是自己那一代。
+
+**踩过的坑**：第一版用 `TryLock()` 失败后再 `Lock()`，而 `Lock()` 会**阻塞** ——
+`go test` 卡住 20s 后被 SIGTERM。channel 令牌配 `select ... default` 才是非阻塞的。
+
+**另一个坑**：`longTaskStuckAfter` 原来是 `const`，测试没法验证 90 秒逻辑。
+改成 `var` 才能注入 50ms 跑通用例。包级全局状态在测试间会互相污染，
+`resetLongTaskForTest(t)` + `t.Cleanup` 必须每个用例都调。
+
+---
+
+## 58. 0.2.87：断开后整机断网 —— tun fd 排在 mihomo Shutdown 后面
+
+用户报「点断开或连接失败，显示未连接，但上不了网，只能杀进程」。
+
+`closeTun(sync = false)` 把收尾放进异步协程：
+
+```kotlin
+val cleanup = {
+    engine?.let { e ->
+        runCatching { e.stopSubExit() }      // ← mihomo Shutdown，等所有连接收尾
+        runCatching { e.markSubExitStopped() }
+    }
+    runCatching { p.close() }                // ← fd 关闭排在内核 Stop 之后
+}
+```
+
+`subout.Stop()` → `executor.Shutdown()` 要等上百条订阅节点连接收尾，日志停在
+`Mihomo shutting down` 之后能拖几十秒。**这期间 tun fd 一直开着，
+系统 VPN 的 `0.0.0.0/0` 路由仍然有效，所有包被塞进这个没有读者的 tun ——
+界面「未连接」，整机断网。**
+
+### 58.1 为什么不能简单调换顺序
+
+「先关 fd 再停内核」会让 sing-tun 对着已关闭的 fd 读，刷一串
+`use of closed file`（0.2.84 之前的真机日志里就有）。
+
+### 58.2 修法：看门狗兜底
+
+保持原顺序，但加超时：
+
+```kotlin
+cleanupScope.launch {
+    val watchdog = launch {
+        delay(KERNEL_STOP_WATCHDOG_MS)   // 2 秒
+        EngineBridge.note("[vpn] 停内核超过 2000ms 仍未完成，强制关闭 tun fd（否则系统 VPN 残留会让整机断网）")
+        runCatching { p.close() }        // close() 幂等
+    }
+    try { stopKernel() } finally { watchdog.cancel(); runCatching { p.close() } }
+}
+```
+
+正常运行（内核几毫秒就放手）看门狗不触发，没有日志噪音。
+
+### 58.3 顺带：收尾重复执行
+
+日志里 `[app] 正常退出（服务停止，OpenVPN establish N 次）` **每次成对出现两遍**：
+系统撤销授权时 `onRevoke` 和 `onDestroy` 都会调 `shutdown()`。
+
+重复跑 disconnect/closeTun 本身无害（都幂等），但「正常退出」标记是 CrashGuard
+判断上次是否正常结束的**唯一依据**，不该被写两次。加 `shuttingDown` 标志收敛。
+
+**排查手法**：日志里同一条 `[app] 正常退出` 连续出现两次，就是这条路径。
+

@@ -810,8 +810,9 @@ var lastGoodUnderlay atomic.Value // string
 //
 // 所以「上次成功」不等于「下次优先」：masque/masque-h2 是**用户态 HTTP/3**，
 // 天生比内核态 WireGuard 慢，它的定位是逃生通道（wg/awg 被封时唯一能过的路）。
-// 只有当快协议**刚刚**失败过（30 分钟内）才该让它先上，省掉那 60s+20s；
-// 过了这个窗口必须重新试快协议 —— 用户可能已经换了 Wi-Fi / 换了运营商。
+// 只有当快协议**刚刚**失败过（见 fastProtoFailedWindow）才该让它先上，
+// 省掉那 60s+20s；过了这个窗口必须重新试快协议 —— 用户可能已经换了
+// Wi-Fi / 换了运营商。
 var lastFastProtoFail atomic.Value // time.Time
 
 // fastProtoFailedWindow 是「快协议失败」记忆的有效期。
