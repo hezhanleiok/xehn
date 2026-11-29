@@ -47,6 +47,29 @@ const openvpnTunWait = 30 * time.Second
 // 而 OpenVPN 的 ping 就是协议自带的保活包（mihomo 也按配置里的 ping 做同一件事）。
 const openvpnKeepalive = 10 * time.Second
 
+// openvpnSilentLimit 是「对端静默多久判死」。
+//
+// **这是 2026-11-29 真机「OpenVPN 出口用一会儿就断网、首页上下行变 0、日志静止」
+// 的直接修复点。**
+//
+// 三种失效形态里只有前两种能被代码发现：
+//
+//	① 读/写返回错误（TCP RST、fd 被关、mux 关闭）→ 泵 return；
+//	② up 明文保活失败 → 泵 return；
+//	③ 对端静默丢包 —— 不返回任何错误，ReadIPPacket 永远阻塞，
+//	   泵不退出、也不报错。日志里就是「连上之后一行都没有了」，
+//	   而首页上下行因为计数器不再增长而变成 0。用户遇到的正是这一种。
+//
+// 客户端里本来就有 SinceReceive()，但从 0.2.x 起**没有任何地方调用它**
+// （`grep -rn SinceReceive` 只有定义那一行），ParseOpenVPNConfig 解析出来的
+// ping-restart 也只是塞进 ClientConfig、从未被执行 —— 于是第 ③ 种形态
+// 完全没有检测手段。
+//
+// 60s = 6 个保活周期。不取更短：移动网络切基站、进电梯会丢几个包，
+// 一丢就判死会把好隧道断开重连（安卓一次重连 30–70s，比断流更糟）。
+// 不取更长：OpenVPN 官方 ping-restart 默认 120s，用户等不了。
+const openvpnSilentLimit = 6 * openvpnKeepalive
+
 // OpenVPNConfig 是从 .ovpn 文本里解析出来的连接参数。
 //
 // 字段与 mihomo 的 ClientConfig 对齐：VPN Gate 的配置就是 hwdsl2/openvpn-install
@@ -354,8 +377,9 @@ type openvpnExit struct {
 	// 不这样分，验证一结束就会把刚握好手的会话关掉（表现是「握手成功、
 	// 建 tun 时 socket 已关闭」）。
 	detach bool
-	// wg 数三条包泵 goroutine。隧道内验证必须在起正式泵之前等到它们全部退出，
-	// 否则两个读者会抢同一个 mux 队列（包被谁读走是不可预测的）。
+	// wg 数包泵 goroutine（正式泵 4 条、隧道内验证的临时泵 3 条，见 startPump）。
+	// 隧道内验证必须在起正式泵之前等到它们全部退出，否则两个读者会抢同一个
+	// mux 队列（包被谁读走是不可预测的）。
 	wg sync.WaitGroup
 
 	// natTo 是节点下发的地址。tun 侧的本机地址由上层用 SetOpenVPNLocalAddr 告诉我们
@@ -365,6 +389,36 @@ type openvpnExit struct {
 
 	txBytes atomic.Uint64 // 写进 tun 的字节 = 从节点收下来的
 	rxBytes atomic.Uint64 // 从 tun 读出的字节 = 发往节点的
+
+	// failReason 记录**泵为什么退出**。空 = 还活着。
+	//
+	// 以前三条泵全部 `defer e.close(); return`，一个字节的诊断信息都不留：
+	// 用户看到的就是「日志静止、网页打不开」，而现场没有任何证据。
+	// 现在把原因留在会话上，由健康守护读出来写日志并触发重连。
+	failMu     sync.Mutex
+	failReason string
+}
+
+// setFail 记下泵的退出原因（只记第一次：几条泵会先后退出，第一条才是根因）。
+func (e *openvpnExit) setFail(format string, args ...any) {
+	if e == nil {
+		return
+	}
+	e.failMu.Lock()
+	if e.failReason == "" {
+		e.failReason = fmt.Sprintf(format, args...)
+	}
+	e.failMu.Unlock()
+}
+
+// FailureReason 报告数据面是否已经死了（空 = 还活着）。
+func (e *openvpnExit) FailureReason() string {
+	if e == nil {
+		return ""
+	}
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	return e.failReason
 }
 
 func (e *openvpnExit) counters() (tx, rx uint64) {
@@ -391,8 +445,11 @@ func (e *openvpnExit) close() {
 // stopTemp 停掉「临时 netstack」那条泵，并把 client 留给调用方。
 //
 // 顺序不能换：先关 tun 设备（让卡在 Read 的 goroutine 立刻返回），再 close()
-// （cancel + 关本地流），最后等三条 goroutine 全部退出。少最后一步，正式泵
+// （cancel + 关本地流），最后等全部 goroutine 退出。少最后一步，正式泵
 // 就会和临时泵同时读 mux，包会被随机分掉一半。
+//
+// detach 泵的条数必须与 startPump 里 wg.Add 的数量一致（3 条：上行、下行、
+// 保活，不装静默看门狗），否则这里的 Wait 会永久阻塞。
 func (e *openvpnExit) stopTemp(dev interface{ Close() error }) {
 	if e == nil {
 		return
@@ -421,7 +478,15 @@ func (e *openvpnExit) statLine() string {
 func (e *openvpnExit) startPump(ctx context.Context) {
 	pumpCtx, cancel := context.WithCancel(ctx)
 	e.cancel = cancel
-	e.wg.Add(3)
+	// 4 条：上行、下行、保活 ping、对端静默看门狗。
+	// detach（隧道内验证的临时泵）只跑 3 条：它活在一个 8s 预算里，由验证
+	// 自己超时收尾，不需要第二条判死线；而且它的 close 会把 client 留着交给
+	// 正式泵（见 openvpnExit.detach），不能让看门狗在里面先把它判死。
+	pumps := 4
+	if e.detach {
+		pumps = 3
+	}
+	e.wg.Add(pumps)
 
 	go func() {
 		defer e.wg.Done()
@@ -442,13 +507,18 @@ func (e *openvpnExit) startPump(ctx context.Context) {
 				// 会按 1460 发大包，经 WARP 封装后被丢 —— 网页加载失败的根因。
 				clampTCPMSS(pkt, openVPNMSS)
 				if werr := e.client.WriteIPPacket(pumpCtx, pkt); werr != nil {
+					e.setFail("上行写进节点失败（%v）", werr)
 					return
 				}
 			}
 			if err != nil {
+				// 读 tun 出错 = 系统 VPN 那头没了（用户断开 / 系统回收 fd）。
+				// 这条路径以前完全静默，现在说清楚是哪一端先断的。
+				e.setFail("系统 tun 读失败（%v）", err)
 				return
 			}
 			if pumpCtx.Err() != nil {
+				e.setFail("上行泵被取消")
 				return
 			}
 		}
@@ -460,6 +530,9 @@ func (e *openvpnExit) startPump(ctx context.Context) {
 		for {
 			pkt, err := e.client.ReadIPPacket(pumpCtx)
 			if err != nil {
+				// **这里就是「用一会儿就断网、日志静止」的落点**：对端被掐时
+				// mux 返回错误（或永久阻塞，由下面的静默看门狗兜住）。
+				e.setFail("从节点读包失败（%v）", err)
 				return
 			}
 			// 节点发回来的目的地址是它下发的那个 → 换回 tun 上的本机地址，
@@ -473,6 +546,7 @@ func (e *openvpnExit) startPump(ctx context.Context) {
 			// 超过 tun MTU 1160 后整包被丢（上传/POST/TLS 握手尤其明显）。
 			clampTCPMSS(pkt, openVPNMSS)
 			if _, werr := e.file.Write(pkt); werr != nil {
+				e.setFail("写回系统 tun 失败（%v）", werr)
 				return
 			}
 			e.txBytes.Add(uint64(len(pkt)))
@@ -493,8 +567,54 @@ func (e *openvpnExit) startPump(ctx context.Context) {
 			case <-t.C:
 				if e.client.SinceSend() >= openvpnKeepalive {
 					if err := e.client.WritePing(pumpCtx); err != nil {
+						e.setFail("保活 ping 发送失败（%v）", err)
 						return
 					}
+				}
+			}
+		}
+	}()
+
+	// **对端静默看门狗**（2026-11-29）。
+	//
+	// 上面三条泵只能发现「返回了错误」。真实断流里最常见的是对端不再回包、
+	// 而本地 socket 既不报错也不关闭：ReadIPPacket 永远阻塞在 mux 上，
+	// 保活 ping 写进内核 socket 也照样"成功"（数据进了黑洞）。
+	// 于是泵全活着、日志静止、计数器不涨 —— 正是用户看到的
+	// 「首页上下行 0、日志挺在那里不动」。
+	//
+	// 客户端自带 SinceReceive() 但**全项目没有任何调用点**，OpenVPN 协议里
+	// 本该由 ping-restart 干的活在这里是空的。这个 goroutine 就是补上它：
+	// 连续 openvpnSilentLimit 收不到任何包就判死，主动 close 让阻塞的读
+	// 立刻返回，再由健康守护完成重连。
+	//
+	// **必须用 client.SinceReceive()，不能用 lastRecvNano**：ReadIPPacket 内部
+	// 会把对端的保活 ping 吃掉（`if IsPingPacket(plain) { continue }`），
+	// 我们拿到的时间永远停在最后一次**真实数据**上。用户挂着 VPN 不操作时
+	// 服务器只发 ping，用 lastRecvNano 会把一条完全健康的隧道判死。
+	// client.markReceive() 在丢掉 ping 之前就执行了，所以 SinceReceive 包含
+	// 保活应答 —— 它才等价于 OpenVPN 自己的 ping-restart。
+	//
+	// detach（隧道内验证的临时泵）不装这条看门狗：它只跑一个 8s 预算，
+	// 由验证自己超时收尾，多一条判死线只会和 stopTemp 抢着关 client。
+	if e.detach {
+		return
+	}
+	go func() {
+		defer e.wg.Done()
+		defer e.close()
+		t := time.NewTicker(openvpnKeepalive)
+		defer t.Stop()
+		for {
+			select {
+			case <-pumpCtx.Done():
+				return
+			case <-t.C:
+				idle := e.client.SinceReceive()
+				if idle >= openvpnSilentLimit {
+					e.setFail("对端已静默 %s（保活仍在发送但收不到任何包，含 ping 应答），判定隧道已死",
+						idle.Truncate(time.Second))
+					return
 				}
 			}
 		}

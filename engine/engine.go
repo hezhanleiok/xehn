@@ -1391,27 +1391,28 @@ func (e *Engine) startStats() {
 			flowed := (tx-lastTx)+(rx-lastRx) > probeFlowSlack
 			lastTx, lastRx, lastAt = tx, rx, now
 
-			// **数据面通道确定失败时立刻请求重连**，不等探测连败。
+			// **数据面确定失败时立刻请求重连**，不等探测连败。
 			//
-			// 2026-11-28 真机：赛风出口显示已连接、出口 IP 也对，但用户打开网页
-			// 时 tunnel-core 拨 tun@psiphon.ca 那条通道失败（日志
-			// `dial packet tunnel channel failed: ...#678: EOF`），之后
-			// getChannel() 永久阻塞 —— 国内外全打不开，上下行 0。
+			// 这条判定覆盖两种出口，现象完全一样（已连接、上下行 0、网页全打不开）：
 			//
-			// 这条通道是懒触发的，所以失败回执一定出现在「已连接之后」，连接阶段
-			// 抓不到（见 warp/psiphon.go 的 waitDataPlane）。这里拿到回执就是
-			// **确定坏了**，没必要再等 probeFailLimit 次探测（那要三十多秒，用户
-			// 早就以为卡死了）。让看门狗换前置重连才是唯一出路：tunnel-core 自己
-			// 不会重试这条通道。
+			//   · 赛风：tunnel-core 拨 tun@psiphon.ca 那条承载通道失败后永不重试，
+			//     getChannel() 永久阻塞（2026-11-28 真机）。
+			//   · OpenVPN：包泵退了或对端静默（本地 socket 不报错、ReadIPPacket
+			//     永远阻塞），保活 ping 写进内核也"成功"（2026-11-29 真机）。
+			//     这条以前完全没有检测手段 —— 用户看到的正是「日志静止不动」。
+			//
+			// 失败回执一定出现在「已连接之后」（两条通道都是懒触发的），连接阶段
+			// 抓不到。这里拿到回执就是**确定坏了**，没必要再等 probeFailLimit 次
+			// 探测（那要三十多秒，用户早就以为卡死了）。
 			if e.sess.snapshot().State == StateConnected {
 				backend := e.backend
 				if wb, ok := backend.(*warpBackend); ok {
 					if reason := wb.DataPlaneFailReason(); reason != "" {
 						if !dataPlaneWarned {
 							dataPlaneWarned = true
-							e.sess.logf("[engine] 出口数据面通道建立失败：%s", reason)
-							e.sess.logf("[engine] 隧道和 SOCKS 都在、但 tun 上的包没有承载通道 —— " +
-								"这就是「已连接、上下行 0、网页全打不开」，请求换出口重连")
+							e.sess.logf("[engine] 出口数据面已失效：%s", reason)
+							e.sess.logf("[engine] 会话仍是「已连接」但 tun 上的包没有出口通道 —— " +
+								"这就是「上下行 0、网页全打不开、日志静止」，请求换出口重连")
 						}
 						e.sess.markNeedsRecover()
 					}

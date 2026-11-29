@@ -5,6 +5,74 @@
 
 ---
 
+## 0.2.89
+
+只修一个问题：**OpenVPN 出口（订阅模式 / WARP 模式都算）用一会儿就断网，首页
+上下行变成 0，日志停在那里不动。** 完整根因链见
+[`docs/pitfalls.md`](docs/pitfalls.md) 第 60 节。
+
+### 根因：OpenVPN 没有「死对端检测」
+
+`openvpnExit` 的三条包泵只有一种出口 —— `ReadIPPacket` 返回错误。而
+`third_party/mihomo/openvpn/mux.go` 的 `read()` 在没数据时**永久阻塞**，
+整个文件没有任何 `SetReadDeadline`。所以对端静默丢包（NAT 映射被回收、
+节点侧掐流）时：
+
+- 读永远阻塞，不返回、不报错；
+- 保活 ping 照发，写进内核 socket 照样"成功"（数据进黑洞）；
+- 三条泵全活着，会话状态仍是 `connected`；
+- 计数器不再增长 → 首页 0；日志一个字都没有 → 「挺在那里不动」。
+
+客户端里本来有 `SinceReceive()`（`client.go:1120`），但 `grep -rn SinceReceive`
+**全项目只有定义那一行、零调用**；配置里解析出来的 `ping-restart` 也只塞进
+`ClientConfig`、内核从未执行。**缺的那一环就是 OpenVPN 官方的 ping-restart。**
+
+第二层原因：出口模式下健康守护是空的。用户日志明写
+`宿主栈没被路由进隧道`，于是 `hostProbe=false`，`engine.startStats` 里整段
+探活被跳过；而 `Session.DataPlaneFailReason()` 当时只认 psiphon
+（`if s.psiphon == nil { return "" }`），OpenVPN 分支永远是空串。
+两条路同时断 → 出口模式等于没有健康守护。
+
+### 改了什么（3 个文件，+148 −19 行）
+
+| 改动 | 文件 |
+|---|---|
+| 新增 `openvpnSilentLimit = 60s`（6 个保活周期） | `engine/warp/openvpn.go` |
+| 新增第 4 条泵：对端静默看门狗，用 `client.SinceReceive()` 补上 ping-restart | `engine/warp/openvpn.go` |
+| 三条泵退出时 `setFail(...)` 记死因，不再静默 `return` | `engine/warp/openvpn.go` |
+| `DataPlaneFailReason()` 增加 OpenVPN 分支 | `engine/warp/probe.go` |
+| 引擎日志文案改成通用（不再只说赛风） | `engine/engine.go` |
+
+`engine.startStats` 里已有那段「拿到回执就 `markNeedsRecover()`」的逻辑会自动
+接上，所以**判定逻辑没动，只补了数据来源**。
+
+用 `client.SinceReceive()` 而不是自己记「最后收到 IP 包」：`ReadIPPacket` 会把
+对端的 ping 吃掉（`if IsPingPacket(plain) { continue }`），而 `markReceive()`
+在丢掉 ping **之前**执行 —— 自己记时间会把「挂着不操作、服务器只发 ping」的
+健康隧道判死。
+
+阈值取 60s 而不是更短：移动网络切基站/进电梯典型丢 10–30s，取 30s 以内会误杀
+好隧道，而安卓一次重连 30–70s，比断流更难用；OpenVPN 官方默认 120s，用户等不了。
+
+### 验证
+
+- `go test ./...` 全绿，新增 11 个用例（`warp/openvpn_silent_test.go` 7 个 +
+  `warp/openvpn_recover_chain_test.go` 4 个），锁死「60s = 6×keepalive」、「>
+  30s 覆盖移动网络切换」、「只记第一条死因」、「健康隧道永不报原因」。
+- AAR 用 `tools/build-engine.ps1` 构建，so 90987480 B（0.2.88 是 90983096 B，
+  只增 4.4 KB），dex 中 `对端已静默` 已编入。
+- 待真机验证：连上 OpenVPN 出口后不做任何操作放 5 分钟，网页应保持可用；
+  若要复现故障，日志里应出现 `出口数据面已失效：对端已静默 1m0s…` 并自动重连。
+
+### 这次没有动（按「只修这一个问题」的要求）
+
+1. `hostProbe=false` 时探活整段跳过 —— 结构性改动，留到下一轮。
+2. `openvpnExit.counters()` 方向疑似颠倒（`tx` 实际是「写进 tun = 下载」）——
+   既存行为、不是本 bug 根因，动了没法验证。
+3. 分层修复（只重启出口、不动 tun）—— 仍是下一版的事。
+
+---
+
 ## 0.2.88
 
 0.2.87(90) 真机日志（2026-11-29 16:15）里用户报的五个问题。完整根因、日志证据

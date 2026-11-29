@@ -3625,3 +3625,148 @@ MEEK 重新回到候选池 —— 这就是日本那次挑到 `FRONTED-MEEK-OSSH
 确认是不是 5 分钟窗口；再数 `握手成功但数据面不通` 出现过几次 —— 超过 5 次
 基本就是吃满预算了。
 
+---
+
+## 60. 0.2.89：OpenVPN 出口「用一会儿就断网、上下行 0、日志静止」
+
+用户 2026-11-29 18:20 的日志（`xhwarp-log-20261129-182031.txt`）和 18:47 的补充
+日志（`xhwarp-log-20261129-184712.txt`），两份都是**出口 = OpenVPN**。
+
+### 60.1 现象被「测速」这个说法带偏了
+
+用户最初说「测速一般就断网」，我先去查测速路径（`testOpenVPNNodes` →
+`subFrontSocks` → 已连接时复用订阅前置），发现它**不重载内核**，20 条
+`Closing outdated proxy` 也只是 mihomo 的 GC finalizer 噪声（旧配置对象被回收），
+不是配置替换。差点改错地方。
+
+用户随后自己澄清：「跟这个关系不大，不测速，过一会也是断网」，并且补了一句
+**「不知是订阅模式，warp 模式也有同样问题」**。这句话直接把范围砍到只剩一个：
+**两种模式的共同点只有 OpenVPN 出口**。mihomo、订阅节点、订阅链路全部排除。
+
+### 60.2 日志里的决定性证据
+
+两次连接（订阅模式）都是同一个形状，中间**一行错误都没有**：
+
+```
+[session] connecting -> connected
+[engine] 本进程的 socket 不进隧道：延迟探测不参与健康判断，只用隧道流量
+[subout] 出口信息：211.248.145.162 (KR)（出口隧道实测，不是前置节点）
+[mihomo] Closing outdated proxy [...] ×20            ← GC 噪声，不是原因
+[app] 正常退出（服务停止，OpenVPN establish 1 次）    ← 用户手点断开
+```
+
+WARP 模式那次更清楚（日志 980–1000 行）：连上后引擎测到
+`[vpn] 出口实测速度 ≈1.3 MB/s`（**数据面当时是通的**），紧接着三个出口查询
+全部 `context deadline exceeded`，然后用户断开。
+
+关键点：**没有任何 `连续 N 次探测失败`、没有 `出口已不可达`、没有 `needRecover`**。
+健康守护根本没说话 —— 它不是「判断错了」，而是**压根没判断**。
+
+### 60.3 根因：OpenVPN 客户端没有「死对端检测」
+
+`engine/warp/openvpn.go` 的 `openvpnExit` 起 3 条泵（上行 / 下行 / 保活 ping），
+每条都是这个形状：
+
+```go
+go func() {
+	defer e.wg.Done()
+	defer e.close()
+	for {
+		pkt, err := e.client.ReadIPPacket(pumpCtx)
+		if err != nil { return }        // ← 只有「返回错误」这一种出口
+		...
+	}
+}()
+```
+
+而 `third_party/mihomo/openvpn/mux.go` 的 `read()` 在没数据时**永久阻塞**，
+`grep SetReadDeadline third_party/mihomo/openvpn/mux.go` 零命中 —— 这条路径
+**没有任何读超时**。
+
+于是对端静默丢包（NAT 映射被回收、节点侧限速掐流、中间设备丢状态）时：
+
+1. `ReadIPPacket` 永远阻塞，不返回、不报错；
+2. 保活 ping 照发，写进内核 socket 也照样"成功"（数据进了黑洞）；
+3. 三条泵全部活着，`e.close()` 不会执行；
+4. `Session.Counters()` 继续返回 `s.ovpn.counters()`，数值不再增长 → 首页 0；
+5. 会话状态仍是 `connected` → 界面显示"已连接"；
+6. 日志里一个字都没有 → **就是用户说的「日志挺在那里不动」**。
+
+**缺的那一环本该是 OpenVPN 的 `ping-restart`。** 客户端里有：
+
+```go
+func (c *Client) SinceReceive() time.Duration   // client.go:1120
+```
+
+但 `grep -rn "SinceReceive" .` 在**整个项目只有定义那一行，零调用**。
+`ParseOpenVPNConfig` 解析出来的 `ping-restart` 也只是塞进 `ClientConfig`
+（`openvpn.go:210`），内核从未执行它。
+
+### 60.4 还有一层：健康守护在出口模式下是空的
+
+即使数据面死了，`engine.startStats` 也不一定能发现：
+
+```go
+hostProbe := throughVPN && warp.HostStackProbeInTunnel()
+...
+if hostProbe && now.Sub(started) >= probeGrace {   // ← 整段判定被这个条件包住
+```
+
+用户日志里明写 `宿主栈没被路由进隧道`（OpenVPN 建 tun 时进程被
+`addDisallowedApplication` 排除），于是 `hostProbe=false`，**探活整段跳过**，
+只剩「数据面失败回执」这一条路。
+
+而 `Session.DataPlaneFailReason()` 当时写的是：
+
+```go
+if s == nil || s.psiphon == nil {
+	return ""        // ← 只认赛风，OpenVPN 永远是空
+}
+```
+
+两条路同时断：探测被 `hostProbe` 挡住，回执只认 psiphon。**出口模式（赛风
+除外）等于没有健康守护。**
+
+### 60.5 修法（只动这一件事）
+
+| 改动 | 文件 | 作用 |
+|---|---|---|
+| 新增 `openvpnSilentLimit = 60s`（6 个保活周期） | `warp/openvpn.go` | 静默多久判死 |
+| 新增第 4 条泵：对端静默看门狗 | `warp/openvpn.go` | 用 `client.SinceReceive()` 补上 ping-restart |
+| 三条泵退出时 `setFail(...)` 记原因 | `warp/openvpn.go` | 死因可查，不再是静默 return |
+| `DataPlaneFailReason` 增加 OpenVPN 分支 | `warp/probe.go` | 把死因透给引擎 |
+| 引擎日志文案改成通用（不再只说赛风） | `engine.go` | 两种出口共用一条判定 |
+
+`engine.startStats` 里已有的那段逻辑会自动接上（它每 2s 调
+`wb.DataPlaneFailReason()`，非空就 `markNeedsRecover()`，看门狗随即重连），
+所以**没有改判定逻辑，只补了数据来源**。
+
+**必须用 `client.SinceReceive()` 而不是自己记「最后一次收到 IP 包」**：
+`ReadIPPacket` 内部会把对端的 ping 吃掉（`if IsPingPacket(plain) { continue }`），
+而 `markReceive()` 在丢掉 ping **之前**执行（`client.go:821`）。自己记时间会
+把「挂着 VPN 不操作、服务器只发 ping」的健康隧道判死。
+
+### 60.6 为什么阈值是 60s 而不是更短
+
+- 移动网络切基站 / 进电梯典型丢包 10–30s，取 30s 以内会**误杀好隧道**，
+  而安卓一次重连 30–70s，比断流本身更难用；
+- OpenVPN 官方 `ping-restart` 默认 120s，用户等不了；
+- 60s = 6 个 10s 保活周期，丢 6 个连续 ping 已经不是抖动。
+
+测试里锁死了这两条：`TestOpenVPNSilentLimitIsSixKeepalives`（等于 60s 且等于
+6×keepalive）与 `TestSilentLimitCoversMobileHandover`（必须 > 30s）。
+
+### 60.7 这次没有改的（按用户「只修这一个问题」的要求）
+
+1. **`hostProbe=false` 时探活整段跳过** —— 这是结构性问题，要改成「出口模式下
+   用隧道内探针代替宿主探针」，改动面比本 bug 大，留到下一轮单独验证。
+2. **`openvpnExit.counters()` 的方向疑似颠倒**（`tx` 实际是「写进 tun = 下载」，
+   而 `Session.Counters` 的约定是 `tx = 上传`）。这是既存行为、不是本 bug 的
+   根因，动了会让首页数字变化但无法验证，等有对照数据再说。
+3. 分层修复（只重启出口、不动 tun）—— 见第 59.8 节，仍是下一版的事。
+
+**排查手法**：下次再遇到「已连接但打不开网页」，先在日志里搜
+`出口数据面已失效`。有这一行就是本机制抓到了（带具体死因）；没有这一行而
+`connected` 之后直接静止，说明静默时间还没到 60s 或者泵根本没起来。
+
+

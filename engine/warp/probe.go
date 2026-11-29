@@ -286,14 +286,26 @@ func ProbeLatency(ctx context.Context, timeout time.Duration) (int64, bool) {
 
 // DataPlaneFailReason 报告出口数据面通道「确定建不起来」的原因（没有则为空）。
 //
-// 只有 Psiphon packet tunnel 会有这种失败形态：tun 的承载通道是隧道之上另开的
-// 一条 SSH 通道，失败后 tunnel-core 永不重试（见 psiphon.go 里 waitDataPlane 的
-// 长注释）。其它出口要么没有这条通道，要么失败就是整个会话失败，不会走到这里。
+// 两种出口会走到这里，原因不同但后果一样（隧道显示已连接、一个网页都打不开）：
+//
+//   - Psiphon：tun 的承载通道是隧道之上另开的一条 SSH 通道，失败后 tunnel-core
+//     永不重试（见 psiphon.go 里 waitDataPlane 的长注释）。
+//   - OpenVPN：包泵退了但 socket 没报错。最常见的是**对端静默丢包** ——
+//     本地既不报错也不关闭，ReadIPPacket 永远阻塞，保活 ping 写进内核也"成功"
+//     （数据进了黑洞）。2026-11-29 真机的「用一会儿就断网、首页上下行 0、
+//     日志静止」就是这一种，以前完全没有检测手段（见 openvpnExit 的
+//     lastRecvNano / silentFor 与 openvpnSilentLimit）。
 func (s *Session) DataPlaneFailReason() string {
-	if s == nil || s.psiphon == nil {
+	if s == nil {
 		return ""
 	}
-	return s.psiphon.dataPlaneError()
+	if s.psiphon != nil {
+		return s.psiphon.dataPlaneError()
+	}
+	if s.ovpn != nil {
+		return s.ovpn.FailureReason()
+	}
+	return ""
 }
 
 // Counters reports cumulative (tx, rx) bytes of the data plane since the session
