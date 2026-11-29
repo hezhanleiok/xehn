@@ -5,6 +5,68 @@
 
 ---
 
+## 0.2.88
+
+0.2.87(90) 真机日志（2026-11-29 16:15）里用户报的五个问题。完整根因、日志证据
+与电脑版逐条比对见 [`docs/release-0.2.88.md`](docs/release-0.2.88.md)，
+工程结论在 [`docs/pitfalls.md`](docs/pitfalls.md) 第 59 节。
+
+### 赛风挑到 FRONTED-MEEK-OSSH（问题 1、4）
+
+同一次会话里两次连接的对照，只差一个字段：
+
+| | 日本（失败） | 新加坡（成功） |
+|---|---|---|
+| `ActiveTunnel` | `FRONTED-MEEK-OSSH` | `SSH` |
+| `received` | 337941（330 KB） | 48543098（46.3 MB） |
+
+**140 倍**。MEEK 是 CDN 双向 relay，被掐时表现为「连上约 10 秒后整条隧道静默」。
+
+根因：`client.config` 自带的 8 条协议表里有 4 条 MEEK，而我们写的
+`LimitTunnelProtocols` 会被 tactics 覆盖 —— tunnel-core `controller.go:2696`
+写明 `Initial- and LimitTunnelProtocols may be set by tactics`，
+`config.go:2651` 只把 config 的值塞进参数，tactics 按
+`LimitTunnelProtocolsProbability`（默认 1.0）100% 打回去。
+
+修法：连接路径同时设 `DisableTactics=true` + 只留 3 条 OSSH。
+**只收窄列表不加 DisableTactics 是无效的** —— 这正是上一版单测绿、真机坏的盲区，
+所以新增用例专门断言这一条。
+
+### 长任务残留导致 awg 成片「握手成功、数据面不通」（问题 2）
+
+日志统计 **18 次握手成功、16 次数据面不通（89%）**。
+`ResetTransient()` 只清 5 个跨会话指针；「地区测延迟 → 刷新节点 → 节点测速」
+连着跑时，后一条复用前一条的 `outer`/`masqueNest`，新 UDP 被塞进已关闭的
+netstack，握手能过、数据全丢。每条路径白烧 30–70 s 才回落 masque。
+
+修法：三条长任务入口补 `warp.ResetTransient()`。
+
+### 节点测速结果跨链路串味（问题 3）
+
+`NodeProbeStore` 只按 node id 存。WARP 与订阅是两条链路，同一节点差一个数量级：
+`kr-14.54.110.94` WARP ≈239 KB/s vs 订阅 ≈129 KB/s；`kr-222.106.62.185`
+WARP ≈59 vs 订阅 ≈287（有反向）。混存的结果就是切模式后列表数据不变。
+
+修法：键加 `sub|`/`warp|` 前缀，老记录按 WARP 兼容。
+
+### 电脑版分析（问题 5，本轮不改代码）
+
+结论：电脑版稳的不是参数，是 `health.go` 的分层修复能力 —— 普通 WARP 只换
+endpoint（端口不变）、Psiphon underlay 好时只 `restartPsiphon`（同端口重启出口）、
+OpenVPN 先换中继。我们只有「关 tun + 整条重连」一条路，一次 30–70 s，期间系统
+VPN 消失、所有 App 断连。`grep -rn "restartPsiphon" engine/ app/` 在 Android 侧
+**零命中**。
+
+这些都动 tun 生命周期，改动面大，按用户要求留到下个版本单独验证。
+
+### 构建
+
+`tools/build-engine.ps1` 加 so 体积校验：漏 `-ldflags=-w -s` 时 gomobile
+**退出码仍为 0**，但 libgojni.so 从 91 MB 涨到 173 MB（本轮实际踩到，
+白打一个 52.7 MB 的 aar）。
+
+---
+
 ## 0.2.87
 
 0.2.86(89) 真机日志（2026-11-29 12:33）里用户一次提交的六个问题 + 两个附加要求。
