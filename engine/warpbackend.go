@@ -3242,87 +3242,61 @@ func highestBpsNode(nodes []map[string]any, ranked []subout.RankResult) (string,
 	return best, bestBps
 }
 
-// reselectFrontByBandwidth 给**出口模式**（赛风 / OpenVPN）挑一个带宽最大的前置节点。
+// reselectFrontByBandwidth 是出口模式的**前置节点选择**入口。
 //
-// 出口不产生带宽：数据路径是「出口 → 本地 SOCKS → 订阅节点 → 目标」，整条链路
-// 的速度上限就是这一个前置节点的单流速度。而连接流程给到的 nodes 是按**延迟**
-// 排的（延迟缓存 / preferResponsive），选出来的常常是「延迟 30ms、单流几百 KB/s」
-// 的优选域名节点 —— 用户看到的就是「换节点能连上，但只有几兆」。
+// 2026-11-29 用户明确要求「禁止在 OpenVPN 出口连接时自动切换节点」，所以这个
+// 函数**不再自己动手切换**，只做两件事：
 //
-// 先看已有的下载测速结果（rank 缓存，测过一次就有），没有再现场测几个：
-// 现场测 6 个节点要十几秒，而这是「点连接」阻塞路径上的一步。
+//  1. 把「这次用的是哪个前置」写进日志（用户要能看出来，而不是靠猜）；
+//  2. 提示一条事实：出口的带宽上限就是这个前置节点的单流速度。
+//
+// 为什么必须去掉自动切换（真机证据）：
+//
+//	[subout] 出口信息：122.21.44.249 (JP)（出口隧道实测，不是前置节点）
+//	[engine] 出口数据面已失效：上行写进节点失败（EOF）
+//	[engine] 会话仍是「已连接」但 tun 上的包没有出口通道 —— 请求换出口重连
+//	[vpn] 出口长时间无数据，自动重连（第 1 次）
+//
+// 而用户手工重连**同一个**出口节点立刻就能通 —— 说明前置节点和出口节点都是好的，
+// 断的是那条「出口 → 本地 SOCKS → 订阅节点」的载体长连接。既然节点本身没问题，
+// 就没理由在会话期间去动 select 组：切组 + CloseAllConnections 掐的正是这条载体，
+// 用户看到的就是「反复跳节点、不到一分钟就断」。
+//
+// 前置带宽该由用户在节点列表里显式选择（列表本身就带测速结果与延迟），
+// 引擎不替用户换。
 func (b *warpBackend) reselectFrontByBandwidth(apiPort, mixedPort int, nodes []map[string]any, egress string, report func(string)) bool {
 	names := subNames(nodes)
 	if len(names) == 0 {
 		return false
 	}
-	// ① 已有测速结果：先毫秒级切一次，不耽误这次连接。
-	//
-	// **无论选没选、换没换，都要留一行日志**（2026-11-28 真机排查教训）：
-	// 这里以前静默返回 false 有四种原因（没有测速缓存 / 最优已经是第一个 /
-	// 切换失败 / 候选不够），日志里只有「没有这一行」，根本分不清是哪种 ——
-	// 而结果直接影响「出口只有 0.4 MB/s 还是 40 MB/s」。
 	current := names[0]
-	if best, bestBps := highestBpsNode(nodes, subout.LoadRank("sub")); best != "" {
-		// 已经排第一了就不用动（避免无谓的断连接）。
-		if names[0] == best {
-			report(fmt.Sprintf("出口前置：「%s」按历史测速已是最快（≈%d KB/s），不用换", best, bestBps/1024))
-		} else if err := subout.SwitchGroup(apiPort, "订阅出口", best); err == nil {
-			// 这里清连接是**安全**的：出口（赛风/OpenVPN）还没启动，没有隧道连接可断。
-			_ = subout.CloseAllConnections(apiPort)
-			report(fmt.Sprintf("出口前置：按历史测速选「%s」（≈%d KB/s，比延迟第一的「%s」带宽大）",
-				best, bestBps/1024, names[0]))
-			current = best
-		} else {
-			report(fmt.Sprintf("出口前置：想把「%s」切成「%s」但内核拒绝了，沿用延迟排序", names[0], best))
-		}
+	// 只报告、不切换。**无论走哪条分支都必须留一行日志**（2026-11-28 教训：
+	// 这里以前四种原因全都静默返回，日志里连一行都没有，排查只能靠猜）。
+	if best, bestBps := highestBpsNode(nodes, subout.LoadRank("sub")); best != "" && best != current {
+		report(fmt.Sprintf("出口前置：用「%s」（历史测速最快的「%s」≈%d KB/s 不自动切换，用户未选它）",
+			current, best, bestBps/1024))
 	} else {
-		report(fmt.Sprintf("出口前置：没有可用的下载测速记录（候选 %d 个），按延迟排的第一个「%s」先用",
-			len(names), names[0]))
+		report(fmt.Sprintf("出口前置：用「%s」（候选 %d 个，不自动切换前置节点）", current, len(names)))
 	}
-	// ② **无论有没有历史缓存，都再在后台用多流精确模式复核一遍。**
+	// ② 后台多流复核：**出口模式下永久关闭**（2026-11-29 用户要求 + 真机证据）。
 	//
-	// 为什么不能信历史缓存（2026-11-29 真机根因）：那份 Bps 是单流、1.5 秒窗口
-	// 量出来的，量到的是「TCP 窗口 / RTT」而不是节点带宽 —— 日志里 20 个节点
-	// 最快的只有 236 KB/s，而同一批节点单独用订阅能跑 300+ 兆。用这种数据挑前置
-	// 等于随机挑，出口就被钉在一个单流几百 KB/s 的节点上（用户看到的「几兆」）。
+	// 曾经在这里 `go probeFrontInBackground(...)`：连上之后在后台测 6 个候选 ×
+	// 8 条流，测出更快的就 SwitchGroup 换前置。两个后果都是真实的：
 	//
-	// **绝不能在这条阻塞路径上现场测**（2026-11-28 真机「连接要跑一段时间」的
-	// 主要来源）：PickByBandwidth 只能串行做（切 select 组是全局状态，并发会
-	// 互相抢），每个节点约 1.9s、失败要等到 12s 超时。
+	//   · 抢带宽：那 48 条流和用户的实际流量走的是**同一条**前置隧道；
+	//   · 换前置 = 换掉载体：出口（赛风 / OpenVPN）的载体是一条经 mihomo 建立的
+	//     长连接，它挂在切换前那个节点上。新建连接走新节点，旧连接还挂在旧的上面，
+	//     而出口的载体正是旧的那条 —— 表现就是「连上几分钟后突然全断」。
 	//
-	// 改成「先连、后台测、测完再切」：连接立刻起来（这是用户能上网的前提），
-	// 精确探测放到后台，测出更快的就在**不打断会话**的前提下换前置。
+	// 用户的原话是「禁止这种设计……它在反复地跳节点，不停的跳，用了不到 1 分钟
+	// 就断开了」。所以这里不再有「先连、后台测、测完再切」这条路：
+	// **会话期间绝不动 select 组。**
 	//
-	// **后台那条路绝不能清连接**（见 probeFrontInBackground 里的说明）：出口
-	// （赛风 / OpenVPN）的载体就是一条经 mihomo 建立的长连接，`DELETE /connections`
-	// 会把它一起掐断 —— 表现是「连上几分钟后突然全断」。
-	// **后台复核在出口模式下必须关掉**（2026-11-29 真机根因）。
-	//
-	// 上面那行「出口模式下 rankSubExit 是不跑的（它测速会跟出口抢带宽）」和这里
-	// 曾经是矛盾的：0.2.86 为了让「按带宽挑前置」用上多流精确值，在这条路径上加
-	// 了 go probeFrontInBackground。可出口（赛风 / OpenVPN）此时**已经就绪**，
-	// 后台那 6 个候选 × 8 条流就是在跟用户的实际流量抢同一条前置隧道。
-	//
-	// 真机日志（订阅 + OpenVPN，新加坡/KR 家宽）：
-	//
-	//	[subout] 订阅模式 + OpenVPN 已启动（前置 5 个订阅节点，出口 KR 128.134.220.216）
-	//	[session] connecting -> connected
-	//	[mihomo] [TCP] 127.0.0.1:33882 --> proof.ovh.net:443 …[JP-vless 2]   ← 16 条并发
-	//	[mihomo] [TCP] 127.0.0.1:33888 --> proof.ovh.net:443 …[SG-vless]     ← 抢同一条出口
-	//	[mihomo] Closing outdated proxy [KR-trojan] …
-	//	[subout] 出口前置：后台实测后换成「JP-trojan」，原来是「KR-trojan」
-	//
-	// 用户看到的就是「连上、用一下就断，网页打不开」：既是带宽被抢，也是出口
-	// 载体那条长连接下面挂的前置被换掉（新建连接走新节点，旧连接还挂在旧的上面，
-	// 而 OpenVPN 的载体正是旧的那条）。
-	//
-	// 前置带宽该在**连接前**按 rank 缓存选（reselectFrontByBandwidth ① 已经做了），
-	// 或者整条链路稳定后由用户在设置里手动换。会话期间不动它。
-	if apiPort > 0 && mixedPort > 0 && len(names) > 1 && egress == "" {
-		report("出口前置：后台再用多流精确测速复核一次（历史值是单流短窗口，绝对值不可信）")
-		go b.probeFrontInBackground(apiPort, mixedPort, nodes, current, report)
-	}
+	// 纯节点模式（egress == ""）的 rankSubExit / keepSubExitFresh 仍会跑，
+	// 那是纯节点模式下用户要的「自动选最快」，与出口载体无关。
+	_ = apiPort
+	_ = mixedPort
+	_ = egress
 	return current != names[0]
 }
 

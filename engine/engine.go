@@ -337,6 +337,53 @@ func (e *Engine) warpBackendOf() *warpBackend {
 	return wb
 }
 
+// subEgressKindNow 返回当前订阅模式叠加的出口（""/"psiphon"/"openvpn"）。
+//
+// 给采样器判断「这是不是出口模式」用：出口模式没有隧道内探针可用，
+// 健康判定走「长时间零流量」那条兜底；纯节点订阅模式不走它。
+func (e *Engine) subEgressKindNow() string {
+	if wb := e.warpBackendOf(); wb != nil {
+		return wb.SubEgressKind()
+	}
+	return ""
+}
+
+// probeEgressHealth 对「叠加出口」做一次真实数据面探测，返回出口 IP（失败为 ""）。
+//
+// 这是**电脑版 checkDataPlane 的对应实现**，也是「电脑版为什么没遇到反复断线」
+// 的关键答案：
+//
+//	电脑版（health.go）：
+//	    checkDataPlane(mixedPort)  → 经本地 mixed-port 发一次真实 HTTPS 请求
+//	    judgeHealth(fails, ok)     → **一次成功清零全部失败**，连续 3 次才动手
+//
+//	Android 0.2.89 之前（本函数不存在）：
+//	    出口模式下 hostProbe=false（进程被排除出 VPN，宿主探针不可信）
+//	    → 整段健康判定被跳过 → 只剩「泵自己报错」这一条
+//	    → 泵静默卡死时一个信号都没有，用户看到「日志静止、网页打不开」
+//
+// 探测路径与用户真实流量同一条：
+//
+//	经 mixed-port → mihomo → 前置订阅节点 → OpenVPN/赛风出口 → 目标
+//
+// 注意不能用宿主栈直连（subout.FetchEgressInfo(0)）：出口模式下进程不在隧道里，
+// 那是物理网卡直连，墙内必超时 —— 会把健康出口判死（这也是 0.2.74 的老坑）。
+func (e *Engine) probeEgressHealth(timeout time.Duration) (string, bool) {
+	wb := e.warpBackendOf()
+	if wb == nil || wb.SubEgressKind() == "" {
+		return "", false
+	}
+	port := wb.subExitMixedPort()
+	if port <= 0 {
+		return "", false
+	}
+	info, err := subout.FetchEgressInfo(port, timeout)
+	if err != nil || info.IP == "" {
+		return "", false
+	}
+	return info.IP, true
+}
+
 // SetAccountJSON 让 Kotlin 直接喂一份账号（例如放在 assets 里的 account.json），
 // 绕开 api.cloudflareclient.com 不可达时的注册步骤。
 func (e *Engine) SetAccountJSON(raw string) {
@@ -1334,6 +1381,29 @@ func (e *Engine) startStats() {
 		probeGrace     = 12 * time.Second
 		probeFailLimit = 5
 		probeFlowSlack = 512
+		// 出口模式（赛风 / OpenVPN）的「零流量多久算死」。
+		//
+		// 出口模式下**没有任何隧道内探针**可用，唯一能用的判据就是「tun 上有没有
+		// 字节在走」。而「零流量」本身不等于死：用户挂着不动、只发 ping 的健康
+		// 隧道也是零流量。所以这个阈值必须足够长，只用来兜住「数据面彻底不响」：
+		//   · 配置里 keepalive 10s，服务端在健康时会持续回 ping；
+		//   · 30s 内一个字节都没有，说明连保活往返都没了。
+		// 真机上「连上就断」的故障在 1s 内就会被 DataPlaneFailReason 抓住，
+		// 这条只是兜底，不参与快速响应。
+		egressIdleLimit = 30 * time.Second
+		// 出口模式真实探测的节奏与判死门槛（对齐电脑版：healthFailLimit=3）。
+		//
+		// 电脑版每 3 次采样判一次、连续 3 次失败才 repair；这里用「每 8 秒探测
+		// 一次、连续 3 次失败判死」，也就是最坏 24 秒发现真死 —— 与电脑版同量级，
+		// 而比「一次 EOF 就重连」稳得多。
+		egressProbeEvery     = 8 * time.Second
+		egressProbeTimeout   = 6 * time.Second
+		egressProbeFailLimit = 3
+		// 数据面失败回执要连续出现几轮才判死。
+		//
+		// statsInterval = 2s，2 轮 = 最多 4 秒发现真死 —— 用户感知仍然是「很快」，
+		// 但一次瞬时 EOF 不会立刻拆掉一条好隧道（0.2.89 就是一次就断）。
+		dataPlaneConfirmTicks = 2
 	)
 	started := time.Now()
 	go func() {
@@ -1355,6 +1425,18 @@ func (e *Engine) startStats() {
 		var lastDelay int64
 		// 数据面通道失败只写一次日志（每 2 秒写一遍会刷屏，而这是确定状态）。
 		var dataPlaneWarned bool
+		// 数据面失败回执的连续轮数：确认两轮（≈4 秒）才重连，避开瞬时 EOF。
+		var dataPlaneFails int
+		// 出口模式的零流量兜底计时：最近一次「tun 上有字节」的时刻、
+		// 当前叠加的出口类型，以及这次零流量是否已经报过（只写一行日志）。
+		noFlowSince := started
+		egressKind := e.subEgressKindNow()
+		var egressIdleWarned bool
+		// 出口模式真实探测的状态（对齐电脑版 judgeHealth 的语义）。
+		var lastEgressProbeAt time.Time
+		var egressProbeFails int
+		var egressProbeWarned bool
+		var lastEgressIP string
 		for {
 			select {
 			case <-stop:
@@ -1391,6 +1473,86 @@ func (e *Engine) startStats() {
 			flowed := (tx-lastTx)+(rx-lastRx) > probeFlowSlack
 			lastTx, lastRx, lastAt = tx, rx, now
 
+			// 出口模式的**真实数据面探测**（对齐电脑版 checkDataPlane）。
+			//
+			// 下面那条「零流量」只是兜底：它分不清「出口死了」和「用户没在用它」。
+			// 这条走 mixed-port 发一次真实请求，直接问「现在能不能出网」。
+			//
+			// 判定语义照抄电脑版 judgeHealth：**一次成功清零全部失败**，
+			// 连续 egressProbeFailLimit 次才判死。单个 EOF、一次 DNS 抖动、
+			// 一次慢响应都不该拆掉一条其实健康的隧道 —— 这正是电脑版不反复
+			// 断线的原因，而 Android 之前只要数据面报一次错就立刻重连。
+			if egressKind != "" && now.Sub(started) >= probeGrace {
+				if now.Sub(lastEgressProbeAt) >= egressProbeEvery {
+					lastEgressProbeAt = now
+					if ip, ok := e.probeEgressHealth(egressProbeTimeout); ok {
+						if ip != "" {
+							lastEgressIP = ip
+						}
+						egressProbeFails = 0
+						if egressProbeWarned {
+							egressProbeWarned = false
+							e.sess.logf("[engine] 出口数据面探测恢复（出口 %s）", lastEgressIP)
+							e.sess.clearNeedsRecover()
+						}
+					} else if flowed {
+						// 探测失败但 tun 在传数据：探针被丢/被限速，不是出口死了。
+						egressProbeFails = 0
+					} else {
+						egressProbeFails++
+						if egressProbeFails >= egressProbeFailLimit {
+							if !egressProbeWarned {
+								egressProbeWarned = true
+								e.sess.logf("[engine] 出口数据面连续 %d 次探测失败（经 mixed-port 的真实请求）："+
+									"出口已不可达", egressProbeFails)
+							}
+							e.sess.markNeedsRecover()
+						}
+					}
+				}
+			}
+
+			// 出口模式（赛风 / OpenVPN）的**兜底判死**：长时间零流量。
+			//
+			// 为什么要有这一条：出口模式下 hostProbe 恒为 false（进程被
+			// addDisallowedApplication 排除，HostStackProbeInTunnel 为假），
+			// 下面那段「隧道连败 probeFailLimit 次」的健康判定**整段被跳过**。
+			// 于是出口模式唯一的判据只有 DataPlaneFailReason 那条失败回执，
+			// 而它依赖泵自己报错 —— 泵如果静默卡在 ReadIPPacket 上，就一个
+			// 信号都没有（这正是 0.2.89 之前「日志静止」的成因）。
+			//
+			// **只对叠加出口生效**（SubEgressKind != ""）：纯节点订阅模式下
+			// hostProbe 也可能为 false，但那条链路有 mihomo 自己的健康检查与
+			// rankSubExit 兜着，不需要也不该由这里判死 —— 否则会把一条正常
+			// 空闲的纯节点会话误杀。
+			//
+			// 判据取「连续 egressIdleLimit 无流量」：
+			//   · 不用宿主探针：出口模式下它走物理网卡直连，不可信；
+			//   · 不用 SubExitDelay：那测的是**前置订阅节点**，出口断流它照样正常，
+			//     拿它当出口健康判据会把死出口判成活（假阴性）；
+			//   · 阈值 30s：配置里 keepalive 10s，健康隧道每 10s 至少一次往返，
+			//     30s 一个字节都没有才说明数据面真的不响了。
+			if flowed {
+				// 有字节在走就重置计时：用户挂着不动也会被保活刷到，不会误判。
+				// **必须先重置再判断**，否则「这一轮刚好有流量」也会被上一条
+				// 计时戳判死。
+				noFlowSince = now
+				egressIdleWarned = false
+			} else if egressKind != "" && now.Sub(noFlowSince) >= egressIdleLimit {
+				if !egressIdleWarned {
+					egressIdleWarned = true
+					e.sess.logf("[engine] 出口模式 %d 秒内 tun 上零流量（保活也没有回包）：判定出口数据面已死",
+						int(now.Sub(noFlowSince)/time.Second))
+				}
+				e.sess.markNeedsRecover()
+			}
+			if nk := e.subEgressKindNow(); nk != egressKind {
+				// 出口换了/关掉了：计时重新起算，别拿上一条出口的空闲时间去判新的。
+				egressKind = nk
+				noFlowSince = now
+				egressIdleWarned = false
+			}
+
 			// **数据面确定失败时立刻请求重连**，不等探测连败。
 			//
 			// 这条判定覆盖两种出口，现象完全一样（已连接、上下行 0、网页全打不开）：
@@ -1402,8 +1564,18 @@ func (e *Engine) startStats() {
 			//     这条以前完全没有检测手段 —— 用户看到的正是「日志静止不动」。
 			//
 			// 失败回执一定出现在「已连接之后」（两条通道都是懒触发的），连接阶段
-			// 抓不到。这里拿到回执就是**确定坏了**，没必要再等 probeFailLimit 次
-			// 探测（那要三十多秒，用户早就以为卡死了）。
+			// 抓不到。拿到回执基本就是坏了 —— 但**不能一次就断**（2026-11-29
+			// 用户反馈「反复跳节点」的直接来源）。
+			//
+			// 为什么不能立刻重连：回执可能是**瞬时**的。一次 EOF 也许只是前置
+			// 节点瞬断，下一个请求就会建新连接。电脑版判死要连续 3 次
+			// （health.go 的 healthFailLimit=3），而 0.2.89 这里是「拿到回执立刻
+			// markNeedsRecover」→ 看门狗马上断开重连 → 用户看到「不到 1 分钟就
+			// 跳一次节点」。
+			//
+			// 改成「先记一次、下一轮确认」：数据面真死了的话回执会一直在，
+			// 最多再过 2 秒就走到重连 —— 对用户依然是「很快」，但不会因为一次
+			// 抖动白断一条好隧道。
 			if e.sess.snapshot().State == StateConnected {
 				backend := e.backend
 				if wb, ok := backend.(*warpBackend); ok {
@@ -1411,10 +1583,16 @@ func (e *Engine) startStats() {
 						if !dataPlaneWarned {
 							dataPlaneWarned = true
 							e.sess.logf("[engine] 出口数据面已失效：%s", reason)
-							e.sess.logf("[engine] 会话仍是「已连接」但 tun 上的包没有出口通道 —— " +
-								"这就是「上下行 0、网页全打不开、日志静止」，请求换出口重连")
+							e.sess.logf("[engine] 会话仍是「已连接」但 tun 上的包没有出口通道 —— "+
+								"这就是「上下行 0、网页全打不开、日志静止」，下一轮采样确认后重连")
 						}
-						e.sess.markNeedsRecover()
+						dataPlaneFails++
+						if dataPlaneFails >= dataPlaneConfirmTicks {
+							e.sess.markNeedsRecover()
+						}
+					} else {
+						// 回执消失了：刚才那次是瞬时的，不要再用它触发重连。
+						dataPlaneFails = 0
 					}
 				}
 			}

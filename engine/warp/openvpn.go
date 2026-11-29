@@ -387,8 +387,14 @@ type openvpnExit struct {
 	// 零值 = 不做替换（测速用的 netstack 路径就是这样）。
 	natTo netip.Addr
 
-	txBytes atomic.Uint64 // 写进 tun 的字节 = 从节点收下来的
-	rxBytes atomic.Uint64 // 从 tun 读出的字节 = 发往节点的
+	// txBytes / rxBytes 按**对外口径**命名：tx = 手机上传，rx = 手机下载。
+	// 累加点也严格按这个口径写（见 startPump：从 tun 读出加 tx，写进 tun 加 rx），
+	// counters() 直接按字段顺序返回，**不需要任何对调**。
+	//
+	// 这里曾经写反过（注释写成「txBytes = 写进 tun」），于是有人以为 counters()
+	// 该对调 —— 一改就把首页上下行报反。约定只有一条：tx=上传、rx=下载。
+	txBytes atomic.Uint64 // 从 tun 读出 = 手机上传（发往节点）
+	rxBytes atomic.Uint64 // 写进 tun = 手机下载（从节点收下）
 
 	// failReason 记录**泵为什么退出**。空 = 还活着。
 	//
@@ -421,6 +427,14 @@ func (e *openvpnExit) FailureReason() string {
 	return e.failReason
 }
 
+// counters 返回 (tx, rx) = (手机上传, 手机下载)，与 Session.Counters 口径一致。
+//
+// 字段本身就是按这个口径命名的（txBytes = 从 tun 读出 = 上传，rxBytes = 写进
+// tun = 下载），所以这里**不需要对调**，按字段顺序返回即可。
+//
+// 这段历史必须记住，免得下次又「顺手对调」把它改错：字段注释曾经写反
+// （写成「txBytes = 写进 tun」），看上去与 counters 的返回顺序矛盾，很容易
+// 让人以为要对调。真正的约定只有一条 —— 外部看到 tx=上传、rx=下载。
 func (e *openvpnExit) counters() (tx, rx uint64) {
 	return e.txBytes.Load(), e.rxBytes.Load()
 }
@@ -466,9 +480,11 @@ func (e *openvpnExit) stopTemp(dev interface{ Close() error }) {
 // 出口验证失败时必须带上它：本机发包 0 B 说明内核根本没把包送进 tun（路由/
 // 排除自身的问题），有上行没下行才是节点或隧道的问题 —— 这两种在旧日志里
 // 长得一模一样，全靠后面这一行区分。
+//
+// counters() 现在返回的是 (上传, 下载)，所以这里直接按语义取，不用再对调。
 func (e *openvpnExit) statLine() string {
-	tx, rx := e.counters()
-	return fmt.Sprintf("本机发包 %d B，节点回包 %d B", rx, tx)
+	up, down := e.counters()
+	return fmt.Sprintf("本机发包 %d B，节点回包 %d B", up, down)
 }
 
 // startPump 在 tun fd 与 OpenVPN 客户端之间双向搬运 IP 包。
@@ -507,7 +523,14 @@ func (e *openvpnExit) startPump(ctx context.Context) {
 				// 会按 1460 发大包，经 WARP 封装后被丢 —— 网页加载失败的根因。
 				clampTCPMSS(pkt, openVPNMSS)
 				if werr := e.client.WriteIPPacket(pumpCtx, pkt); werr != nil {
-					e.setFail("上行写进节点失败（%v）", werr)
+					// **措辞要点**：PacketMux.write 一开头就 `currentError()`，
+					// 命中时返回的是**已经存下来的 closeErr** —— 而 closeErr 只能由
+					// 唯一的物理读者 Run() 在 io.ReadFull 失败时写入。
+					// 所以在这个位置看到 EOF / ErrClosed，绝大多数情况是
+					// **读侧先死**（对端或本机 mihomo 关掉了这条 TCP 流），
+					// 而不是「我们写不出去」。写「上行写进节点失败」会把人往
+					// SOCKS 出口/订阅节点质量上引，方向就错了。
+					e.setFail("与节点的连接已被对端关闭（读侧先出错，mux 已停：%v）", werr)
 					return
 				}
 			}
