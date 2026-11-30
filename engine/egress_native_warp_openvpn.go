@@ -131,6 +131,14 @@ func normalizeOVPNProto(p string) string {
 	return p
 }
 
+// warpBridgeListen 是 WARP 前置 SOCKS5 的监听地址（内部用，不是给用户的）。
+//
+// 与 psiphonUnderlayListen 同一套思路：这个监听只服务「mihomo 拨出站」这一件事，
+// 不该占用用户的「本地代理 / 局域网共享」配置项（那是 b.socksListen，要绑
+// 0.0.0.0 的时候还得绑）。端口写 0 让内核选空闲端口，避免上一轮监听没收回时
+// bind 失败 —— 真机上这个坑在 Psiphon 上游踩过（见 session.go 的说明）。
+const warpBridgeListen = "127.0.0.1:0"
+
 // connectNativeOpenVPNWARPMode 是 WARP 模式 + OpenVPN 的完整入口。
 //
 // 顺序（每一步都是下一步的前提，不能换）：
@@ -144,9 +152,16 @@ func normalizeOVPNProto(p string) string {
 // 出口必然握手超时；而 ②③ 又必须在 ① 之后才知道 socksListen 能不能用。
 func (b *warpBackend) connectNativeOpenVPNWARPMode(
 	ctx context.Context, req Request, report func(string),
-	tunFD int, socksListen string,
+	tunFD int, userSocksListen string,
 ) (Result, error) {
-	_, cands, err := b.connectNativeWARPOpenVPN(ctx, tunFD, "", socksListen, report)
+	// 前置桥用自己的回环端口，不占用户的本地代理配置；用户的那个（可能绑
+	// 0.0.0.0）在 WARP 基隧道里另开，见下面 Dial 的传参。
+	bridgeListen := warpBridgeListen
+	if userSocksListen != "" && userSocksListen != bridgeListen {
+		report(fmt.Sprintf("本地代理监听 %s 在 WARP 前置就绪后另开（前置桥用 %s）",
+			userSocksListen, bridgeListen))
+	}
+	_, cands, err := b.connectNativeWARPOpenVPN(ctx, tunFD, "", bridgeListen, report)
 	if err != nil {
 		return Result{}, err
 	}
@@ -161,6 +176,10 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 		Proto:            req.Proto,
 		Endpoint:         req.Endpoint,
 		Prefer:           b.preferEndpoint(req.Proto),
+		PreferList:       b.loadVerified(req.Proto, 8),
+		OnVerified: func(endpoint string, bps int64) {
+			b.rememberVerified(req.Proto, endpoint, bps)
+		},
 		IPv6:             req.IPv6,
 		Sample:           2,
 		HandshakeTimeout: 20 * time.Second,
@@ -168,7 +187,7 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 		MinSpeedBps:      1_200_000,
 		SpeedTries:       1,
 		Budget:           60 * time.Second,
-		SocksListen:      socksListen,
+		SocksListen:      bridgeListen,
 		// 前置是后续流程的必经之路：起不来就不能静默降级，否则我们会拿到一条
 		// 「WARP 通了、但出口永远握不上手」的会话。
 		SocksRequired: true,
@@ -180,8 +199,27 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 	}
 	b.rememberEndpoint(req.Proto, baseSess.Endpoint)
 
+	// **桥的真实端口必须取回来**：传进去的是 "127.0.0.1:0"，内核选完端口后
+	// 只有 Session 知道实际地址。不取回来的话 mihomo 会去连 :0 —— 表现为
+	// 「出口永远握不上手」，而日志里只看得到「前置就绪」，看不出问题。
+	bridgeAddr := baseSess.InternalSocksAddr()
+	if bridgeAddr == "" {
+		baseSess.Close()
+		return Result{}, fmt.Errorf("WARP 前置的本地 SOCKS 没有拿到实际端口（内部错误）")
+	}
+	report(fmt.Sprintf("WARP 前置桥就绪：%s", bridgeAddr))
+
+	// 用户的「本地代理 / 局域网共享」：原生出口跑起来之后，再在用户指定的
+	// 地址上开一个监听，链式经 warp-bridge + OpenVPN 出口。不开的话这个开关
+	// 在 WARP + OpenVPN 下等于失效（老路径是开着的，不能因为改原生就丢功能）。
+	if userSocksListen != "" {
+		if !baseSess.ListenUserSocks(ctx, userSocksListen, report) {
+			report(fmt.Sprintf("本地代理监听 %s 起不来（不影响出口本身）", userSocksListen))
+		}
+	}
+
 	apiPort, mixedPort, kerr := b.startNativeWARPOpenVPNKernel(
-		ctx, spec, cands, tunFD, "", socksListen, 1280, report)
+		ctx, spec, cands, tunFD, "", bridgeAddr, 1280, report)
 	if kerr != nil {
 		baseSess.Close()
 		return Result{}, kerr

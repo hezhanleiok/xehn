@@ -4372,3 +4372,110 @@ if tunnel.config.EmitBytesTransferred && (sent > 0 || received > 0) {
 
 
 
+
+---
+
+## 65. 0.2.96：改对了引擎，改漏了调用方 —— 功能静默失效 3 个版本
+
+标记：`数据面地址替换` / `原生出站 0 次` / `OpenVPN 出口速度 0.3 MB/s`
+
+### 65.1 现场
+
+0.2.93 和 0.2.94 两轮都在做「WARP 模式 + OpenVPN 走 mihomo 原生出站」。
+代码写完了、测试也过了、日志里也有「出口自带握手/保活」这种话。但 0.2.95 的
+真机日志（`xhwarp-log-20261201-003553`，751 行）里：
+
+```
+[tunnel] 数据面地址替换：tun 192.0.2.111 ↔ 节点 10.211.1.x   ← 出现 9 次
+原生 openvpn 出站 / 原生出站                                  ← 出现 0 次
+```
+
+**两轮开发，一次都没生效。**
+
+### 65.2 根因
+
+引擎侧的入口判据（`warpbackend.go:439`）：
+
+```go
+if tunFD > 0 && socksListen != "" {
+    return b.connectNativeOpenVPNWARPMode(ctx, req, report, tunFD, socksListen)
+}
+```
+
+Kotlin 侧的同一个分支（`WarpVpnService.kt`，`openvpn && !s.isSubscription`）：
+
+```kotlin
+e.setTunFD(0)
+e.setSocksListen(if (s.localProxy || s.proxyLan) s.proxyListenAddr() else "")
+```
+
+两个条件全都是假。原因是那两行代码写于**自研包泵时代**，注释也写清了当时的
+理由（「VPN Gate 服务端按 PUSH_REPLY 下发的 ifconfig 回程，用 WARP 的
+172.16.0.2 建 tun 会被丢」）—— 那个理由对老路径是对的，但原生出站把地址
+实现收进内核自己的 netstack 了，系统 tun 只是「把 App 的包喂给 mihomo」的入口。
+
+**没人回头改这两行**，因为引擎侧改了、编译过了、单元测试也过了。
+单元测试不跨 Kotlin，这是结构性盲区。
+
+### 65.3 第二个坑：tun 地址
+
+即使把 `setTunFD(0)` 改掉，直接复用现有的 `establishTun(s, false, proto)`
+仍然不通。它给的是 `172.16.0.2/32`（WARP netstack 的设备地址），而
+mihomo 的 tun 入站写死：
+
+```go
+// subout/config.go:415
+"inet4-address": []string{"198.18.0.1/30"},
+```
+
+gVisor 收到「发往 172.16.0.2」的包发现不属于自己，直接丢弃 —— 表现是
+「连接成功、验证也过，但所有 App 上不了网」（第 19 节踩过一次，同一个坑）。
+
+所以必须加 `forMihomo` 参数，把 MTU 与地址都切到订阅模式那一套。
+
+### 65.4 第三个坑：传了 :0 却没读回来
+
+前置桥要先起一个内部 SOCKS5，为了让内核选端口传 `"127.0.0.1:0"`。
+但**必须**用 `Session.InternalSocksAddr()` 把实际端口读回来再喂给 mihomo：
+
+```go
+bridgeAddr := baseSess.InternalSocksAddr()
+```
+
+直接用传进去的 `"127.0.0.1:0"`，mihomo 会去连 `:0`，而日志里只看得到
+「前置就绪」，完全看不出问题。
+
+顺带：`SocksAddr()` 优先返回**面向用户**的监听（可能是 0.0.0.0），
+不能用来取桥地址。为此单独加了 `InternalSocksAddr()`。
+
+### 65.5 第四个坑：改原生把用户功能弄丢了
+
+`socksListen` 这一个字段以前承担两个职责：「出口前置」和「本地代理/局域网共享」。
+原生路径下它被前置桥占用了，用户的开关就静默失效。补了
+`Session.ListenUserSocks()` 单独开一个，并且**必须**用
+`startSocksAt(internal=false)` —— 它把监听记进 `userLn`，而 `SocksAddr()`
+优先取 `userLn`，界面显示、局域网判断全靠它。
+
+### 65.6 教训
+
+**改了「实现」，必须回头检查每个「调用方」的前置条件是否还成立。**
+
+这次的形状是：实现层（引擎）改对了，调用层（Kotlin）还停在旧前提上，
+而且调用层的旧前提**写得很清楚、很有道理**，所以没人怀疑它。
+
+三个可操作的护栏：
+
+1. **跨语言/跨层的判据，不能只在一边改。** 引擎入口的 `if` 条件里的每个变量，
+   都要确认另一侧真的设了。最好把这个条件本身写成显式函数（`nativeOpenVPNWARPMode()`），
+   让两边都能被测试引用。
+2. **老路径的注释要标版本有效期。** 那些「不能提前建 tun，因为…」的注释在
+   0.2.93 之后就只对兜底分支成立；没标明的话，它看起来永远是对的。
+3. **功能切换要留一行「切换成功了」的日志。** 本轮加的
+   `WARP 前置桥就绪：<addr>` 与
+   `WARP 模式 + OpenVPN：mihomo 原生出站接管 tun（fd=…）` 就是为了让
+   「到底走了哪条路」在日志里一眼可见 —— 这次正是因为只有老路径的日志、
+   没有新路径的日志，才拖了三个版本。
+
+护栏测试：`engine/endpoint_cache_test.go` 的
+`TestWARPOpenVPNSharesSubscribeTunAddress`（钉住三处前提）和
+`TestBridgeAddrComesFromSession`（钉住端口读回）。

@@ -137,12 +137,16 @@ type PsiphonOptions struct {
 	UnderlayProto    string // wg | awg | masque | masque-h2 | wwarp，默认 awg
 	UnderlayEndpoint string // 可选：钉死 ip:port
 	// UnderlayPrefer 是上游上一次成功的端点，会被排到候选最前（见 Options.Prefer）。
-	UnderlayPrefer   string
-	IPv6             bool
-	HandshakeTimeout time.Duration
-	VerifyTimeout    time.Duration
-	Budget           time.Duration
-	Report           func(string)
+	UnderlayPrefer string
+	// UnderlayPreferList / UnderlayOnVerified 见 Options.PreferList 与 OnVerified：
+	// 把「实测能过数据」的端点整批复用，避免每次连接都把 29 个端点重扫一遍。
+	UnderlayPreferList []string
+	UnderlayOnVerified func(endpoint string, bps int64)
+	IPv6               bool
+	HandshakeTimeout   time.Duration
+	VerifyTimeout      time.Duration
+	Budget             time.Duration
+	Report             func(string)
 }
 
 func (o *PsiphonOptions) report(msg string) {
@@ -160,8 +164,8 @@ type psiphonExit struct {
 	// 而 notice goroutine 与重建是并发的 —— chan 在这里必须能被重置，一旦重置就会
 	// 和读到旧 chan 的 goroutine 撞成数据竞态。标志位只增不减、可 Load/Store，
 	// 两侧等待本来就是 100~200ms 轮询，不需要即时唤醒。
-	readyFlag   atomic.Int32
-	lastErr     atomic.Pointer[string]
+	readyFlag atomic.Int32
+	lastErr   atomic.Pointer[string]
 	// reqRegion 是本会话请求的落地地区（"" = 自动）。
 	reqRegion string
 	// regionErr 非空表示「选中的地区本次它根本不去」：waitReady 立刻失败，
@@ -193,9 +197,9 @@ type psiphonExit struct {
 	//
 	// 成功回执来自 NoticeInfo("DialPacketTunnelChannel: established channel")；
 	// 失败回执来自 NoticeWarning("dial packet tunnel channel failed: ...")。
-	packetTunnel   bool
-	dataPlaneFlag  atomic.Int32
-	dataPlaneErr   atomic.Pointer[string]
+	packetTunnel  bool
+	dataPlaneFlag atomic.Int32
+	dataPlaneErr  atomic.Pointer[string]
 	// tunIface 是 packet tunnel 独占的那张网卡的缓存名（见 tunIfaceForCounters）。
 	// 用 atomic.Pointer 而不是 string：Counters 在采样协程上每 2 秒调一次，
 	// 而这里可能同时被连接协程写入，普通字段就是数据竞争。
@@ -1229,6 +1233,8 @@ func dialPsiphonOnceImpl(
 		Proto:            underlayProto,
 		Endpoint:         o.UnderlayEndpoint,
 		Prefer:           o.UnderlayPrefer,
+		PreferList:       o.UnderlayPreferList,
+		OnVerified:       o.UnderlayOnVerified,
 		Skip:             skip,
 		IPv6:             o.IPv6,
 		Sample:           2,
@@ -1453,6 +1459,8 @@ func OpenPsiphonUnderlay(ctx context.Context, o PsiphonOptions) (*Session, error
 		Proto:            o.UnderlayProto,
 		Endpoint:         o.UnderlayEndpoint,
 		Prefer:           o.UnderlayPrefer,
+		PreferList:       o.UnderlayPreferList,
+		OnVerified:       o.UnderlayOnVerified,
 		IPv6:             o.IPv6,
 		Sample:           2,
 		HandshakeTimeout: o.HandshakeTimeout,

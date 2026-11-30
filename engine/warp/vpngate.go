@@ -417,9 +417,9 @@ type ipWhoResult struct {
 	Success    bool   `json:"success"`
 	Type       string `json:"type"`
 	Connection struct {
-		ASN  int    `json:"asn"`
-		Org  string `json:"org"`
-		ISP  string `json:"isp"`
+		ASN int    `json:"asn"`
+		Org string `json:"org"`
+		ISP string `json:"isp"`
 	} `json:"connection"`
 	Security struct {
 		Proxy   bool `json:"proxy"`
@@ -527,6 +527,10 @@ type VPNGateFetchOptions struct {
 	UnderlayProto    string
 	UnderlayEndpoint string
 	UnderlayPrefer   string
+	// UnderlayPreferList / UnderlayOnVerified：复用「实测能过数据」的端点，
+	// 避免每次刷新都从 29 个随机端点重扫一遍（见 warp.Options.PreferList）。
+	UnderlayPreferList []string
+	UnderlayOnVerified func(endpoint string, bps int64)
 	// UnderlaySocks 非空 = **不建 WARP 隧道**，经这个本地 SOCKS5（订阅模式的
 	// mihomo mixed-port → 订阅节点）抓列表。
 	//
@@ -768,6 +772,8 @@ func dialFetchUnderlay(ctx context.Context, o VPNGateFetchOptions) (*Session, er
 			Proto:            proto,
 			Endpoint:         o.UnderlayEndpoint,
 			Prefer:           o.UnderlayPrefer,
+			PreferList:       o.UnderlayPreferList,
+			OnVerified:       o.UnderlayOnVerified,
 			IPv6:             o.IPv6,
 			Sample:           2,
 			HandshakeTimeout: handshake,

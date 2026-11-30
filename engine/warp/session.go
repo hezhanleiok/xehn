@@ -50,6 +50,20 @@ type Options struct {
 	// 唯一候选 —— 它也可能已经失效，后面的池子照试。受限网络里端点质量差异很大，
 	// 不记这个的话每次连接都要重新扫一遍、试掉一大半预算才碰到能过数据的端点。
 	Prefer string
+	// PreferList 是「历史上验证过能用」的端点列表（ip 或 ip:port），按好到差排。
+	//
+	// 与 Prefer 的区别是它记的是**整批**，不是一个：真机日志里每次连接都重新扫
+	// 29 个端点、每次扫出来的赢家还不一样（8.6.112.92 / .50 / .96 / .104 …），
+	// 因为池子是随机抽样的。只记一个赢家时，下一个赢家又得从头试一遍。
+	//
+	// 这里的端点全部来自 OnVerified 的实测（握手成功 + 出口验证通过），
+	// 所以直接排到候选最前面试，命中率高、省掉整轮扫描。
+	PreferList []string
+	// OnVerified 在某个端点**通过出口验证**时回调（不管速度是否达到地板）。
+	//
+	// 调用方用它把端点记进持久缓存：下一轮连接/刷新/测延迟就不用再扫一遍池子。
+	// bps 是本轮量到的吞吐，0 表示「没测速（未开速度地板或测不出来）」。
+	OnVerified func(endpoint string, bps int64)
 	// Skip 是本次不要试的端点（ip 或 ip:port）。Psiphon 叠加失败后「换一个端点
 	// 重试」用它跳过刚刚被掐断的那个 —— 同一个端点再试，大概率还是一样。
 	Skip string
@@ -147,13 +161,13 @@ type Session struct {
 	//
 	// 单独一个字段是必要的：Psiphon 会话里两个监听同时存在，界面要显示的是
 	// 「局域网里的电脑能不能连」的那一个（可能是 0.0.0.0），而不是内部那条。
-	userLn   net.Listener
+	userLn net.Listener
 	// hostResolveFirst：内部 SOCKS 桥连的是节点域名，先宿主解析（见 socksPath）。
 	hostResolveFirst bool
-	Endpoint string
-	ExitIP   string
-	Country  string
-	Colo     string
+	Endpoint         string
+	ExitIP           string
+	Country          string
+	Colo             string
 	// 隧道内一次 HTTPS 往返的耗时。
 	RTT time.Duration
 	// outer 是 WARP-in-WARP 的外层隧道（普通会话为 nil）。它只承载内层
@@ -252,7 +266,6 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 		return nil, err
 	}
 	o.report(fmt.Sprintf("候选端点 %d 个 × 端口 %v（%s），预算 %s", len(cands), o.Ports, o.Proto, o.Budget))
-
 	// 端口在外层、端点在内存：先在同一个端口上把候选试一遍，再换端口。
 	// 这样「端口被墙」的网络能在第一轮就排掉端口，而不用为每个端点把
 	// 四个端口都等一遍。
@@ -334,9 +347,29 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			//
 			// 只在 netstack 模式下测：fd 模式（系统 VPN）的隧道没有进程内 stack，
 			// 量不出来 —— 那种情况必须放行，不能把 0 当成「太慢」。
+			var verifiedBps int64
 			if o.MinSpeedBps > 0 && speedTried < speedTries && tn.stack() != nil {
 				bps := measureUnderlayBps(ctx, tn, 4, 6*time.Second)
 				speedTried++
+				verifiedBps = bps
+				// **低于地板时要复测一次再判**（0.2.96）。
+				//
+				// 探针方差极大，真机日志（2026-12-01 003553）里同一端点
+				// 8.35.211.218:2408 前后两次实测 54446 KB/s 与 1230 KB/s，
+				// 相差 44 倍；8.6.112.92 更是三次三个结论（2890 / 数据面不通 /
+				// 560）。只测一次就判死，等于把好端点按运气扔掉，然后继续往后扫
+				// —— 这正是用户说的「连接用时长」和「有些能用的被判超时」。
+				//
+				// 复测取两次里**大的**：我们要判断的是「它能不能跑起来」，
+				// 而不是「它的平均表现」。一次跑到地板以上就说明链路支持这个速度。
+				if bps > 0 && bps < o.MinSpeedBps {
+					if bps2 := measureUnderlayBps(ctx, tn, 4, 6*time.Second); bps2 > bps {
+						o.report(fmt.Sprintf("%s 复测 ≈%d KB/s（首次 ≈%d KB/s）",
+							endpoint, bps2/1024, bps/1024))
+						bps = bps2
+						verifiedBps = bps2
+					}
+				}
 				// bps == 0 = 测不出来（测速端点不可达等），不是「太慢」：
 				// 没有证据就不能否决一个已经通过出口验证的端点。
 				if bps > 0 && bps < o.MinSpeedBps {
@@ -345,6 +378,12 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 					}
 					o.report(fmt.Sprintf("%s 上游实测 ≈%d KB/s（低于 %d KB/s 地板），换下一个端点…",
 						endpoint, bps/1024, o.MinSpeedBps/1024))
+					// **没达到地板也要记账**：它已经过出口验证、是真能用的端点。
+					// 只记「达标」的话，下一轮还会从池子里重新抽一遍，把这个
+					// 已经证明可用的端点再找一次（真机日志里 13 次连接扫了 13 遍）。
+					if o.OnVerified != nil {
+						o.OnVerified(endpoint, bps)
+					}
 					continue
 				}
 				if bps > 0 {
@@ -352,6 +391,9 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 				} else {
 					o.report(fmt.Sprintf("%s 上游吞吐测不出来，按可用处理", endpoint))
 				}
+			}
+			if o.OnVerified != nil {
+				o.OnVerified(endpoint, verifiedBps)
 			}
 			s, aerr := accept(endpoint, body, why, start)
 			if aerr != nil {
@@ -372,6 +414,9 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			start := time.Now()
 			body, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
 			if passed {
+				if o.OnVerified != nil {
+					o.OnVerified(bestEndpoint, bestBps)
+				}
 				s, aerr := accept(bestEndpoint, body, why, start)
 				if aerr != nil {
 					return nil, aerr
@@ -405,6 +450,32 @@ func candidates(o Options) ([]netip.Addr, error) {
 	ips := expandPools(o.Sample)
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("端点池为空")
+	}
+	// 把「历史验证过能用」的端点整体排到池子前面（PreferList），再把「上一次
+	// 成功的那个」提到最前（Prefer）。两者都只是重排，不减少候选：
+	// 缓存也可能集体失效（换了网络、Cloudflare 调整），后面的池子照试。
+	if len(o.PreferList) > 0 {
+		head := make([]netip.Addr, 0, len(o.PreferList))
+		seen := make(map[netip.Addr]bool, len(o.PreferList))
+		for _, s := range o.PreferList {
+			if a, ok := parseEndpointIP(s); ok {
+				a = a.Unmap()
+				if !seen[a] {
+					seen[a] = true
+					head = append(head, a)
+				}
+			}
+		}
+		if len(head) > 0 {
+			tail := make([]netip.Addr, 0, len(ips))
+			for _, ip := range ips {
+				if !seen[ip] {
+					tail = append(tail, ip)
+				}
+			}
+			ips = append(head, tail...)
+			o.report(fmt.Sprintf("端点复用缓存：%d 个历史可用端点排到最前", len(head)))
+		}
 	}
 	if a, ok := parseEndpointIP(o.Prefer); ok {
 		out := make([]netip.Addr, 0, len(ips)+1)
@@ -664,11 +735,11 @@ func (s *Session) socksPath() socksPath {
 		if s.ovpn == nil {
 			if st := s.tn.stack(); st != nil {
 				return socksPath{
-			dial:             st.tnet.DialContext,
-			inTunnel:         true,
-			tnet:             st.tnet,
-			hostResolveFirst: s.hostResolveFirst,
-		}
+					dial:             st.tnet.DialContext,
+					inTunnel:         true,
+					tnet:             st.tnet,
+					hostResolveFirst: s.hostResolveFirst,
+				}
 			}
 		}
 	}
@@ -694,6 +765,45 @@ func (s *Session) SocksAddr() string {
 		return s.ln.Addr().String()
 	}
 	return ""
+}
+
+// InternalSocksAddr 返回**内部** SOCKS 监听的真实地址（没开则为空）。
+//
+// 与 SocksAddr 的区别：SocksAddr 优先返回面向用户的那个（可能是 0.0.0.0），
+// 而这里只认内部监听 —— WARP + OpenVPN 原生出站要靠它把 mihomo 的
+// warp-bridge 指向「前置桥」。传 "127.0.0.1:0" 时真实端口只有这里能拿到。
+func (s *Session) InternalSocksAddr() string {
+	if s == nil || s.ln == nil {
+		return ""
+	}
+	return s.ln.Addr().String()
+}
+
+// ListenUserSocks 在 addr 上开一个面向用户的 SOCKS5（本地代理 / 局域网共享）。
+//
+// 老路径（自研包泵）是把这个地址直接传给 Dial 的 SocksListen，原生路径下
+// 那个参数被内部前置桥占用了，所以必须单独开一个 —— 否则 WARP + OpenVPN
+// 走原生之后「本地代理 / 局域网共享」这个开关就静默失效了。
+//
+// 失败不致命（返回 false 并写日志）：出口本身已经可用，不能因为一个可选功能
+// 起不来就把整次连接判失败。
+func (s *Session) ListenUserSocks(ctx context.Context, addr string, report func(string)) bool {
+	if s == nil || addr == "" {
+		return false
+	}
+	if s.userLn != nil {
+		return true
+	}
+	// **必须用 startSocksAt(internal=false)**：它把监听记进 userLn，
+	// 而 SocksAddr()（界面显示、局域网共享判断都读它）优先取 userLn。
+	// 直接调 StartInternalSocks 会记进 ln，把前置桥的地址顶掉。
+	if !s.startSocksAt(ctx, addr, report, nil, false) {
+		return false
+	}
+	if report != nil {
+		report(fmt.Sprintf("本地 SOCKS5 已监听 %s（经 WARP + 出口）", s.userLn.Addr().String()))
+	}
+	return true
 }
 
 // Close 拆掉隧道与本地监听。

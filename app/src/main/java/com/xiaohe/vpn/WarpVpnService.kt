@@ -173,6 +173,27 @@ class WarpVpnService : VpnService() {
          */
         private const val SUB_TUN_MTU = 1280
 
+        /**
+         * WARP 模式 + OpenVPN 原生出站时，交给 mihomo 的 tun 地址。
+         *
+         * 必须等于 `subout.BuildConfig` 写死的 `tun.inet4-address`（198.18.0.1/30）：
+         * mihomo 不读 fd 上的地址，gVisor 收到「发往非自己地址」的包会直接丢弃。
+         * 所以这里和订阅模式用同一套口径，只是「前置」从订阅节点换成了 WARP netstack。
+         */
+        private const val OPENVPN_WARP_TUN_V4 = SUB_TUN_V4
+
+        /**
+         * WARP + OpenVPN 原生出站的**出口前置** SOCKS 监听地址。
+         *
+         * 引擎（`connectNativeOpenVPNWARPMode`）会在它上面开一个本地 SOCKS5，
+         * mihomo 的 `warp-bridge` 出站指向它 —— 所有节点与出口都经 WARP netstack
+         * 拨出。端口写 0 让内核选空闲端口，避免上一个监听没收回时 bind 失败。
+         *
+         * 引擎侧的判据是 `tunFD > 0 && socksListen != ""`：写成 "" 会直接退回
+         * 自研包泵（0.2.95 及之前就是这样，日志里 0 次原生出站）。
+         */
+        private const val OPENVPN_WARP_BRIDGE_LISTEN = "127.0.0.1:0"
+
         /** 看门狗多久看一次快照。 */
         private const val WATCHDOG_TICK_MS = 5_000L
         /** 自动重连的统计窗口与上限：5 分钟内最多 3 次。 */
@@ -605,7 +626,7 @@ class WarpVpnService : VpnService() {
             //    系统 tun 只是「把 App 的包喂给 mihomo」的入口，地址用订阅模式的
             //    198.18.0.1/30 即可 —— 与纯节点订阅模式完全一样。
             //    这样也免掉了「先握手、再要求系统建 tun」这一轮往返。
-            val fd = establishTun(s, false, proto)
+            val fd = establishTun(s, false, proto, forMihomo = true)
             if (fd < 0) {
                 EngineBridge.note("[vpn] 系统 VPN 建立失败（未授权或被系统拒绝），已中止连接")
                 e.setVPNState(false)
@@ -644,20 +665,65 @@ class WarpVpnService : VpnService() {
             EngineBridge.note("[vpn] Psiphon 出口：先建上游，就绪后再建系统 VPN")
             EngineBridge.refresh(e)
         } else if (openvpn && !s.isSubscription) {
-            // 2) OpenVPN 出口：**不能提前建 tun**。
+            // 2) WARP 模式 + OpenVPN 出口（0.2.96 起与订阅模式一样走 mihomo 原生出站）。
             //
-            //    VPN Gate 的服务端按它 PUSH_REPLY 下发的 ifconfig 地址（10.x.x.x/24）
-            //    回程；用 WARP 的 172.16.0.2 建 tun 的话，回程包会被服务端丢在自己的
-            //    路由里，表现就是「握手成功、什么都打不开」。地址只有握手之后才知道，
-            //    所以这里先把 tun 置 0（基础协议退成 netstack），等引擎回调
-            //    TunProvider 时再用真实地址 establish。
+            //    **这里以前是 setTunFD(0)：那是自研包泵时代的前提。**
+            //    老路径不能提前建 tun，因为 OpenVPN 是路由式隧道：服务端按
+            //    PUSH_REPLY 下发的 ifconfig 地址（10.x.x.x/24）回程，用 WARP 的
+            //    172.16.0.2 建 tun 会让回程包死在服务端路由里。
+            //
+            //    原生出站把这件事收进内核了（它自己 newIPStack(push.Prefixes, mtu)
+            //    在进程内实现服务端下发的地址，完全不依赖系统 tun 的 ifconfig），
+            //    系统 tun 只是「把 App 的包喂给 mihomo」的入口。
+            //
+            //    但 0.2.93 只改了引擎侧，这里仍是 setTunFD(0) → 引擎拿不到 fd，
+            //    `connectOpenVPN` 的 `tunFD > 0 && socksListen != ""` 判据不成立，
+            //    于是**永远退回自研包泵**。真机日志（2026-12-01 003553）的证据：
+            //    9 次「数据面地址替换：tun 192.0.2.111 ↔ 节点 10.211.1.x」、
+            //    0 次「原生出站」。用户反复反馈的「OpenVPN 出口速度很慢」
+            //    （实测 339 / 333 / 745 / 245 / 83 / 281 / 290 / 256 KB/s，
+            //    几乎全在 0.1–0.3 MB/s）就是自研包泵 + gVisor 外层单流的结果。
+            //
+            //    tun 地址必须用 **198.18.0.1/30**（与订阅模式同一套）：
+            //    mihomo 的 tun 入站写死 inet4-address 198.18.0.1/30（见
+            //    subout/config.go），用 172.16.0.2 会被 gVisor 静默丢弃。
+            val fd = establishTun(s, false, proto, forMihomo = true)
+            if (fd < 0) {
+                EngineBridge.note("[vpn] 系统 VPN 建立失败（未授权或被系统拒绝），已中止连接")
+                e.setVPNState(false)
+                EngineBridge.refresh(e)
+                stopForegroundCompat()
+                stopSelf()
+                return
+            }
+            e.setTunFD(fd.toLong())
+            e.setVPNState(true)
+            e.setTimeout(s.timeoutSec.toLong())
+            // **SOCKS 监听地址在这里是出口的前置**：引擎会在它上面开一个本地
+            // SOCKS5，mihomo 的 socks5 出站（warp-bridge）指向它，所有节点与出口
+            // 都经 WARP netstack 拨出。写 "" 会让原生分支直接不成立。
+            //
+            // 用回环 + 端口 0（内核选空闲端口）：这个监听只给 warp-bridge 用，
+            // 不该暴露给用户；用户要的「本地代理/局域网共享」另有一条路。
+            e.setSocksListen(OPENVPN_WARP_BRIDGE_LISTEN)
+            EngineBridge.installTunProvider(this, null)
+            EngineBridge.note(
+                "[vpn] WARP 模式 + OpenVPN：mihomo 原生出站接管 tun（fd=$fd，" +
+                    "地址 $OPENVPN_WARP_TUN_V4/30），前置 SOCKS 在 $OPENVPN_WARP_BRIDGE_LISTEN"
+            )
+            EngineBridge.refresh(e)
+        } else if (openvpn) {
+            // 2) 兜底：既不是订阅也不是「WARP + OpenVPN」时仍走老路（自研包泵）。
+            //
+            //    这一支理论上不可达（上面两支已覆盖 openvpn 的全部组合），
+            //    保留它是因为 `s.isSubscription` 与 UI 的出口开关在极端情况下
+            //    可能短暂不一致；宁可退回能用的老路，也不要直接连不上。
             e.setTunFD(0)
             e.setVPNState(false)
             e.setTimeout(s.timeoutSec.toLong())
-            // 同上：节点出口下也要能开本地代理 / 局域网共享（拨号走这条节点）。
             e.setSocksListen(if (s.localProxy || s.proxyLan) s.proxyListenAddr() else "")
             EngineBridge.installTunProvider(this, openvpnTunProvider)
-            EngineBridge.note("[vpn] OpenVPN 出口：先握手拿地址，再建系统 VPN")
+            EngineBridge.note("[vpn] OpenVPN 出口（老路径）：先握手拿地址，再建系统 VPN")
             EngineBridge.refresh(e)
         } else {
             // 2) 建系统 VPN。失败就明确报错，不进入连接流程。
@@ -1667,12 +1733,39 @@ class WarpVpnService : VpnService() {
      * 换点前先 [closeTun]：新 tun 建立时旧的一定要先关掉，否则旧 fd 会一直挂在
      * 系统 VPN 上，几次之后 fd 号被复用，谁关谁都说不清了。
      */
-    private fun establishTun(s: AppSettings, psiphon: Boolean, proto: String): Int {
+    /**
+     * 为 mihomo 的 tun 入站建系统 VPN（订阅模式 / WARP 模式 + OpenVPN 都用它）。
+     *
+     * 只做一件事：把「MTU 1280 + 地址 198.18.0.1/30」这两个与内核配置强绑定的
+     * 参数固定下来，避免调用点各自传错（0.2.95 之前 WARP + OpenVPN 用 172.16.0.2，
+     * gVisor 直接丢包）。
+     */
+    private fun establishTunForMihomo(s: AppSettings, proto: String): Int =
+        establishTun(s, false, proto, forMihomo = true)
+
+    /**
+     * 建立系统 VPN 并返回 fd。
+     *
+     * [forMihomo] 为 true 时按「mihomo 原生出站的 tun 入站」建：MTU 与地址都取
+     * 订阅模式那套（1280 / 198.18.0.1/30），因为内核的 `tun.inet4-address`
+     * 写死了 198.18.0.1/30，地址不一致会被 gVisor 静默丢弃。
+     *
+     * WARP 模式 + OpenVPN（0.2.96 起）就走这条路：系统的 tun 只是「把 App 的包
+     * 喂给 mihomo」的入口，OpenVPN 服务端下发的 ifconfig 由内核自己的 netstack
+     * 实现，与这张网卡的地址无关。
+     */
+    private fun establishTun(
+        s: AppSettings,
+        psiphon: Boolean,
+        proto: String,
+        forMihomo: Boolean = false,
+    ): Int {
         // MASQUE 的 tun MTU 必须比普通模式小：每个 IP 包会封装成一个 CONNECT-IP
         // DATAGRAM（+ contextID + QUIC + UDP + IP 头），1280 的内层包在外层 v6
         // 路径上直接超限被丢 —— 见 engine/warp/masque.go 的 masqueMaxTunMTU。
         val mtu = when {
             psiphon -> PSIPHON_TUN_MTU
+            forMihomo -> SUB_TUN_MTU
             proto.startsWith("masque") -> masqueTunMtu(s)
             // 订阅模式：tun MTU 必须与内核配置里的 tun.mtu 一致。
             // subout.BuildConfig 对订阅模式固定写 1280（出站链路的封装余量按 1280
@@ -1698,8 +1791,8 @@ class WarpVpnService : VpnService() {
         // 现象正是用户报的「已连接、出口 IP 获取中、上下行 0 B/s」。
         // 订阅出口：tun 地址必须等于 mihomo 的 tun 本地地址（dns.FakeIPRange 取 /30
         // → 198.18.0.1/30），否则 gVisor 栈不认这张网卡。
-        val tunV4 = if (s.isSubscription) SUB_TUN_V4 else TUN_ADDR_V4
-        val tunBits = if (s.isSubscription) 30 else 32
+        val tunV4 = if (s.isSubscription || forMihomo) SUB_TUN_V4 else TUN_ADDR_V4
+        val tunBits = if (s.isSubscription || forMihomo) 30 else 32
         // 同上（见 establishOpenVpnTun 的说明）：MTU < 1280 的接口不能配 v6 地址。
         // MASQUE 走 v6 传输时 tun MTU 是 1160，旧代码在 s.ipv6=true 下只给一组
         // 候选（带 v6）→ 每次都抛 Cannot set address 且没有任何回退，

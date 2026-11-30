@@ -84,6 +84,14 @@ type warpBackend struct {
 	// 每个协议上一次成功用过的端点（proto -> "ip:port"），落盘在 workDir。
 	// 下次连接把它排到候选最前面，避免每次重扫一遍才碰上能过数据的端点。
 	lastGood map[string]string
+	// 每个协议**整批**验证过能用的端点（proto -> ["ip:port", ...]，好到差），
+	// 落盘在 workDir 的 endpoint-pool.json。
+	//
+	// 与 lastGood 的分工：lastGood 只记「上一次赢的那个」，用于把它提到队首；
+	// 这里是「所有实测过能过数据的」，用于让下一轮跳过整池扫描 ——
+	// 真机日志里 13 次连接各扫了一遍 29 个端点，赢家每次都不一样，只记冠军
+	// 等于每轮都要重新发现一次。
+	verified []verifiedEndpoint
 	// VPN Gate 节点缓存（OpenVPN 出口的候选池）。懒加载，落盘在 workDir。
 	vpnGate *warp.VPNGateCache
 
@@ -262,6 +270,10 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 		return warp.FetchVPNGate(ctx, warp.VPNGateFetchOptions{
 			UnderlayProto:    "awg",
 			UnderlayPrefer:   b.preferEndpoint("awg"),
+			UnderlayPreferList: b.loadVerified("awg", 8),
+			UnderlayOnVerified: func(endpoint string, bps int64) {
+				b.rememberVerified("awg", endpoint, bps)
+			},
 			UnderlaySocks:    underlaySocks,
 			HandshakeTimeout: handshake,
 			// 40s：vpngate.net 经 WARP 到日本再回源，实测经常 20s 以上；
@@ -447,6 +459,7 @@ func (b *warpBackend) connectOpenVPN(
 	// 等于把网络质量的随机性直接甩给用户；这里最多试 openvpnMaxTries 个。
 	const openvpnMaxTries = 5
 	prefer := b.preferEndpoint(req.Proto)
+	preferList := b.loadVerified(req.Proto, 8)
 	ids = b.freshOpenVPNIDs(ids, report)
 
 	tried := 0
@@ -471,6 +484,10 @@ func (b *warpBackend) connectOpenVPN(
 			UnderlayProto:    req.Proto,
 			UnderlayEndpoint: req.Endpoint,
 			UnderlayPrefer:   prefer,
+			UnderlayPreferList: preferList,
+			UnderlayOnVerified: func(endpoint string, bps int64) {
+				b.rememberVerified(req.Proto, endpoint, bps)
+			},
 			IPv6:             req.IPv6,
 			HandshakeTimeout: handshake,
 			VerifyTimeout:    10 * time.Second,
@@ -667,9 +684,48 @@ type OpenVPNProbe struct {
 	// Bps 是握手后经该节点下载实测的吞吐（字节/秒）；0 = 握手成功但测不出。
 	Bps int64 `json:"bps,omitempty"`
 	// Note 是「握手成功但没测到速度」的具体原因（DNS/TCP/TLS/没数据），只写日志。
-	Note  string `json:"-"`
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	Note string `json:"-"`
+	// Upstream 表示这次失败发生在**外层拨号**（我们连不到节点），不是节点拒绝。
+	//
+	// 两者的处理完全不同：节点拒绝（AUTH_FAILED / 握手被拒）说明它真的不可用，
+	// 进 10 分钟黑名单；外层超时说明我们自己的前置没通，节点的真实状态未知，
+	// 绝不能记账 —— 否则 WARP 上游抖一下就把整批节点拉黑了。
+	Upstream bool   `json:"upstream,omitempty"`
+	OK       bool   `json:"ok"`
+	Error    string `json:"error,omitempty"`
+}
+
+// isUnderlayFailure 判断一次节点失败是否**没有拿到节点的结论**。
+//
+// 真机日志（2026-12-01 003553）里 48 个失败的两个大类：
+//
+//	经 WARP 连接节点失败: context deadline exceeded   19  ← 我们拨不到（前置没通）
+//	OpenVPN 握手失败: read hard reset response after 11 retransmits:
+//	                 context deadline exceeded         6  ← 传输层还在重传，时间到了被掐
+//	OpenVPN 握手失败: context deadline exceeded        6  ← 同上
+//	OpenVPN 握手失败: AUTH_FAILED                     15  ← 节点明确拒绝，这才是真死
+//
+// 前两类共 31 个**都不是节点的结论**：32 个失败节点的耗时全都打满 12s，
+// 说明它们是「时间到了」而不是「对面说了不行」。只有 AUTH_FAILED（以及
+// 明确的协议拒绝）才是节点真实的回应。
+//
+// 所以判据是「有没有拿到明确的拒绝」：没有 → 未判定，不进黑名单。
+func isUnderlayFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	// 外层拨号没通：节点状态完全未知。
+	if strings.Contains(s, "连接节点失败") {
+		return true
+	}
+	// 超时类：时间到了被我们掐掉，不是对端的结论。
+	if strings.Contains(s, "context deadline exceeded") ||
+		strings.Contains(s, "timeout") ||
+		strings.Contains(s, "i/o timeout") {
+		return true
+	}
+	return false
 }
 
 // TestOpenVPNNodes 对一组节点做**真实 OpenVPN 握手**测试：只握手，不建系统 VPN、
@@ -734,6 +790,10 @@ func (b *warpBackend) TestOpenVPNNodes(
 		under, err = warp.OpenUnderlayWithFallback(ctx, warp.OpenVPNOptions{
 			UnderlayProto:    proto,
 			UnderlayPrefer:   b.preferEndpoint(proto),
+			UnderlayPreferList: b.loadVerified(proto, 8),
+			UnderlayOnVerified: func(endpoint string, bps int64) {
+				b.rememberVerified(proto, endpoint, bps)
+			},
 			HandshakeTimeout: handshake,
 			// 出口验证现在先试 IP 字面量（不需要 DNS），1-2 秒就能出结论；
 			// 6s 足够两个 IP 档各试一次，失败也能更快换端点（原来 8s 被 DNS 吃满，
@@ -830,7 +890,21 @@ dispatch:
 			}
 			if perr != nil {
 				p.Error = perr.Error()
-				b.markOpenVPNFailed(id)
+				p.Upstream = isUnderlayFailure(perr)
+				// **上游没接通不等于节点坏了**（0.2.96）。
+				//
+				// 真机日志（2026-12-01 003553）里 48 个失败节点中 19 个是
+				// `经 WARP 连接节点失败: context deadline exceeded` —— 这是我们
+				// 拨不到节点，节点的真实状态未知。把它们也拉黑 10 分钟，等于
+				// 「WARP 前置抖了一下，整批节点被判死」，用户看到的就是
+				// 「我总感觉有些能用的节点被判超时了」。
+				//
+				// 所以这一支只报告、不记账：下一轮连接照样会试它们。
+				if !p.Upstream {
+					b.markOpenVPNFailed(id)
+				} else {
+					b.clearOpenVPNFailure(id)
+				}
 			} else {
 				b.clearOpenVPNFailure(id)
 			}
@@ -969,6 +1043,11 @@ func probeSummary(p OpenVPNProbe) string {
 		}
 		return fmt.Sprintf("握手成功 %dms · 速度未测", p.MS)
 	}
+	if p.Upstream {
+		// 明确写「未判定」：这条不是节点的结论，是我们前置没通。
+		// 用户看到的「有些能用的节点被判超时」大半是这一类。
+		return "未判定（前置未接通：" + p.Error + "）"
+	}
 	return "失败：" + p.Error
 }
 
@@ -1078,6 +1157,208 @@ func loadEndpointCache(path string) map[string]string {
 // defaultHandshakeTimeout 与电脑版 TimeoutSec 的默认值（2s）同量级，但手机
 // 网络 RTT 更大，给到 3s，否则好端点会被自己的超时误判掉。
 const defaultHandshakeTimeout = 3 * time.Second
+
+// ---------------------------------------------------------------------------
+// 已验证端点池（endpoint-pool.json）
+//
+// 为什么需要它：真机日志（2026-12-01 003553）里，一次「刷新节点 → 测延迟 →
+// 连接」串下来，`候选端点 29 个` 这行出现了 13 次，每次都要从随机抽样的池子里
+// 重新发现「哪个端点能过数据」。而每次扫出来的赢家还都不一样，因为
+// expandV4 每次都 rand.Shuffle 后取前 N 个。
+//
+// 更糟的是扫描成本：8.35.211.218 那次 54 MB/s 的端点，换个时刻只量到 1.2 MB/s
+// 就被判「低于地板」扔掉 —— 也就是说**每轮都在重新抽奖，而抽奖又不准**。
+//
+// 所以把「通过出口验证」这件事落盘：不管速度达不达标，能过数据就是能过数据。
+// 下一轮直接把这一批排到候选最前面，省掉整池扫描；它们真失效了，后面的池子照试。
+// ---------------------------------------------------------------------------
+
+// verifiedEndpoint 是端点池里的一条记录。
+type verifiedEndpoint struct {
+	// Addr 是 "ip:port"。
+	Addr string `json:"addr"`
+	// Proto 记它是经哪种协议验证的（awg / wg / masque…）。同一台服务器上
+	// awg 通不代表 masque 通，混用会让「复用」变成「必然超时」。
+	Proto string `json:"proto"`
+	// Bps 是那次量到的吞吐（0 = 当时没测速）。
+	Bps int64 `json:"bps"`
+	// At 是最后一次验证成功的时间（Unix 秒），用于淘汰老记录。
+	At int64 `json:"at"`
+}
+
+// verifiedPoolPath 是端点池缓存文件。
+func (b *warpBackend) verifiedPoolPath() string {
+	return filepath.Join(b.workDir, "endpoint-pool.json")
+}
+
+// verifiedPoolTTL 是端点记录的有效期。
+//
+// 6 小时：Cloudflare 的 anycast 端点在一天内的可用性变化不大，但运营商层面
+// 的封锁/CDN 调度会变。太短等于没缓存，太长会让「全都失效了」的连接卡在
+// 一批死端点上一遍遍重试（`PreferList` 只重排、不排除，所以最坏情况是多花
+// 几个握手超时，不会连不上）。
+const verifiedPoolTTL = 6 * time.Hour
+
+// verifiedPoolMax 是池子最多留几条。每条一个握手就能试完，多了没意义。
+const verifiedPoolMax = 24
+
+// loadVerified 读出某协议的可用端点，按「快→慢、新→旧」排好，最多 limit 条。
+func (b *warpBackend) loadVerified(proto string, limit int) []string {
+	b.mu.Lock()
+	if b.verified == nil {
+		b.verified = loadVerifiedPool(b.verifiedPoolPath())
+	}
+	list := append([]verifiedEndpoint(nil), b.verified...)
+	b.mu.Unlock()
+
+	now := time.Now().Unix()
+	type cand struct {
+		addr string
+		bps  int64
+		at   int64
+	}
+	kept := make([]cand, 0, len(list))
+	for _, v := range list {
+		if v.Proto != proto || v.Addr == "" {
+			continue
+		}
+		if now-v.At > int64(verifiedPoolTTL/time.Second) {
+			continue
+		}
+		kept = append(kept, cand{v.Addr, v.Bps, v.At})
+	}
+	// 快的在前；没测出速度的（0）当作中等，别因为「没数据」把好端点排到最后。
+	sort.SliceStable(kept, func(i, j int) bool {
+		bi, bj := kept[i].bps, kept[j].bps
+		if bi == 0 {
+			bi = 1
+		}
+		if bj == 0 {
+			bj = 1
+		}
+		if bi != bj {
+			return bi > bj
+		}
+		return kept[i].at > kept[j].at
+	})
+	if limit > 0 && len(kept) > limit {
+		kept = kept[:limit]
+	}
+	out := make([]string, 0, len(kept))
+	for _, c := range kept {
+		out = append(out, c.addr)
+	}
+	return out
+}
+
+// rememberVerified 把一个「实测能过数据」的端点记进池子并落盘。
+func (b *warpBackend) rememberVerified(proto, endpoint string, bps int64) {
+	if proto == "" || endpoint == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.verified == nil {
+		b.verified = loadVerifiedPool(b.verifiedPoolPath())
+	}
+	now := time.Now().Unix()
+	updated := false
+	for i := range b.verified {
+		if b.verified[i].Addr == endpoint && b.verified[i].Proto == proto {
+			// 同一条记录：刷新时间与速度。速度取历史最大值 —— 探针本身
+			// 方差极大（同一端点实测 54 MB/s 与 1.2 MB/s，相差 44 倍），
+			// 记最小值会把好端点永久标成慢端点。
+			if bps > b.verified[i].Bps {
+				b.verified[i].Bps = bps
+			}
+			b.verified[i].At = now
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		b.verified = append(b.verified, verifiedEndpoint{
+			Addr: endpoint, Proto: proto, Bps: bps, At: now,
+		})
+	}
+	// 淘汰：先按协议分组，每组超出的按「慢且旧」删。
+	if len(b.verified) > verifiedPoolMax*4 {
+		b.trimVerifiedLocked(now)
+	}
+	snapshot := append([]verifiedEndpoint(nil), b.verified...)
+	b.mu.Unlock()
+
+	data, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(b.verifiedPoolPath()), 0o755)
+	_ = os.WriteFile(b.verifiedPoolPath(), data, 0o600)
+}
+
+// trimVerifiedLocked 裁掉过期与过多的记录。调用方必须持有 b.mu。
+func (b *warpBackend) trimVerifiedLocked(now int64) {
+	ttl := int64(verifiedPoolTTL / time.Second)
+	byProto := map[string][]verifiedEndpoint{}
+	for _, v := range b.verified {
+		if now-v.At <= ttl {
+			byProto[v.Proto] = append(byProto[v.Proto], v)
+		}
+	}
+	out := make([]verifiedEndpoint, 0, len(b.verified))
+	for _, list := range byProto {
+		sort.SliceStable(list, func(i, j int) bool {
+			bi, bj := list[i].Bps, list[j].Bps
+			if bi == 0 {
+				bi = 1
+			}
+			if bj == 0 {
+				bj = 1
+			}
+			return bi > bj
+		})
+		if len(list) > verifiedPoolMax {
+			list = list[:verifiedPoolMax]
+		}
+		out = append(out, list...)
+	}
+	b.verified = out
+}
+
+// forgetVerified 把某协议的端点池整体清掉（端点集体失效时用）。
+func (b *warpBackend) forgetVerified(proto string) {
+	b.mu.Lock()
+	if b.verified == nil {
+		b.verified = loadVerifiedPool(b.verifiedPoolPath())
+	}
+	kept := make([]verifiedEndpoint, 0, len(b.verified))
+	for _, v := range b.verified {
+		if v.Proto != proto {
+			kept = append(kept, v)
+		}
+	}
+	b.verified = kept
+	snapshot := append([]verifiedEndpoint(nil), b.verified...)
+	b.mu.Unlock()
+	data, err := json.MarshalIndent(snapshot, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(b.verifiedPoolPath()), 0o755)
+	_ = os.WriteFile(b.verifiedPoolPath(), data, 0o600)
+}
+
+// loadVerifiedPool 读端点池文件（读不到/解析失败都当空池）。
+func loadVerifiedPool(path string) []verifiedEndpoint {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var out []verifiedEndpoint
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil
+	}
+	return out
+}
 
 // SetTimeout 设置单端点握手超时（秒）。0 表示用默认值。
 func (b *warpBackend) SetTimeout(sec int) {
@@ -1820,6 +2101,10 @@ func (b *warpBackend) connectPsiphon(
 		UnderlayProto:    req.Proto,
 		UnderlayEndpoint: req.Endpoint,
 		UnderlayPrefer:   b.preferEndpoint(req.Proto),
+		UnderlayPreferList: b.loadVerified(req.Proto, 8),
+		UnderlayOnVerified: func(endpoint string, bps int64) {
+			b.rememberVerified(req.Proto, endpoint, bps)
+		},
 		IPv6:             req.IPv6,
 		HandshakeTimeout: handshake,
 		VerifyTimeout:    8 * time.Second,
