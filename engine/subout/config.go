@@ -42,6 +42,23 @@ type Options struct {
 	BridgeAddr string
 	// Proxies 是 Clash 格式的节点定义（来自订阅，字段原样透传）。
 	Proxies []map[string]any
+	// Egress 是叠加在订阅节点之上的**最终出口**，与电脑版的
+	// `openvpn outbound + dialer-proxy` 完全同构：
+	//
+	//	应用 → tun → mihomo → 出口 outbound（原生 openvpn）
+	//	                        └─ dialer-proxy: 订阅节点组 → 节点
+	//
+	// 与老路径的区别（老路径还在，见 warp/openvpn.go 的自研包泵）：
+	//
+	//	老：系统 tun ← 我们自己的包泵 ← ovpn.Client ← 本地 SOCKS ← mihomo ← 节点
+	//	新：系统 tun ← mihomo(tun 入站) → openvpn outbound ← dialer-proxy 组 ← 节点
+	//
+	// 新路径的关键收益不是「不断」（保活我们并不比原生弱），而是**断开后的
+	// 恢复代价**：原生 outbound 在物理读写失败时只清掉 client/tunDevice
+	// （openvpn.go startPacketLoops 的 stop()），下一次 DialContext 会重新
+	// run() 握手 —— 系统 tun 和 VPN 全程不动。老路径读侧一死，整个会话就判
+	// 失败，看门狗要走「关 tun + 整条重连」，真机实测 30–70 秒。
+	Egress *EgressSpec
 	// Group 是策略组名（默认 "订阅出口"）。
 	Group string
 	// Select 指定默认选中的节点名；空 = 组的第一个。
@@ -56,6 +73,124 @@ type Options struct {
 // bridgeName 是本地 SOCKS5 桥在配置里的名字。
 const bridgeName = "warp-bridge"
 
+// openvpnEgressName 是原生 openvpn 出站在配置里的名字。
+//
+// **必须与策略组名不同**：mihomo 会拒绝「select 组里列出它自己」
+// （`loop is detected in ProxyGroup`）。电脑版同样分成
+// mihomoOpenVPNName="OpenVPN Exit" / mihomoOpenVPNGroup="OPENVPN" 两个名字。
+const openvpnEgressName = "openvpn-exit"
+
+// baseGroupName 是「订阅节点」策略组，原生出站的 dialer-proxy 指向它。
+//
+// **指向组而不是某一个节点**，这是有意的：组的选中项可以由 controller API
+// 热切换（`PUT /proxies/{组}`），而 dialer-proxy 里的名字是配置期解析的。
+// 指向组 = 换前置不用重建整份配置、不用重启内核，也不用把用户的连接踢掉。
+const baseGroupName = "订阅节点"
+
+// 导出给上层与测试用：出口名与前置组名是**跨包合同**（引擎要拿它们调
+// controller API 换前置、测试要断言解析结果），重复写字符串迟早会不一致。
+const (
+	OpenVPNEgressName = openvpnEgressName
+	BaseGroupName     = baseGroupName
+)
+
+// EgressSpec 描述一个「原生 outbound 出口」。
+//
+// 只放**与协议无关的公共字段 + 一份 Clash 出站定义**：本包不认识 OpenVPN 的
+// 具体参数，它只负责把这份定义接进 mihomo 配置、把 dialer-proxy 串好。
+// 具体字段由上层（engine）按电脑版 mihomoOpenVPNProxy 的同一套口径生成，
+// 这样「哪些参数透传」只有一个地方需要维护。
+type EgressSpec struct {
+	// Proxy 是 Clash 格式的出口出站定义（`type: openvpn` 等），由上层生成。
+	// 这里**不填 dialer-proxy**：本包会按实际选中的前置补上。
+	Proxy map[string]any
+	// Direct 为真时出口直接拨出（不经前置节点），用于「出口直连」的排障对比。
+	Direct bool
+}
+
+// egressAltSuffix 是备选出口名字的后缀分隔符。
+//
+// 换出口节点为什么是「预先渲染多个备选」而不是「换掉那一个再重载配置」——
+// 两条依据都来自 mihomo v1.19.34 源码，缺一条这个设计就不成立：
+//
+//	① 重载不会关闭旧实例：hub/executor.ApplyConfig → tunnel.UpdateProxies
+//	   只是 `proxies = newProxies`（tunnel/tunnel.go:230-235）整体替换 map，
+//	   全项目**没有任何地方对旧 proxy 调 Close**（`grep -rn "Close()"` 在
+//	   tunnel/ 与 hub/ 里只有连接级的调用）。原生 openvpn 出站的 runCtx 是
+//	   `context.WithCancel(context.Background())`，不挂在配置生命周期上 ——
+//	   所以每重载一次，旧出口的包泵 + ping ticker 就永久泄漏一份，而且那条
+//	   旧隧道还挂在同一个前置节点上继续跑。
+//
+//	② 未选中的出站是**惰性**的：adapter/outbound/openvpn.go 的 `run()` 只在
+//	   DialContext 里被调用（:301），配置加载时不握手、不起 goroutine。
+//	   所以多渲染两个备选，在没切过去之前零成本。
+//
+// 于是「换节点」= 在出口组里切一下（PUT /proxies/订阅出口），不重建配置、
+// 不重启内核、不泄漏、用户的 tun 全程不动。
+const egressAltSuffix = "~"
+
+// NativeEgressAltName 返回第 i 个备选出口在配置里的名字（i 从 1 开始）。
+//
+// 引擎侧切中继必须用这个名字，不能让两边各写一遍拼串规则 —— 写错就是
+// `PUT /proxies/订阅出口` 返回 400，而错误信息只有一句「切换节点返回 HTTP 400」。
+func NativeEgressAltName(i int) string {
+	return fmt.Sprintf("%s%s%d", openvpnEgressName, egressAltSuffix, i)
+}
+
+// EgressAlts 返回备选出口的出站定义列表（不含首选）。
+//
+// 数据放在 Proxy 的 `__alts` 键里（`__` 前缀是本包的内部约定，BuildConfig
+// 不会把它写进 YAML）。每个元素是完整的 Clash 出站定义，与首选同构。
+func (e *EgressSpec) EgressAlts() []map[string]any {
+	if e == nil || e.Proxy == nil {
+		return nil
+	}
+	switch v := e.Proxy["__alts"].(type) {
+	case []map[string]any:
+		return v
+	case []any:
+		out := make([]map[string]any, 0, len(v))
+		for _, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// Name 返回这个出口出站在配置里的名字。
+func (e *EgressSpec) Name() string {
+	if e == nil || e.Proxy == nil {
+		return ""
+	}
+	if n, _ := e.Proxy["name"].(string); n != "" {
+		return n
+	}
+	return openvpnEgressName
+}
+
+// groupMembers 返回「出口组」的成员列表。
+//
+// 有出口时**只放出口**：用户流量必须真的从出口出去，把节点也列进去等于给了
+// 一个「看起来切到了节点、实际绕过出口」的选项 —— 而界面上这个组叫「订阅出口」，
+// 选它的人期望的就是「走出口」。回滚到老路径要靠引擎侧的开关，不该让用户在
+// 组里手动切。
+//
+// altNames 是同一个出口的备选实例（不同 .ovpn 节点）。它们**不是**「绕过出口
+// 的另一个选择」—— 每一个都是真的 OpenVPN 出口，只是连的中继不同。所以放进
+// 这个组是安全的，也正是换节点要用的入口。
+func groupMembers(nodeNames []string, egressName string, altNames []string) []string {
+	if egressName == "" {
+		return nodeNames
+	}
+	out := make([]string, 0, 1+len(altNames))
+	out = append(out, egressName)
+	out = append(out, altNames...)
+	return out
+}
+
 // BuildConfig 生成一份最小可用的 mihomo 配置。
 //
 // 只做三件事：tun 接 fd、节点全部经 warp-bridge 出去、所有流量走一个 select 组。
@@ -66,7 +201,9 @@ func BuildConfig(o Options) (string, error) {
 	}
 	// TUNFD 允许为 0：那种情况下只渲染 mixed-port + 节点（不接管 tun），
 	// 用于临时内核测速 / 桌面链路自测。真机必须给 fd。
-	if len(o.Proxies) == 0 {
+	// 节点可以为空，只要**有出口**（WARP 模式 + 原生出口：前置是 warp-bridge，
+	// 不需要订阅节点）。没有出口时仍然必须有节点，否则这份配置什么都不通。
+	if len(o.Proxies) == 0 && o.Egress == nil {
 		return "", fmt.Errorf("订阅里没有可用节点")
 	}
 	// 两种模式：
@@ -123,15 +260,128 @@ func BuildConfig(o Options) (string, error) {
 		proxies = append(proxies, clean)
 		names = append(names, name)
 	}
-	if len(names) == 0 {
+	if len(names) == 0 && o.Egress == nil {
 		return "", fmt.Errorf("订阅里没有合法节点")
 	}
+	// 有出口且没有节点：**合法场景**（WARP 模式 + OpenVPN 原生出口）。
+	//
+	// 那时前置不是订阅节点，而是 warp-bridge（WARP netstack）；出口自己直接
+	// dialer-proxy 到 bridge，不需要「订阅节点」这一层中转。以前这里一律报错，
+	// 结果是为了满足结构要塞一个占位节点进去 —— 而占位节点会被放进前置组，
+	// 一旦被选中，流量就绕过出口从占位节点出去了（direct 占位 = 裸奔）。
+	//
+	// 所以：没有节点 + 有出口 → 出口自己指 bridge，不建前置组。
 
+	// 出口（原生 outbound）：接在订阅节点之上，流量最终从它出去。
+	//
+	// 结构与电脑版一致：
+	//
+	//	proxies:      …节点…  +  openvpn-exit(dialer-proxy: 订阅节点)
+	//	                          + openvpn-exit~1 / ~2（备选中继，惰性）
+	//	proxy-groups: 订阅节点(select)  +  <group>(select → 出口/备选)
+	//	rules:        MATCH,<group>
+	var egressName string
+	var egressAlts []string
+	if o.Egress != nil {
+		// 首选 + 备选共用同一份参数模板，只有 server/port/证书以及**名字**不同。
+		// 备选的作用见 egressAltSuffix 的注释：换中继靠切出口组，不重载配置。
+		rawAlts := o.Egress.EgressAlts()
+		build := func(name string, src map[string]any) map[string]any {
+			exit := make(map[string]any, len(src)+1)
+			for k, v := range src {
+				if !strings.HasPrefix(k, "__") {
+					exit[k] = v
+				}
+			}
+			// 名字固定成本文件说了算（不信任上层传的值）：它是 dialer-proxy
+			// 与常量之间的唯一契约，写错就是「配置解析失败」。
+			delete(exit, "dialer-proxy")
+			exit["name"] = name
+			// udp: true 告诉 mihomo 这个出站能承载 UDP 中继；它不是传输方式
+			// （传输由 proto 决定）。订阅节点若本身不支持 UDP，mihomo 会在
+			// ListenPacketContext 那里失败并回落到 TCP，不会把连接搞坏。
+			if _, ok := exit["udp"]; !ok {
+				exit["udp"] = true
+			}
+			if !o.Egress.Direct {
+				// **关键**：出口自己的拨号（拨 VPN Gate 服务器）先经前置。
+				// 这就是电脑版 `dialer-proxy: <base>` 那一步 —— 少了它，出口会
+				// 从物理网卡直连，既暴露真实 IP 又绕过了用户选的前置。
+				//
+				// 前置有两种（按有没有节点区分）：
+				//   有节点 → 订阅节点组（可热切换节点，见 baseGroupName 注释）
+				//   无节点 → warp-bridge（WARP 模式：前置就是 WARP netstack）
+				if len(names) > 0 {
+					exit["dialer-proxy"] = baseGroupName
+				} else if !direct {
+					exit["dialer-proxy"] = bridgeName
+				}
+			}
+			return exit
+		}
+		proxies = append(proxies, build(openvpnEgressName, o.Egress.Proxy))
+		egressName = openvpnEgressName
+		for i, src := range rawAlts {
+			if src == nil {
+				continue
+			}
+			alt := NativeEgressAltName(i + 1)
+			proxies = append(proxies, build(alt, src))
+			egressAlts = append(egressAlts, alt)
+		}
+	}
+
+	// 策略组。
+	//
+	// 没有出口时只有一组（订阅出口 → 节点），与 0.2.91 完全一致；
+	// 有出口时多一组：订阅节点（出口的载体）+ 出口组（用户流量落点）。
+	//
+	// **没有节点时不建订阅节点组**（WARP 模式 + 原生出口）：那时的前置是
+	// warp-bridge，出口自己指过去，多一个空组反而会让 mihomo 报
+	// 「proxy group has no proxies」。
+	groups := make([]map[string]any, 0, 2)
+	if egressName != "" && len(names) > 0 {
+		groups = append(groups, map[string]any{
+			"name":    baseGroupName,
+			"type":    "select",
+			"proxies": names,
+		})
+	}
+	groups = append(groups, map[string]any{
+		"name": group,
+		"type": "select",
+		// 有出口时，这一组的成员是「首选出口 + 各备选出口」：用户流量必须
+		// 真的经过某个出口，所以不列节点；而备选本身也是真出口，列进来正是
+		// 连接期「换一个中继再试」和运行期「出口挂了换一个」的入口。
+		"proxies": groupMembers(names, egressName, egressAlts),
+	})
+
+	// 日志级别：纯节点模式用 warning（节点多、连接多，info 会刷屏）；
+	// **有原生出口时用 info**。
+	//
+	// 实测依据（0.2.92 核对 mihomo v1.19.34 源码，不要再"凭印象"改回去）：
+	//
+	//	func Debugln(...) { logCh <- event; print(event) }   // log/log.go:55
+	//	func print(e)    { if e.LogLevel < level { return } ... }  // :82
+	//
+	// `logCh` 在**级别过滤之前**投递，而我们的日志泵（subout.startLogPump）
+	// 订阅的就是 logCh —— 所以 `handshake complete`（Debugln）**无论如何都能
+	// 进 UI 日志**，不受 log-level 影响。
+	//
+	// 那 info 还有什么用？只对**回落到 stdout 的那一份**有用（logcat 里
+	// `[mihomo]` 之外的那类行）。而 UI 日志是主要排查通道，所以这一项对
+	// 我们要回答的问题（"出口断开后有没有自己爬起来"）其实不是决定性的。
+	// 保留 info 的理由变成：出口模式只有一个节点在跑，info 的增量很小，
+	// 且能让 stdout 那份也带上握手行，两路日志口径一致。
+	logLevel := "warning"
+	if o.Egress != nil {
+		logLevel = "info"
+	}
 	cfg := map[string]any{
 		"mixed-port":        o.MixedPort,
 		"allow-lan":         false,
 		"mode":              "rule",
-		"log-level":         "warning",
+		"log-level":         logLevel,
 		"ipv6":              false,
 		"find-process-mode": "off",
 		"geodata-mode":      false,
@@ -141,12 +391,8 @@ func BuildConfig(o Options) (string, error) {
 		// 组用 **select**（与电脑版一致）：默认节点 = proxies 第一个，所以把测速
 		// 最快的那几个排前面就等于「默认用最快的」；而且只有 select 支持通过
 		// controller API 手动切换，测速要逐个试节点，别的组型切不了。
-		"proxy-groups": []map[string]any{{
-			"name":    group,
-			"type":    "select",
-			"proxies": names,
-		}},
-		"rules": buildClashRules(o, group),
+		"proxy-groups": groups,
+		"rules":        buildClashRules(o, group),
 	}
 	// 控制器：测速要切 select 组（PUT /proxies/{组}），只有 select 支持。
 	if o.APIPort > 0 {
@@ -209,13 +455,13 @@ func BuildConfig(o Options) (string, error) {
 		// 电脑版实测：119.29.29.29 -> 146.75.113.242（死路），
 		// 1.1.1.1 -> 151.101.x.x（可用）。所以这里只留境外解析器。
 		cfg["dns"] = map[string]any{
-			"enable":                 true,
-			"ipv6":                   false,
-			"listen":                 "0.0.0.0:0",
-			"enhanced-mode":          "redir-host",
-			"use-hosts":              false,
-			"default-nameserver":     overseasResolverDNS,
-			"nameserver":             overseasResolverDNS,
+			"enable":                  true,
+			"ipv6":                    false,
+			"listen":                  "0.0.0.0:0",
+			"enhanced-mode":           "redir-host",
+			"use-hosts":               false,
+			"default-nameserver":      overseasResolverDNS,
+			"nameserver":              overseasResolverDNS,
 			"proxy-server-nameserver": overseasResolverDNS,
 		}
 	} else {

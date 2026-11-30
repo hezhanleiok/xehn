@@ -103,6 +103,12 @@ type warpBackend struct {
 	// 而真正的出口是 112.150.223.49 (KR)。真机 2026-11-28 日志。
 	subEgressIP      string
 	subEgressCountry string
+	// subExitNodeID 是原生 OpenVPN 出口（0.2.92）当前实际在用的节点 ID。
+	//
+	// 老路径把节点记在 Session 里（sess.ovpn），原生路径没有自建 Session，
+	// 出口完全活在 mihomo 内部，所以「现在用的是哪个节点」必须单独记一份 ——
+	// 它决定了重连时从第几个候选开始试（已经挂掉的放最后）。
+	subExitNodeID string
 	// subEgressKind 是订阅模式下正在跑的出口类型（"" = 纯节点模式，
 	// "psiphon" / "openvpn" = 出口叠加）。
 	//
@@ -424,6 +430,14 @@ func (b *warpBackend) connectOpenVPN(
 
 	if len(ids) == 0 {
 		return Result{}, fmt.Errorf("没有选择 OpenVPN 节点")
+	}
+	// **原生出站不需要 TunProvider**（0.2.93）：它自己 newIPStack，不向系统要网卡。
+	// 老路径必须有 prepare 才能建 tun，所以这个检查只对老路径有意义。
+
+	// 原生路径：tun 已经由 Kotlin 建好（openvpnTunProvider 那一路），
+	// 我们直接把它交给 mihomo 的 tun 入站，出口用原生 openvpn 出站。
+	if tunFD > 0 && socksListen != "" {
+		return b.connectNativeOpenVPNWARPMode(ctx, req, report, tunFD, socksListen)
 	}
 	if prepare == nil {
 		return Result{}, fmt.Errorf("引擎没有装 OpenVPN 建 tun 回调（Kotlin 侧未设置 TunProvider）")
@@ -1115,7 +1129,26 @@ func (b *warpBackend) Counters() (uint64, uint64) {
 func (b *warpBackend) DataPlaneFailReason() string {
 	b.mu.Lock()
 	sess := b.session
+	nativeEgress := b.subEgressKind == "openvpn" && b.subExitNodeID != ""
 	b.mu.Unlock()
+	// 原生 OpenVPN 出口（0.2.92）**永远不返回失败回执**，这是刻意的。
+	//
+	// 老路径必须回执：包泵一退，tun 上就没有出口通道了，除了重连没有别的出路
+	// （所以那时「拿到回执 → 两轮确认 → markNeedsRecover」是对的）。
+	//
+	// 原生出口不一样 —— 它对「物理读写失败」的处置是**自己重连**：
+	// startPacketLoops 的 stop() 只清 client/tunDevice，下一次 DialContext 会
+	// 重新 run() 握手（adapter/outbound/openvpn.go:301/411）。系统 tun 和 VPN
+	// 全程不动，用户感受到的只是一两个请求失败。
+	//
+	// 所以对原生出口，把失败回执报上去等于让看门狗去「关 tun + 整条重连」——
+	// 那正是用户 0.2.90 明确禁止的「反复跳节点」，而且比它自愈慢一个数量级
+	// （实测整条重连 30–70s，自愈是一个握手的时间）。原生出口的健康判据交给
+	// 「长时间零流量」那条兜底（见 engine.go 的 noFlowSince 分支）：它自愈失败时
+	// 流量会一直是 0，那时才需要动整条会话。
+	if nativeEgress {
+		return ""
+	}
 	if sess == nil {
 		return ""
 	}
@@ -1934,7 +1967,27 @@ func (b *warpBackend) StartSubMode(
 	// SOCKS 载体」，出口经它把流量送到订阅节点 —— 与电脑版 `dialer-proxy` /
 	// Psiphon UpstreamProxyURL 指向 SUB-BASE 完全同构。
 	subTunFD := tunFD
-	if egress != "" {
+	// 0.2.92：OpenVPN 出口改用 mihomo 原生 `type: openvpn` 出站，**tun 归内核**。
+	//
+	// 老路径（warp/openvpn.go 的自研包泵）此时必须让出 tun：
+	//
+	//	老：系统 tun ← 我们的包泵 ← ovpn.Client ← 本地 SOCKS ← mihomo ← 节点
+	//	新：系统 tun ← mihomo(tun 入站) → openvpn 出站 ← dialer-proxy 组 ← 节点
+	//
+	// 新路径三处不同，都是原生出站自带的能力：
+	//   · 出口有自己的 ipStack（newIPStack(push.Prefixes, mtu)），服务端下发的
+	//     ifconfig 由内核自己在栈里实现 —— 不再需要「握手拿到地址后再要求
+	//     Kotlin 建 tun」，也不会出现「tun 上是 172.16.0.2、节点回程到 10.x」的死路。
+	//   · 保活（ping / ping-restart）是真执行的 ticker，不再依赖我们另写的看门狗。
+	//   · 物理读写失败时只清 client/tunDevice，**下一次 DialContext 自动重新握手**
+	//     —— tun 和系统 VPN 全程不动。老路径读侧一死就判整个会话失败，看门狗
+	//     要走「关 tun + 整条重连」，真机实测 30–70 秒。
+	nativeEgress := egress == "openvpn"
+	if nativeEgress {
+		report("订阅模式：OpenVPN 出口走 mihomo 原生 openvpn 出站（tun 由内核接管，" +
+			"出口自带握手/保活/自动重连）")
+	}
+	if egress != "" && !nativeEgress {
 		subTunFD = 0
 		report("订阅模式：先起 mihomo 前置（只有 mixed-port，不接管 tun），再叠加 " +
 			map[string]string{"psiphon": "赛风", "openvpn": "OpenVPN"}[egress] + " 出口…")
@@ -1948,6 +2001,43 @@ func (b *warpBackend) StartSubMode(
 			report(fmt.Sprintf("注意：dup tun fd 失败（%v），仍直接用原 fd（可能出现 fdsan 闪退）", derr))
 		}
 	}
+
+	// 原生 OpenVPN 出口：先把节点配置渲染成出站定义。
+	//
+	// 候选顺序沿用老路径的 freshOpenVPNIDs（「最近失败过的垫后/剔除」）——
+	// 公共 VPN Gate 节点掉得很快，同一个死节点重试只是白等。
+	//
+	// 一次渲染「首选 + 2 个备选」，换中继时只切出口组、不重建配置
+	// （依据见 subout 里 egressAltSuffix 的注释）。
+	var nativeSpec *subout.EgressSpec
+	var nativeCands *nativeEgressCandidates
+	if nativeEgress {
+		// **没有 tun 入站就没有原生出口**（0.2.93）。
+		//
+		// 原生 openvpn 出站是 mihomo 的一个出站，流量只能从内核的 tun 入站进来。
+		// tunFD 为 0 时内核只起 mixed-port，用户流量根本不进 mihomo —— 那样
+		// 「原生出口」只是一份没被用到的配置，实际效果等于「订阅模式 + 什么都没叠」。
+		//
+		// 这种情况必须直接失败，不能假装成功：以前 Kotlin 侧出口模式把 tun 传成 0，
+		// 引擎照样报「已启动」，从界面看是连上了，实际数据面完全不同。
+		if tunFD <= 0 {
+			return fail(errors.New("OpenVPN 原生出口需要系统 tun fd（内核的 tun 入站），" +
+				"但这次没有拿到：请确认订阅模式已建立系统 VPN 后重连"))
+		}
+		b.mu.Lock()
+		nodeIDs := append([]string(nil), b.openvpnIDs...)
+		b.mu.Unlock()
+		nodeIDs = b.freshOpenVPNIDs(nodeIDs, report)
+		cands, serr := b.buildNativeOpenVPNEgress(nodeIDs, report)
+		if serr != nil {
+			return fail(serr)
+		}
+		nativeCands = cands
+		nativeSpec = cands.Spec
+		report(fmt.Sprintf("订阅模式：OpenVPN 出口候选 %d 个（首选 %s + %d 个备选中继）",
+			len(cands.NodeIDs), cands.NodeIDs[0], len(cands.NodeIDs)-1))
+	}
+
 	b.mu.Lock()
 	rulePolicy := b.rulePolicy
 	ruleText := b.ruleText
@@ -1969,6 +2059,7 @@ func (b *warpBackend) StartSubMode(
 		Proxies:    nodes,
 		Group:      "订阅出口",
 		Select:     useSelect,
+		Egress:     nativeSpec,
 		RulePolicy: rulePolicy,
 		RuleText:   ruleText,
 		CNCIDRs:    cnCIDRs,
@@ -1986,6 +2077,15 @@ func (b *warpBackend) StartSubMode(
 	}
 	// 内核已经接管 tun fd：之后由它的 Stop() 关闭，我们不再碰这个号。
 	subDup = 0
+	// 端口登记**紧跟着内核启动**做，不放验证之后。
+	//
+	// 原生出口（0.2.92）的验证就是「预热 + 查出口 IP」，两件事都要用 mixed-port，
+	// 而出口信息的异步查询又要在验证成功那一刻就能拿到端口快照。以前这一步在
+	// 验证之后，原生路径就只能读到 nil。
+	b.mu.Lock()
+	b.subExit = nil
+	b.subPorts = &subPorts{api: apiPort, mixed: mixedPort, group: "订阅出口"}
+	b.mu.Unlock()
 	// 等 REST API 真正就绪（比盲等 400ms 可靠：内核启动时间随节点数变化，
 	// 太早请求会 connection refused，整批测速/验证直接失败）。
 	if !waitController(apiPort, 5*time.Second) {
@@ -1999,97 +2099,108 @@ func (b *warpBackend) StartSubMode(
 	// 0.2.75 起验证**必须经内核的 mixed-port**（socks5 → 组 → 节点）：Kotlin 侧
 	// 把自身包名排除出 VPN 之后，本进程的 socket 是直连的，直接请求 gstatic
 	// 只能证明「本机能上网」—— 那正是「显示已连接、App 全打不开」的假阳性。
-	if egress != "" {
+	if nativeEgress {
+		// 原生出口的「验证」就是预热：两者的动作是同一件事 —— 经 mixed-port
+		// 发真实请求，逼出口完成握手并转发。区别是预热有窗口、有重试、失败会
+		// 换节点，这正是电脑版的做法（warmupOpenVPN + openvpnMaxAttempts）。
+		//
+		// **必须换节点重试**：VPN Gate 只有约四成节点能完成握手，选中一个
+		// 握不上的就整次连接失败，等于把网络质量的随机性甩给用户。
+		if err := b.verifyNativeOpenVPNEgress(
+			upCtx, apiPort, mixedPort, nativeCands, report); err != nil {
+			return fail(err)
+		}
+	} else if egress != "" {
 		// 出口自己做端到端验证：Psiphon 经自己的 SOCKS 探 /meta，OpenVPN 用
 		// 服务器下发的新 tun 做真实 HTTPS。这里的 mihomo 只是 SOCKS 载体。
 		report("订阅模式：节点前置已就绪，开始叠加出口…")
 	} else {
-	report("订阅模式：验证能否出网（真实 HTTP，最多试 3 个节点）…")
+		report("订阅模式：验证能否出网（真实 HTTP，最多试 3 个节点）…")
 
-	// **必须是真实 HTTP 响应，不能只看 TCP 握手**：mihomo 在本地就会接受连接
-	// （198.18.0.1 → 订阅节点），节点不转发时 TCP 也是「成功」的。旧验证正是
-	// 这样把死节点报成「出网验证通过」—— 真机现象就是连上后首页有 IP、网页全打不开。
-	// **验证必须经过内核**（2026-11-23）：Kotlin 侧把自身包名排除出 VPN 之后，
-	// 本进程的 socket 是直连的 —— 直接请求 gstatic 只能证明「本机能上网」，
-	// 会出现「显示已连接、App 全打不开」的假阳性。
-	// 走 mixed-port（socks5）→ 组 → 节点，才是真正的端到端验证。
-	verifyProxy, _ := url.Parse(fmt.Sprintf("socks5://127.0.0.1:%d", mixedPort))
-	verifyCli := &http.Client{
-		Timeout: 8 * time.Second,
-		Transport: &http.Transport{
-			Proxy:             http.ProxyURL(verifyProxy),
-			DisableKeepAlives: true,
-		},
-	}
-	tryVerify := func() (bool, error) {
-		var lastErr error
-		for i := 0; i < 3; i++ {
-			resp, derr := verifyCli.Get("http://www.gstatic.com/generate_204")
-			if derr == nil {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
-				_ = resp.Body.Close()
-				if resp.StatusCode == 204 || resp.StatusCode == 200 {
-					return true, nil
+		// **必须是真实 HTTP 响应，不能只看 TCP 握手**：mihomo 在本地就会接受连接
+		// （198.18.0.1 → 订阅节点），节点不转发时 TCP 也是「成功」的。旧验证正是
+		// 这样把死节点报成「出网验证通过」—— 真机现象就是连上后首页有 IP、网页全打不开。
+		// **验证必须经过内核**（2026-11-23）：Kotlin 侧把自身包名排除出 VPN 之后，
+		// 本进程的 socket 是直连的 —— 直接请求 gstatic 只能证明「本机能上网」，
+		// 会出现「显示已连接、App 全打不开」的假阳性。
+		// 走 mixed-port（socks5）→ 组 → 节点，才是真正的端到端验证。
+		verifyProxy, _ := url.Parse(fmt.Sprintf("socks5://127.0.0.1:%d", mixedPort))
+		verifyCli := &http.Client{
+			Timeout: 8 * time.Second,
+			Transport: &http.Transport{
+				Proxy:             http.ProxyURL(verifyProxy),
+				DisableKeepAlives: true,
+			},
+		}
+		tryVerify := func() (bool, error) {
+			var lastErr error
+			for i := 0; i < 3; i++ {
+				resp, derr := verifyCli.Get("http://www.gstatic.com/generate_204")
+				if derr == nil {
+					_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+					_ = resp.Body.Close()
+					if resp.StatusCode == 204 || resp.StatusCode == 200 {
+						return true, nil
+					}
+					derr = fmt.Errorf("HTTP %d", resp.StatusCode)
 				}
-				derr = fmt.Errorf("HTTP %d", resp.StatusCode)
+				lastErr = derr
+				if upCtx.Err() != nil {
+					return false, upCtx.Err()
+				}
+				time.Sleep(2 * time.Second)
 			}
-			lastErr = derr
-			if upCtx.Err() != nil {
-				return false, upCtx.Err()
-			}
-			time.Sleep(2 * time.Second)
+			return false, lastErr
 		}
-		return false, lastErr
-	}
 
-	// 组内第一个节点常常是死的（公共订阅掉得很快）。验证失败就切下一个，最多 3 个；
-	// 不换的话整次连接就废了（真机日志：shadowsocks-1870576255 接受连接但不转发，
-	// 出网验证「通过」、实际网页全打不开）。
-	names := subNames(nodes)
-	maxTries := len(names)
-	if maxTries == 0 {
-		maxTries = 1
-	}
-	if maxTries > 3 {
-		maxTries = 3
-	}
-	ok := false
-	var dialErr error
-	for attempt := 0; attempt < maxTries; attempt++ {
-		if attempt > 0 {
-			report(fmt.Sprintf("订阅模式：当前节点不通，换下一个（%d/%d）…", attempt+1, maxTries))
-			if err := subout.SwitchGroup(apiPort, "订阅出口", names[attempt]); err != nil {
-				dialErr = err
-				continue
+		// 组内第一个节点常常是死的（公共订阅掉得很快）。验证失败就切下一个，最多 3 个；
+		// 不换的话整次连接就废了（真机日志：shadowsocks-1870576255 接受连接但不转发，
+		// 出网验证「通过」、实际网页全打不开）。
+		names := subNames(nodes)
+		maxTries := len(names)
+		if maxTries == 0 {
+			maxTries = 1
+		}
+		if maxTries > 3 {
+			maxTries = 3
+		}
+		ok := false
+		var dialErr error
+		for attempt := 0; attempt < maxTries; attempt++ {
+			if attempt > 0 {
+				report(fmt.Sprintf("订阅模式：当前节点不通，换下一个（%d/%d）…", attempt+1, maxTries))
+				if err := subout.SwitchGroup(apiPort, "订阅出口", names[attempt]); err != nil {
+					dialErr = err
+					continue
+				}
+				time.Sleep(300 * time.Millisecond)
 			}
-			time.Sleep(300 * time.Millisecond)
+			var verr error
+			ok, verr = tryVerify()
+			if ok {
+				// 这次通了：把它从「刚断过」名单里撤掉。
+				// 不清的话，一次偶发抖动会让这个节点连 10 分钟都被垫底，
+				// 而它其实正是当下少数能用的节点之一。
+				b.clearSubNodeFailed(names[attempt])
+				break
+			}
+			dialErr = verr
+			// **记住它断了**（2026-11-28 真机「断开重连连不上」根因）。
+			//
+			// 用户断流后点断开再连，连接流程换了一批端口重新起内核，但节点顺序
+			// 还是老样子 —— 第一顺位正是刚断的那个（日志 1084-1700 行连续 5 次
+			// i/o timeout 全打同一个 IP），于是「重连也连不上」，只能靠手动换节点。
+			// 记下时间，下次 preferResponsive 会把它垫到最后。
+			b.markSubNodeFailed(names[attempt])
+			if upCtx.Err() != nil {
+				break
+			}
 		}
-		var verr error
-		ok, verr = tryVerify()
-		if ok {
-			// 这次通了：把它从「刚断过」名单里撤掉。
-			// 不清的话，一次偶发抖动会让这个节点连 10 分钟都被垫底，
-			// 而它其实正是当下少数能用的节点之一。
-			b.clearSubNodeFailed(names[attempt])
-			break
+		if !ok {
+			return fail(fmt.Errorf(
+				"节点已加载但无法出网（真实 HTTP 请求失败：%v），已取消连接", dialErr))
 		}
-		dialErr = verr
-		// **记住它断了**（2026-11-28 真机「断开重连连不上」根因）。
-		//
-		// 用户断流后点断开再连，连接流程换了一批端口重新起内核，但节点顺序
-		// 还是老样子 —— 第一顺位正是刚断的那个（日志 1084-1700 行连续 5 次
-		// i/o timeout 全打同一个 IP），于是「重连也连不上」，只能靠手动换节点。
-		// 记下时间，下次 preferResponsive 会把它垫到最后。
-		b.markSubNodeFailed(names[attempt])
-		if upCtx.Err() != nil {
-			break
-		}
-	}
-	if !ok {
-		return fail(fmt.Errorf(
-			"节点已加载但无法出网（真实 HTTP 请求失败：%v），已取消连接", dialErr))
-	}
-	report("订阅模式：出网验证通过（真实 HTTP 响应）")
+		report("订阅模式：出网验证通过（真实 HTTP 响应）")
 	}
 
 	// 缓存只允许由「并发延迟 + 下载测速」产生（见上面的 testSubNodes），
@@ -2102,14 +2213,31 @@ func (b *warpBackend) StartSubMode(
 	}
 
 	// 记下内核端口（测速 / 延迟 / 流量统计都靠它）。
+	//
+	// 已经在内核启动后登记过了（原生出口的预热阶段就要用），这里只补一次
+	// 「验证期间端口没被换掉」的确认：验证过程中用户可能断开又连，那会起一套
+	// 新端口，旧快照写回去会让界面读到新内核的、却以为是这一轮的。
 	b.mu.Lock()
 	b.subExit = nil
-	b.subPorts = &subPorts{api: apiPort, mixed: mixedPort, group: "订阅出口"}
+	cur := b.subPorts
 	b.mu.Unlock()
+	if cur == nil || cur.api != apiPort || cur.mixed != mixedPort {
+		return fail(errors.New("验证期间内核被换掉了（可能已断开重连），本次启动作废"))
+	}
 
 	// 出口叠加：数据路径与电脑版一致 ——
 	//   客户端 → tun ← 出口（Psiphon / OpenVPN）→ 本地 SOCKS（mihomo）→ 订阅节点 → 目标
 	// 出口接管系统 tun，mihomo 只当「前置拨号」的 SOCKS 服务器。
+	//
+	// **原生 OpenVPN 出口除外**（0.2.92）：它已经是 mihomo 的一个出站，出口与前置
+	// 都在同一个内核里，上面这段「出口 ← SOCKS → 前置」的双组件结构不再成立。
+	// 它的验证已经在上面的 nativeEgress 分支里做完（预热成功 = 真的在转发），
+	// 这里只剩「记状态 + 查出口信息」—— 都由 markNativeEgressReady 负责。
+	if nativeEgress {
+		report(fmt.Sprintf("订阅模式 + OpenVPN 已启动（原生出站，前置 %d 个订阅节点）",
+			len(nodes)))
+		return nil
+	}
 	if egress != "" {
 		egressCtx, egressCancel := context.WithTimeout(upCtx, 180*time.Second)
 		defer egressCancel()
@@ -3263,6 +3391,19 @@ func (b *warpBackend) SubEgressKind() string {
 	return b.subEgressKind
 }
 
+// NativeEgressActive 报告当前订阅会话的 OpenVPN 出口是否是 mihomo 原生出站
+// （0.2.92 起）。
+//
+// 用途只有一个：决定流量读数从哪来。原生出口住在内核里，/connections 记的
+// 就是用户真实的上下行；老路径（自研包泵）住在内核之外，/connections 记的是
+// 「出口 → 前置」那段，读它会得出错误结论。两条路径的数据面所有权不同，
+// 不能共用同一个判据。
+func (b *warpBackend) NativeEgressActive() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.subEgressKind == "openvpn" && b.subExitNodeID != ""
+}
+
 func (b *warpBackend) setSubEgressKind(kind string) {
 	b.mu.Lock()
 	b.subEgressKind = kind
@@ -3597,7 +3738,11 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 
 	// Psiphon 出口时系统 tun fd 归 tunnel-core 的 packet tunnel：基础隧道必须退成
 	// 进程内 netstack，只当 Psiphon 的上游载体（见 warp/psiphon.go）。
-	// OpenVPN 同理：fd 归它自己的包泵，基础协议只当外层载体（见 warp/openvpn.go）。
+	//
+	// OpenVPN 出口同理，但**原因不同**（0.2.93 起）：tun 不再归我们的包泵，
+	// 而是归 mihomo 的 tun 入站（原生 openvpn 出站要它）。基础协议退成 netstack，
+	// 只当 WARP 前置；它的本地 SOCKS（warp-bridge）就是出口 dialer-proxy 的落点。
+	// 所以这里仍然要置 0 —— 否则基础协议会去接管系统 tun，和 mihomo 抢同一个 fd。
 	backendTunFD := tunFD
 	if req.Psiphon || openvpnOn {
 		backendTunFD = 0

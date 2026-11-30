@@ -1,0 +1,192 @@
+package engine
+
+// 原生 OpenVPN 出口的配置渲染（0.2.92）。
+//
+// 这个文件把电脑版 wgconf.go 的 `mihomoOpenVPNProxy` 原样搬到手机端：
+//
+//	电脑版                                    手机端（本文件）
+//	parseOVPNProfile(profile) → ovpnProfile   warp.ParseOpenVPNConfig(text)
+//	mihomoOpenVPNProxy(profile, nestedMTU)    nativeOpenVPNProxy(cfg, mtu)
+//	kv{"dialer-proxy", quoted(base)}          subout.EgressSpec 补上（见 config.go）
+//
+// **为什么是搬而不是重构**：电脑版那一份在真机上跑出 60–70 Mbps（用户 11-30
+// 实测），手机端自研包泵只有 ~1.2 Mbps。参数集是同一个客户端的同一套解析器，
+// 差在数据面路径（见 subout/config.go 里 EgressSpec 的注释）。所以这里要
+// **一个字段都不省**地照抄，任何"顺手优化"都会让两边失去可比性。
+//
+// 移植时唯一新增的是 handshake-timeout：电脑版 wgconf.go:411 定 30s，手机端
+// 订阅前置换成了「本地 mihomo → 订阅节点 → VPN Gate」，两跳比直连慢，但它给
+// 的是**上限**不是等待时间，30s 仍然合适（真机老路径也是 8s 预算 × 3 次重试）。
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/xhwarp/android-engine/subout"
+	"github.com/xhwarp/android-engine/warp"
+)
+
+const (
+	// nativeOpenVPNHandshakeTimeout 是原生出站自己的握手上限（秒）。
+	// 与电脑版 openvpnHandshakeTimeout 同值：mihomo 把这个超时从入站拨号里
+	// 解耦了（`run()` 在 handshake-timeout 内独立跑），所以它可以比入站的
+	// 5s 长，而不必让客户端请求陪着等。
+	nativeOpenVPNHandshakeTimeout = 30
+
+	// nativeOpenVPNMTUCap 是嵌套在订阅节点里的 MTU 预算。
+	//
+	// 电脑版用 nestedMTU(mtu) = mtu - 60（nest.go 的 nestedOverhead），1280 的
+	// 基础隧道 → 1220。手机端订阅模式的链路是
+	//   系统 tun(1280) → openvpn 数据通道 → 订阅节点(mihomo) → 物理网卡
+	// 中间没有第二层 WARP 封装，但订阅节点自己的传输（vless+ws+tls）会再加
+	// 一层头，所以仍要留余量。取 1220 与电脑版一致。
+	//
+	// **不设这个上限的后果**（电脑版注释原文）：mihomo 的 openvpn 隧道 MTU
+	// 默认 1500，而 VPN Gate 的配置里没有 mtu 行 —— 于是 UDP 中继会往 1220 的
+	// 通道里写 1500 字节的数据报，每个满尺寸包都分片，丢一个分片整包报废。
+	// 表现就是「连上了，但下载只有几百 KB/s」。
+	nativeOpenVPNMTUCap = 1220
+)
+
+// nativeOpenVPNProxy 把一个 .ovpn 配置渲染成 mihomo 原生 openvpn 出站的定义。
+//
+// 返回的是 **Clash 格式的 map**（subout 负责转 YAML）：字段名与 mihomo 的
+// `OpenVPNOption` 的 proxy tag 一一对应，写错任何一个都是「配置解析失败」。
+//
+// mtuCap 见 nativeOpenVPNMTUCap。
+func nativeOpenVPNProxy(cfg warp.OpenVPNConfig, mtuCap int) (map[string]any, error) {
+	if strings.TrimSpace(cfg.RemoteHost) == "" || cfg.RemotePort <= 0 {
+		return nil, fmt.Errorf("节点配置里没有 remote host/port")
+	}
+	if strings.TrimSpace(cfg.CA) == "" {
+		return nil, fmt.Errorf("节点配置里没有内联 <ca>，原生出站无法校验证书")
+	}
+	proto := strings.ToLower(strings.TrimSpace(cfg.Proto))
+	if proto != "udp" && proto != "tcp" {
+		proto = "udp"
+	}
+	dev := strings.ToLower(strings.TrimSpace(cfg.Dev))
+	if dev == "" {
+		dev = "tun"
+	}
+	// 原生出站只支持 dev tun（ClientConfig.ValidateInstallScriptSubset）。
+	if dev != "tun" {
+		return nil, fmt.Errorf("节点配置的 dev=%q，原生出站只支持 tun", dev)
+	}
+
+	out := map[string]any{
+		"type":   "openvpn",
+		"server": strings.TrimSpace(cfg.RemoteHost),
+		"port":   cfg.RemotePort,
+		"proto":  proto,
+		"dev":    dev,
+	}
+	// 加密参数：空值不写，让内核用默认（写空串反而可能覆盖掉默认值）。
+	if cfg.Cipher != "" {
+		out["cipher"] = cfg.Cipher
+	}
+	if cfg.Auth != "" {
+		out["auth"] = cfg.Auth
+	}
+	if cfg.CompLZO != "" && cfg.CompLZO != "no" {
+		out["comp-lzo"] = cfg.CompLZO
+	}
+	// 内联证书：**必须原样**。YAML 序列化会把多行字符串转成带 \n 的单行，
+	// mihomo 的 pem.Decode 认这种形式（电脑版注释：raw 多行串会把 YAML 文档撕开）。
+	out["ca"] = cfg.CA
+	if cfg.Cert != "" {
+		out["cert"] = cfg.Cert
+	}
+	if cfg.Key != "" {
+		out["key"] = cfg.Key
+	}
+	// tls-auth 与 tls-crypt 互斥（ClientConfig 会校验），但原样透传两份也安全：
+	// 配置里本来就只会有一个。
+	if cfg.TLSAuth != "" {
+		out["tls-auth"] = cfg.TLSAuth
+	}
+	if cfg.TLSCrypt != "" {
+		out["tls-crypt"] = cfg.TLSCrypt
+	}
+	if cfg.KeyDirection != "" {
+		out["key-direction"] = cfg.KeyDirection
+	}
+	// 账号密码：VPN Gate 用证书认证，但有的节点仍带 auth-user-pass。
+	// 老路径 warp.ParseOpenVPNConfig 在遇到 auth-user-pass 时填 vpn/vpn。
+	if cfg.Username != "" {
+		out["username"] = cfg.Username
+		out["password"] = cfg.Password
+	}
+
+	// **保活必须透传，这是自研路径最大的空洞。**
+	//
+	// 自研包（third_party/mihomo/openvpn）里 PingInterval / PingRestart 只有
+	// 声明和负数校验，全项目零执行点（`grep -rn PingInterval *.go` 只有 3 行)——
+	// 所以老路径的保活是我们自己在 openvpnExit.startPump 里另写的
+	// （openvpnKeepalive=10s / openvpnSilentLimit=60s）。
+	// 原生出站是真实现的（adapter/outbound/openvpn.go:454/478 起 ticker）。
+	//
+	// VPN Gate 的 .ovpn 通常带 `ping 10` / `ping-restart 60`，原样透传即可；
+	// 万一某个节点两行都没有，也补上同样的值 —— 移动网络下没有保活必被 NAT 回收。
+	ping := cfg.Ping
+	if ping <= 0 {
+		ping = 10
+	}
+	out["ping"] = ping
+	pingRestart := cfg.PingRestart
+	if pingRestart <= 0 {
+		pingRestart = 60
+	}
+	out["ping-restart"] = pingRestart
+
+	// MTU 上限：只在 UDP 时压（TCP 是字节流，由基础栈切段，不需要）。
+	// OpenVPNConfig 没有 MTU 字段 —— VPN Gate 的 .ovpn 不写这一行，内核默认
+	// 1500，见 nativeOpenVPNMTUCap 的注释。
+	if proto == "udp" && mtuCap > 0 {
+		out["mtu"] = mtuCap
+	}
+	// 握手上限：从入站拨号里解耦（见常量注释）。
+	out["handshake-timeout"] = nativeOpenVPNHandshakeTimeout
+	return out, nil
+}
+
+// nativeOpenVPNEgress 把节点配置包成 subout.EgressSpec。
+func nativeOpenVPNEgress(cfg warp.OpenVPNConfig, direct bool) (*subout.EgressSpec, error) {
+	proxy, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+	if err != nil {
+		return nil, err
+	}
+	return &subout.EgressSpec{Proxy: proxy, Direct: direct}, nil
+}
+
+// nativeOpenVPNEgressWithAlts 额外渲染若干个备选中继。
+//
+// alts 里的每一份都是完整可用的 openvpn 出站定义（各自的 server/port/证书），
+// subout 会把它们命名成 `openvpn-exit~1`… 一起写进配置，并只让**首选**成为
+// 出口组的当前成员。切换靠 `PUT /proxies/订阅出口`，不重建配置 ——
+// 为什么必须这样做，见 subout/config.go 里 egressAltSuffix 的注释
+// （重载不会关闭旧实例，会泄漏一条永远在跑的旧隧道）。
+func nativeOpenVPNEgressWithAlts(
+	primary warp.OpenVPNConfig, alts []warp.OpenVPNConfig, direct bool,
+) (*subout.EgressSpec, error) {
+	spec, err := nativeOpenVPNEgress(primary, direct)
+	if err != nil {
+		return nil, err
+	}
+	if len(alts) == 0 {
+		return spec, nil
+	}
+	list := spec.EgressAlts()
+	for _, cfg := range alts {
+		p, perr := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+		if perr != nil {
+			// 单个备选不可用不该让整次连接失败：首选已经能用，备选只是退路。
+			continue
+		}
+		list = append(list, p)
+	}
+	if len(list) > 0 {
+		spec.Proxy["__alts"] = list
+	}
+	return spec, nil
+}

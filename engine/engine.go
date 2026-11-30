@@ -450,7 +450,17 @@ func (e *Engine) SetTunProvider(p TunProvider) {
 	e.tunProvider = p
 	wb, _ := e.backend.(*warpBackend)
 	e.mu.Unlock()
-	if wb == nil || p == nil {
+	if wb == nil {
+		return
+	}
+	// nil = 显式清除。原生 OpenVPN 出口（0.2.92）不需要建 tun 回调：它的出站
+	// 在 mihomo 内部自己有 ipStack，不向系统要网卡。不清掉的话，上一轮（老路径
+	// 或 Psiphon）留下的回调还挂着 —— 一旦哪条路径误触发，就会去 establish 一个
+	// 谁都不读的 tun，系统 VPN 图标挂着、网络却是死的。
+	if p == nil {
+		wb.SetOpenVPNTunProvider(nil)
+		warp.SetPsiphonTunProvider(nil)
+		e.sess.logf("[engine] 已清除 OpenVPN / Psiphon 建 tun 回调")
 		return
 	}
 	wb.SetOpenVPNTunProvider(func(t warp.OpenVPNTun) (int, error) {
@@ -1323,12 +1333,20 @@ func (e *Engine) dataCounters() (uint64, uint64) {
 		// 必须限定会话是订阅出口：缓存定时刷新也会起一个临时内核，普通连接
 		// 时读它的 /connections 会把首页速率写成刷新任务的流量。
 		//
-		// **出口叠加（赛风 / OpenVPN）时不能走这条路**：那时 mihomo 只是前置
-		// SOCKS，/connections 记的是「出口 → 前置」这段加密隧道，既不是手机上
-		// 真实的上下行，也会在出口已经断流时继续有数字 —— 拿它当读数比显示 0
-		// 更糟：界面看着正常、看门狗也以为数据在流动。这种会话的计数由
-		// Session.Counters() 从 tun 网卡统计里读（见 warp/tunstat.go）。
-		if e.sess.snapshot().Egress == "sub" && wb.SubEgressKind() == "" {
+		// **出口叠加时是否能用内核读数，取决于出口住在哪一侧**：
+		//
+		//   · 赛风 / 老 OpenVPN（自研包泵）：mihomo 只是**前置 SOCKS**，
+		//     /connections 记的是「出口 → 前置」这段加密隧道，既不是手机上
+		//     真实的上下行，也会在出口已经断流时继续有数字 —— 拿它当读数比
+		//     显示 0 更糟：界面看着正常、看门狗也以为数据在流动。这类会话的
+		//     计数由 Session.Counters() 从 tun 网卡统计里读（warp/tunstat.go）。
+		//
+		//   · 原生 OpenVPN 出口（0.2.92）：出口**就是 mihomo 的一个出站**，
+		//     数据全程在内核里，/connections 记的正是用户真实的上下行 ——
+		//     这时它就是唯一（也是最好的）读数来源。
+		kind := wb.SubEgressKind()
+		nativeEgress := kind == "openvpn" && wb.NativeEgressActive()
+		if e.sess.snapshot().Egress == "sub" && (kind == "" || nativeEgress) {
 			if tx, rx := wb.SubExitTraffic(); tx > 0 || rx > 0 {
 				return tx, rx
 			}
@@ -1583,7 +1601,7 @@ func (e *Engine) startStats() {
 						if !dataPlaneWarned {
 							dataPlaneWarned = true
 							e.sess.logf("[engine] 出口数据面已失效：%s", reason)
-							e.sess.logf("[engine] 会话仍是「已连接」但 tun 上的包没有出口通道 —— "+
+							e.sess.logf("[engine] 会话仍是「已连接」但 tun 上的包没有出口通道 —— " +
 								"这就是「上下行 0、网页全打不开、日志静止」，下一轮采样确认后重连")
 						}
 						dataPlaneFails++

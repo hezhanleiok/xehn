@@ -1,0 +1,292 @@
+package engine
+
+// WARP 模式 + OpenVPN 出口的原生实现（0.2.93）。
+//
+// 与订阅模式的区别只有「前置是谁」：
+//
+//	订阅模式 + OpenVPN
+//	  系统 tun → mihomo(tun 入站) → openvpn 出站
+//	              └─ dialer-proxy: 订阅节点组 → 订阅节点 → 物理网卡
+//
+//	WARP 模式 + OpenVPN
+//	  系统 tun → mihomo(tun 入站) → openvpn 出站
+//	              └─ dialer-proxy: warp-bridge(本地 SOCKS) → 本引擎 WARP netstack
+//
+// 出口出站本身是同一个东西（mihomo 的 `type: openvpn`），参数口径也完全一样
+// （都走 nativeOpenVPNProxy）。所以这里只需要把「前置」换成 warp-bridge，
+// 不需要第二套渲染逻辑。
+//
+// **为什么这条路要一起改**：0.2.92 只改了订阅模式，WARP 模式仍然是自研包泵
+// （warp.DialOpenVPN）。用户的要求是「完整原生」，不能一半原生一半自研 ——
+// 两条路的数据面不同，同一个「用一下就断」的问题会在 WARP 模式下继续存在，
+// 而且日志里两种行为的成因互相干扰，没法判断。
+//
+// 前置 SOCKS 的差别（重要，别写成一样的）：
+//
+//	warp-bridge 只支持 TCP（udp: false）。而 OpenVPN 的 udp 传输要发 UDP 包。
+//	所以这里**必须**用 proto tcp 的出口，或者让 UDP 回落到 TCP 承载 —— 见
+//	nativeOpenVPNProxy 对 proto 的处理。若节点只提供 udp，则它无法经
+//	warp-bridge 拨出（SOCKS5 UDP ASSOCIATE 不被支持），必须在候选里跳过。
+//
+// 这不是新问题：老路径同样把 UnderlaySocks 指向这个 SOCKS，而
+// warp.DialOpenVPN 只在 TCP 上跑 OpenVPN（UnderlayProto: "subscription"）。
+// 区别是老路径把 OpenVPN 自己的传输也塞进 SOCKS 的 TCP 流；原生出站是让
+// mihomo 用 dialer-proxy 拨，所以 udp 节点在这里就是不可用的，必须显式过滤。
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/xhwarp/android-engine/subout"
+	"github.com/xhwarp/android-engine/warp"
+)
+
+// nativeWARPOpenVPNReady 是 WARP 模式原生出口的启动结果。
+type nativeWARPOpenVPNReady struct {
+	// Session 保留给上层做「出口信息 / 断开」等收尾。原生路径下它只有元数据，
+	// 真正的隧道在内核里。
+	ExitIP   string
+	Country  string
+	Endpoint string
+	NodeID   string
+}
+
+// buildWARPOpenVPNEgress 从候选里挑出能经 warp-bridge 拨出的节点，渲染出口。
+//
+// bridgeAddr 是本地 WARP SOCKS（只支持 TCP）。UDP 传输的 .ovpn 在这里不可用：
+// SOCKS5 的 UDP ASSOCIATE 没实现，mihomo 会以「无法承载 UDP」失败。
+// 直接跳过它们，而不是渲染出一个注定失败的出站 —— 后者在 warmup 阶段才会
+// 暴露成「握手超时」，看起来像节点质量问题，实际是我们用错了前置。
+func (b *warpBackend) buildWARPOpenVPNEgress(
+	ids []string, bridgeAddr string, report func(string),
+) (*nativeEgressCandidates, error) {
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("OpenVPN 出口已开启，但没有可用的节点配置")
+	}
+	want := 1 + nativeEgressAltCount
+	cfgs := make([]warp.OpenVPNConfig, 0, want)
+	nodeIDs := make([]string, 0, want)
+	skippedUDP := 0
+	var lastErr error
+	for _, id := range ids {
+		if len(cfgs) >= want {
+			break
+		}
+		raw := b.VPNGateNodeConfig(id)
+		if raw == "" {
+			report(fmt.Sprintf("节点 %s 的配置不在缓存里，跳过", id))
+			continue
+		}
+		cfg, err := warp.ParseOpenVPNConfig(raw)
+		if err != nil {
+			lastErr = fmt.Errorf("节点 %s 的配置无法解析: %w", id, err)
+			report(lastErr.Error())
+			continue
+		}
+		// WARP 前置只支持 TCP。VPN Gate 绝大多数节点是 udp（1194），
+		// 少数是 tcp（443）。这里必须过滤，否则渲染出来的出口拨不出去。
+		if proto := normalizeOVPNProto(cfg.Proto); proto != "tcp" {
+			skippedUDP++
+			continue
+		}
+		if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap); err != nil {
+			lastErr = fmt.Errorf("节点 %s 不能作为原生出口: %w", id, err)
+			report(lastErr.Error())
+			continue
+		}
+		cfgs = append(cfgs, cfg)
+		nodeIDs = append(nodeIDs, id)
+	}
+	if len(cfgs) == 0 {
+		if skippedUDP > 0 {
+			return nil, fmt.Errorf(
+				"WARP 前置的本地 SOCKS 只支持 TCP，而 %d 个候选 OpenVPN 节点都是 udp 传输："+
+					"请改用「订阅模式 + OpenVPN 出口」（那边可以直连 UDP），或刷新节点列表",
+				skippedUDP)
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("候选节点里没有一份可用的 .ovpn 配置")
+		}
+		return nil, lastErr
+	}
+	if skippedUDP > 0 {
+		report(fmt.Sprintf("注意：跳过 %d 个 udp 传输的节点（WARP 前置的 SOCKS 只支持 TCP）", skippedUDP))
+	}
+	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false)
+	if err != nil {
+		return nil, err
+	}
+	return &nativeEgressCandidates{Spec: spec, NodeIDs: nodeIDs}, nil
+}
+
+// normalizeOVPNProto 归一化 OpenVPN 的传输协议名。
+func normalizeOVPNProto(p string) string {
+	switch p {
+	case "tcp", "tcp-client", "TCP":
+		return "tcp"
+	case "udp", "":
+		return "udp"
+	}
+	return p
+}
+
+// connectNativeOpenVPNWARPMode 是 WARP 模式 + OpenVPN 的完整入口。
+//
+// 顺序（每一步都是下一步的前提，不能换）：
+//
+//	① 起 WARP 基础隧道（netstack 模式：不给它 tun，fd 留给 mihomo）
+//	   并在 socksListen 上开本地 SOCKS5 → 这就是出口的前置
+//	② 渲染「原生 openvpn 出站 + dialer-proxy: warp-bridge」的配置
+//	③ 起 mihomo（tun 入站接系统 tun，出口指 bridge），预热验证、必要时换中继
+//
+// ① 必须在 ③ 之前：warp-bridge 是 mihomo 拨出口的必经之路，桥没起来
+// 出口必然握手超时；而 ②③ 又必须在 ① 之后才知道 socksListen 能不能用。
+func (b *warpBackend) connectNativeOpenVPNWARPMode(
+	ctx context.Context, req Request, report func(string),
+	tunFD int, socksListen string,
+) (Result, error) {
+	_, cands, err := b.connectNativeWARPOpenVPN(ctx, tunFD, "", socksListen, report)
+	if err != nil {
+		return Result{}, err
+	}
+	spec := cands.Spec
+	// WARP 基础隧道：fd 交给我们（mihomo），所以基础协议走进程内 netstack。
+	// 这一步本身就会在 socksListen 起 SOCKS5（session.go:283 注释：fd 模式
+	// 也要开，它是「本地代理 / 局域网共享」的唯一入口 —— 这里正好被我们复用
+	// 成出口的前置）。
+	//
+	// 必须在 warp.Apply 之后：Apply 会重设 fd / MTU 等全局状态。
+	baseSess, berr := warp.Dial(ctx, warp.Options{
+		Proto:            req.Proto,
+		Endpoint:         req.Endpoint,
+		Prefer:           b.preferEndpoint(req.Proto),
+		IPv6:             req.IPv6,
+		Sample:           2,
+		HandshakeTimeout: 20 * time.Second,
+		VerifyTimeout:    8 * time.Second,
+		MinSpeedBps:      1_200_000,
+		SpeedTries:       1,
+		Budget:           60 * time.Second,
+		SocksListen:      socksListen,
+		// 前置是后续流程的必经之路：起不来就不能静默降级，否则我们会拿到一条
+		// 「WARP 通了、但出口永远握不上手」的会话。
+		SocksRequired: true,
+		Rules:         b.rules,
+		Report:        func(s string) { report("[warp] " + s) },
+	})
+	if berr != nil {
+		return Result{}, fmt.Errorf("WARP 前置隧道建立失败: %w", berr)
+	}
+	b.rememberEndpoint(req.Proto, baseSess.Endpoint)
+
+	apiPort, mixedPort, kerr := b.startNativeWARPOpenVPNKernel(
+		ctx, spec, cands, tunFD, "", socksListen, 1280, report)
+	if kerr != nil {
+		baseSess.Close()
+		return Result{}, kerr
+	}
+	_ = apiPort
+	_ = mixedPort
+
+	b.mu.Lock()
+	b.session = baseSess
+	b.subEgressKind = "openvpn"
+	b.mu.Unlock()
+
+	exitIP, exitCountry := b.SubEgressInfo()
+	if exitCountry == "" {
+		exitCountry = b.openvpnCountryLocked()
+	}
+	return Result{
+		ExitIP:   exitIP,
+		Country:  exitCountry,
+		Endpoint: baseSess.Endpoint,
+		Egress:   "openvpn",
+	}, nil
+}
+
+// openvpnCountryLocked 读节点列表里自报的国家（实测解析不到时兜底）。
+func (b *warpBackend) openvpnCountryLocked() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.openvpnCountry
+}
+// connectNativeWARPOpenVPN 用原生出站建 WARP + OpenVPN 出口。
+//
+// 数据面：系统 tun（Kotlin 已建）→ mihomo tun 入站 → openvpn 出站
+//         → warp-bridge SOCKS → 本引擎 WARP netstack → VPN Gate 服务器
+//
+// 与老路径相比，改变的是「流量谁在搬」：
+//
+//	老：系统 tun ← 自研包泵 ← ovpn.Client ← SOCKS ← WARP
+//	新：系统 tun ← mihomo(tun 入站 + openvpn 出站) ← SOCKS ← WARP
+func (b *warpBackend) connectNativeWARPOpenVPN(
+	ctx context.Context, tunFD int, iface, bridgeAddr string,
+	report func(string),
+) (*nativeWARPOpenVPNReady, *nativeEgressCandidates, error) {
+	if tunFD <= 0 {
+		// WARP 模式下 Kotlin 侧已经建了 tun（openvpnTunProvider 那一路），
+		// 拿不到 fd 就没有 tun 入站，原生出站收不到任何流量。
+		return nil, nil, fmt.Errorf("WARP + OpenVPN 原生出口需要系统 tun fd，但这次没有拿到")
+	}
+	b.mu.Lock()
+	ids := append([]string(nil), b.openvpnIDs...)
+	b.mu.Unlock()
+	ids = b.freshOpenVPNIDs(ids, report)
+	cands, err := b.buildWARPOpenVPNEgress(ids, bridgeAddr, report)
+	if err != nil {
+		return nil, nil, err
+	}
+	report(fmt.Sprintf("WARP 模式：OpenVPN 出口候选 %d 个（首选 %s + %d 个备选中继）",
+		len(cands.NodeIDs), cands.NodeIDs[0], len(cands.NodeIDs)-1))
+	return &nativeWARPOpenVPNReady{NodeID: cands.NodeIDs[0]}, cands, nil
+}
+
+// startNativeWARPOpenVPNKernel 启动承载原生出口的内核并完成预热验证。
+//
+// 与订阅模式的区别：这里要额外渲染一个 socks5 类型的 warp-bridge 出站，
+// 让所有节点（含出口）都经 WARP netstack 出去 —— 这正是 WARP 模式的定义。
+func (b *warpBackend) startNativeWARPOpenVPNKernel(
+	ctx context.Context, spec *subout.EgressSpec, cands *nativeEgressCandidates,
+	tunFD int, iface, bridgeAddr string, mtu int, report func(string),
+) (apiPort, mixedPort int, err error) {
+	apiPort = freeLoopbackPort()
+	mixedPort = freeLoopbackPort()
+	dnsPort := freeLoopbackPort()
+	if apiPort == 0 || mixedPort == 0 || dnsPort == 0 {
+		return 0, 0, fmt.Errorf("分配本地端口失败")
+	}
+	yamlText, berr := subout.BuildConfig(subout.Options{
+		TUNFD: tunFD,
+		MTU:   mtu,
+		// 桥模式：节点（含出口的拨号）全部 dialer-proxy 到 warp-bridge。
+		BridgeAddr: bridgeAddr,
+		MixedPort:  mixedPort,
+		DNSPort:    dnsPort,
+		APIPort:    apiPort,
+		Interface:  iface,
+		// **节点列表留空**：WARP 模式的前置不是订阅节点，而是 warp-bridge。
+		// BuildConfig 在没有节点但有出口时会让出口直接 dialer-proxy 到 bridge，
+		// 不建「订阅节点」组（见那边 len(names)==0 的分支）。
+		Proxies: nil,
+		Group:   "订阅出口",
+		Egress:  spec,
+	})
+	if berr != nil {
+		return 0, 0, berr
+	}
+	if serr := subout.Start(yamlText); err != nil {
+		return 0, 0, fmt.Errorf("内核启动失败: %w", serr)
+	}
+	b.mu.Lock()
+	b.subPorts = &subPorts{api: apiPort, mixed: mixedPort, group: "订阅出口"}
+	b.mu.Unlock()
+	if !waitController(apiPort, 5*time.Second) {
+		report("内核 REST API 5s 内未就绪（预热可能失败）")
+	}
+	if verr := b.verifyNativeOpenVPNEgress(ctx, apiPort, mixedPort, cands, report); verr != nil {
+		return apiPort, mixedPort, verr
+	}
+	return apiPort, mixedPort, nil
+}

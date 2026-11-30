@@ -347,7 +347,17 @@ object EngineBridge {
      * 再用那个地址建 tun —— 否则服务端回程包发不到我们这里，表现为连上但打不开。
      * 所以建 tun 的时机在连接过程中间，只能由引擎回调过来。
      */
-    fun installTunProvider(context: Context, provider: com.xiaohe.engine.TunProvider) {
+    /**
+     * 安装 / 清除「建系统 VPN」回调。
+     *
+     * provider = null 表示**显式清除**：原生 OpenVPN 出口（0.2.92）不需要这个
+     * 回调（它的出站在 mihomo 内部自己有 ipStack，不向系统要网卡）。不清掉的话，
+     * 上一轮（老路径或 Psiphon）留下的回调还挂着 —— 一旦哪条路径误触发，就会去
+     * establish 一个谁都不读的 tun，系统 VPN 图标挂着、网络却是死的。
+     *
+     * gomobile 生成的 TunProvider 是普通 Java 接口，传 null 是合法的。
+     */
+    fun installTunProvider(context: Context, provider: com.xiaohe.engine.TunProvider?) {
         engineOrCreate(context).setTunProvider(provider)
     }
 

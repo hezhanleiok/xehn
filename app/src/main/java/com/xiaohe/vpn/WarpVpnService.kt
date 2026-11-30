@@ -159,6 +159,20 @@ class WarpVpnService : VpnService() {
          */
         private const val SUB_TUN_V4 = "198.18.0.1"
 
+        /**
+         * 订阅模式的 tun MTU。
+         *
+         * 必须与 `subout.BuildConfig` 渲染给内核的 `tun.mtu` 一致（那里固定 1280）。
+         * 两处都是「订阅链路能安全承载的最大 IP 包」：系统 tun → mihomo 出站 →
+         * 节点传输（vless+ws+tls 等）→ 物理网卡，每层都有自己的包头余量。
+         *
+         * 只给订阅模式用：普通 WARP 模式的 MTU 由用户在设置里选（默认也是 1280），
+         * 那是另一条链路（netstack 自己封装）。0.2.92 之前这里走 `s.mtu`，用户
+         * 改过 MTU 设置就会与内核不一致 —— 内核按自己的值切包、接口按另一个值
+         * 收，超过接口值的整包丢弃，表现为「小请求正常、下载/上传失败」。
+         */
+        private const val SUB_TUN_MTU = 1280
+
         /** 看门狗多久看一次快照。 */
         private const val WATCHDOG_TICK_MS = 5_000L
         /** 自动重连的统计窗口与上限：5 分钟内最多 3 次。 */
@@ -564,21 +578,52 @@ class WarpVpnService : VpnService() {
             e.setSocksListen(s.proxyListenAddr())
             EngineBridge.note("[vpn] 代理模式：监听 ${s.proxyListenAddr()}，不建立系统 VPN")
             EngineBridge.refresh(e)
-        } else if (s.isSubscription && (psiphon || openvpn)) {
-            // 2) 订阅模式 + 出口：tun 由出口自己建（Psiphon 用自己的 MTU 参数，
-            //    OpenVPN 用服务器下发的 ifconfig），mihomo 退成只有 mixed-port 的
-            //    SOCKS 载体 —— 与电脑版「节点作前置、出口挂在节点之上」同构。
+        } else if (s.isSubscription && psiphon) {
+            // 2) 订阅模式 + 赛风：tun 由 Psiphon 自己建（用它自己的 MTU 参数），
+            //    mihomo 退成只有 mixed-port 的 SOCKS 载体 —— 与电脑版
+            //    「节点作前置、出口挂在节点之上」同构。
             e.setTunFD(0)
             e.setVPNState(false)
             e.setTimeout(s.timeoutSec.toLong())
             e.setSocksListen("")
-            EngineBridge.installTunProvider(
-                this,
-                if (psiphon) psiphonTunProvider else openvpnTunProvider,
-            )
+            EngineBridge.installTunProvider(this, psiphonTunProvider)
             EngineBridge.note(
-                "[vpn] 订阅模式 + " + (if (psiphon) "赛风" else "OpenVPN") +
-                    "：先起节点前置，出口就绪后再建系统 VPN"
+                "[vpn] 订阅模式 + 赛风：先起节点前置，出口就绪后再建系统 VPN"
+            )
+            EngineBridge.refresh(e)
+        } else if (s.isSubscription && openvpn) {
+            // 2) 订阅模式 + OpenVPN（0.2.92 起走 mihomo 原生 openvpn 出站）：
+            //    **tun 由内核接管，所以必须在这里提前建**。
+            //
+            //    老路径（自研包泵）不能提前建，因为 OpenVPN 是路由式隧道：服务端
+            //    按它 PUSH_REPLY 下发的 ifconfig 地址（10.x.x.x/24）回程，用别的
+            //    地址建 tun 会让回程包死在服务端路由里。地址只有握手之后才知道，
+            //    所以老路径要等 TunProvider 回调再建。
+            //
+            //    原生出站把这件事收进内核了：它自己 newIPStack(push.Prefixes, mtu)
+            //    在进程内实现服务端下发的地址，**完全不依赖系统 tun 的 ifconfig**。
+            //    系统 tun 只是「把 App 的包喂给 mihomo」的入口，地址用订阅模式的
+            //    198.18.0.1/30 即可 —— 与纯节点订阅模式完全一样。
+            //    这样也免掉了「先握手、再要求系统建 tun」这一轮往返。
+            val fd = establishTun(s, false, proto)
+            if (fd < 0) {
+                EngineBridge.note("[vpn] 系统 VPN 建立失败（未授权或被系统拒绝），已中止连接")
+                e.setVPNState(false)
+                EngineBridge.refresh(e)
+                stopForegroundCompat()
+                stopSelf()
+                return
+            }
+            e.setTunFD(fd.toLong())
+            e.setVPNState(true)
+            e.setTimeout(s.timeoutSec.toLong())
+            e.setSocksListen("")
+            // OpenVPN 出站不需要 TunProvider：它不向系统要网卡。显式清掉，
+            // 避免上一轮（老路径或赛风）留下的回调被误用。
+            EngineBridge.installTunProvider(this, null)
+            EngineBridge.note(
+                "[vpn] 订阅模式 + OpenVPN：mihomo 原生出站接管 tun（fd=$fd），" +
+                    "出口自带握手/保活/自动重连"
             )
             EngineBridge.refresh(e)
         } else if (psiphon) {
@@ -724,7 +769,22 @@ class WarpVpnService : VpnService() {
                             // 两边各关一次就是 2026-11-25 那次 SIGABRT。
                             // dup 必须用裸 syscall（Go 的 syscall.Dup）：dup 出来的
                             // 新号没有 owner tag，内核关它不会污染 fd 号复用。
-                            val subTun = if (subEgress.isEmpty()) tunFd.toLong() else 0L
+                            // **OpenVPN 出口也把 tun 交给内核**（0.2.93 修正）。
+                            //
+                            // 以前这里是 `if (subEgress.isEmpty()) tunFd else 0L`，
+                            // 把出口模式下的 tun 丢掉了 —— 那一刻的设计是「tun 由
+                            // 出口自己建，mihomo 只当 SOCKS 前置」，也就是我们自己的
+                            // 包泵那条老路：系统 tun ← 自研包泵 ← ovpn.Client ← 本地
+                            // SOCKS ← mihomo ← 节点。
+                            //
+                            // 原生 openvpn 出站之后这条路就错了：出口是 mihomo 的
+                            // 一个出站，它必须在同一个内核里、由内核的 tun 入站接流量。
+                            // 传 0 会让内核不建 tun 入站，用户流量进不了 mihomo，
+                            // 等于「换了原生出站却没人往它里面送包」。
+                            //
+                            // 原生出站带自己的 ipStack（newIPStack(push.Prefixes)），
+                            // 不需要系统 tun 上有服务器下发的地址，所以这里直接给 fd 即可。
+                            val subTun = if (subEgress == "psiphon") 0L else tunFd.toLong()
                             val pickNode = if (s.subNodeAuto) "" else s.subSelectedNode
                             // **OpenVPN 出口必须先选节点**（2026-11-28 真机根因）。
                             //
@@ -1582,6 +1642,12 @@ class WarpVpnService : VpnService() {
         val mtu = when {
             psiphon -> PSIPHON_TUN_MTU
             proto.startsWith("masque") -> masqueTunMtu(s)
+            // 订阅模式：tun MTU 必须与内核配置里的 tun.mtu 一致。
+            // subout.BuildConfig 对订阅模式固定写 1280（出站链路的封装余量按 1280
+            // 算），用户改「MTU」设置只影响普通 WARP 模式。两边不一致时内核按自己
+            // 的 MTU 切包、而接口按另一个值收 —— 超过那个值的包整包丢弃，
+            // 表现为「大请求（下载/上传）失败、小请求正常」。
+            s.isSubscription -> SUB_TUN_MTU
             else -> s.mtu
         }
 
