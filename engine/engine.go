@@ -384,6 +384,30 @@ func (e *Engine) probeEgressHealth(timeout time.Duration) (string, bool) {
 	return info.IP, true
 }
 
+// countersTrustworthy 报告「当前出口的字节计数器是否可信」。
+//
+// 只为一件事：决定能不能用「零流量」去判出口已死。
+//
+// 背景（2026-11-30 真机，订阅模式 + 赛风自动重连两次）：
+// Psiphon 的实时字节以前只有两条路 —— 网卡统计（Android 上 VPN 接口的
+// statistics 常不可读）与 TotalBytesTransferred（只在会话结束时发）。
+// 两条都不通时 Counters() 恒返回 0，采样器就把一条正在跑 32 MB 的隧道
+// 判成「30 秒零流量」并触发整条重连。
+//
+// 0.2.95 起 Psiphon 开了 EmitBytesTransferred，有了可靠读数；但在**还没收到
+// 第一帧通知**的那几百毫秒里，读数仍然是 0。这种「暂时读不到」不能当「确实是 0」。
+func (e *Engine) countersTrustworthy() bool {
+	e.mu.Lock()
+	backend := e.backend
+	e.mu.Unlock()
+	wb, ok := backend.(*warpBackend)
+	if !ok {
+		// 普通隧道：计数来自 tun 设备自身（fdTunDevice / netstack），一定可信。
+		return true
+	}
+	return wb.CountersTrustworthy()
+}
+
 // SetAccountJSON 让 Kotlin 直接喂一份账号（例如放在 assets 里的 account.json），
 // 绕开 api.cloudflareclient.com 不可达时的注册步骤。
 func (e *Engine) SetAccountJSON(raw string) {
@@ -1450,6 +1474,8 @@ func (e *Engine) startStats() {
 		noFlowSince := started
 		egressKind := e.subEgressKindNow()
 		var egressIdleWarned bool
+		// 「读不到字节计数」只提示一次，避免每轮刷屏。
+		var countersUntrustedWarned bool
 		// 出口模式真实探测的状态（对齐电脑版 judgeHealth 的语义）。
 		var lastEgressProbeAt time.Time
 		var egressProbeFails int
@@ -1557,12 +1583,32 @@ func (e *Engine) startStats() {
 				noFlowSince = now
 				egressIdleWarned = false
 			} else if egressKind != "" && now.Sub(noFlowSince) >= egressIdleLimit {
-				if !egressIdleWarned {
-					egressIdleWarned = true
-					e.sess.logf("[engine] 出口模式 %d 秒内 tun 上零流量（保活也没有回包）：判定出口数据面已死",
-						int(now.Sub(noFlowSince)/time.Second))
+				// **判死之前必须先证明「读数本身是可信的」**（0.2.95）。
+				//
+				// 这是 2026-11-30 真机「订阅模式 + 赛风：上下行都没数据、选了新加坡
+				// 节点后自动断开重连了几次」的直接根因：Psiphon 自己结束时报
+				// received=32082945（32 MB，数据明明在走），而我们的计数器读到 0
+				// （网卡统计在 Android 上读不到），于是这里判「30 秒零流量」→
+				// markNeedsRecover → 看门狗断开重连。用户主观感受是「能上网但自己
+				// 断了重连」，日志里则是一场谋杀现场。
+				//
+				// 判据：出口自己报过字节（liveBytes ok）才允许用它判死。
+				// 读不到读数时宁可不断 —— 「漏判一条真死」的代价是一次手动重连，
+				// 「误杀一条健康隧道」的代价是用户正用着就断网，后者糟糕得多。
+				if !e.countersTrustworthy() {
+					if !countersUntrustedWarned {
+						countersUntrustedWarned = true
+						e.sess.logf("[engine] 出口读不到字节计数（网卡统计不可用）：" +
+							"本次不按「零流量」判死，避免误杀正在工作的出口")
+					}
+				} else {
+					if !egressIdleWarned {
+						egressIdleWarned = true
+						e.sess.logf("[engine] 出口模式 %d 秒内 tun 上零流量（保活也没有回包）：判定出口数据面已死",
+							int(now.Sub(noFlowSince)/time.Second))
+					}
+					e.sess.markNeedsRecover()
 				}
-				e.sess.markNeedsRecover()
 			}
 			if nk := e.subEgressKindNow(); nk != egressKind {
 				// 出口换了/关掉了：计时重新起算，别拿上一条出口的空闲时间去判新的。
@@ -1615,22 +1661,82 @@ func (e *Engine) startStats() {
 				}
 			}
 
+			// ---- 延迟显示：与 hostProbe 解耦（0.2.95）----
+			//
+			// **这是「首页延迟一直显示测量中」的根因**（2026-11-30 真机，订阅模式 +
+			// OpenVPN 出口，两次连接、日本与韩国节点、从开始到结束没有一个数值）。
+			//
+			// 出口模式下 hostProbe 恒为 false：进程被 addDisallowedApplication
+			// 排除出 VPN，HostStackProbeInTunnel() 为假（日志第 711 行写得很清楚：
+			// 「本进程的 socket 不进隧道…延迟探测不参与健康判断」）。而延迟测量
+			// 整段被 `if hostProbe && …` 包住 → 一次都没跑 → latencyMS 永远 0
+			// → 首页 pingLabel 落到 else 分支显示「测量中…」。
+			//
+			// 但订阅出口的延迟**本来就不走宿主栈**：它问的是 mihomo 的
+			// `/proxies/<组>/delay`，由内核经节点发一次真实 HTTP 请求。
+			// 这条路和 hostProbe 毫无关系，把它一起挡掉纯粹是条件写太宽。
+			//
+			// 所以拆成两段：
+			//   · 这一段只负责「显示用的延迟」，只看「是不是订阅出口」；
+			//   · 下面那段保留原 hostProbe 条件，那是**健康判据**，不能放宽
+			//     （宿主探针在出口模式下不可信，见 probeEgressHealth 的注释）。
+			if now.Sub(started) >= probeGrace {
+				subExit := subout.Running() && e.sess.snapshot().Egress == "sub"
+				// 出口模式（赛风 / OpenVPN 叠加）：延迟必须经出口自己测，
+				// 与 hostProbe 无关。判据取 SubEgressKind（"psiphon"/"openvpn"），
+				// 它在两种模式下都会被设置 —— 订阅模式和 WARP 模式都走这里。
+				egressNow := e.subEgressKindNow()
+				if subExit {
+					// 节流 5 秒：/delay 与拨 SOCKS 都是真实往返，2 秒一次纯属浪费。
+					if now.Sub(lastDelayAt) >= 5*time.Second {
+						lastDelayAt = now
+						// 不在这里清零 lastDelay：测不通时留着上一次的值，
+						// 否则首页会在「有个数」和「测量中」之间来回跳。
+						if wb := e.warpBackendOf(); wb != nil {
+							if d, dok := wb.SubEgressLatency(); dok {
+								lastDelay = d
+							}
+						}
+					}
+					if lastDelay > 0 {
+						latency = lastDelay
+					}
+				} else if egressNow != "" {
+					// 叠加了出口但 Egress 不是 "sub"（订阅 + 赛风就是这一支：
+					// setEgress(res.Egress) 把 Egress 写成 "psiphon"）。
+					//
+					// **不能加 hostProbe 条件**：出口延迟走的是 127.0.0.1 上的
+					// 出口 SOCKS，本进程一定能连，与「进程是否被路由进 tun」
+					// 毫无关系。加了就会和 0.2.94 一样整段被挡掉（真机里
+					// 订阅 + 赛风「没有延迟」、订阅 + OpenVPN「一直测量中」）。
+					if now.Sub(lastDelayAt) >= 5*time.Second {
+						lastDelayAt = now
+						if wb := e.warpBackendOf(); wb != nil {
+							if d, dok := wb.SubEgressLatency(); dok {
+								lastDelay = d
+							}
+						}
+					}
+					if lastDelay > 0 {
+						latency = lastDelay
+					}
+				} else if hostProbe {
+					// 普通隧道（WARP / 纯节点）：走隧道内的一次往返。
+					if ms, mok := warp.ProbeLatency(context.Background(), probeTimeout); mok {
+						latency = ms
+					}
+				}
+			}
+
 			if hostProbe && now.Sub(started) >= probeGrace {
 				var ms int64
 				var ok bool
 				// 订阅出口下本地 TCP 探针会在 mihomo 上得到 1-2ms 的假延迟（真机
 				// 日志首页显示 1/2），改问内核的真实节点延迟。
 				// 必须同时确认会话是订阅出口：缓存定时刷新也会起临时内核。
+				// 数值直接复用上面那段的 lastDelay，不在这里再拨一次
+				// （连拨两次只会让两次读数互相对不上）。
 				if subout.Running() && e.sess.snapshot().Egress == "sub" {
-					if now.Sub(lastDelayAt) >= 5*time.Second {
-						lastDelayAt = now
-						lastDelay = 0
-						if wb := e.warpBackendOf(); wb != nil {
-							if d, dok := wb.SubExitDelay(); dok {
-								lastDelay = d
-							}
-						}
-					}
 					ms, ok = lastDelay, lastDelay > 0
 				} else {
 					ms, ok = warp.ProbeLatency(context.Background(), probeTimeout)

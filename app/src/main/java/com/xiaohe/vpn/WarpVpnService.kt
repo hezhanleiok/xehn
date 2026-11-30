@@ -1358,7 +1358,39 @@ class WarpVpnService : VpnService() {
                 )
                 return emptyList()
             }
-            return listOf(fixed)
+            // **同国家内补备选中继**（0.2.95）。
+            //
+            // 以前这里直接 `return listOf(fixed)`，于是引擎每次只拿到 1 个候选，
+            // 真机日志里固定：
+            //    订阅模式：OpenVPN 出口候选 1 个（首选 JP家宽01 + 0 个备选中继）
+            // 而「换中继」是靠出口组里预渲染的备选实现的（见
+            // engine/egress_native_openvpn_connect.go 的 nativeEgressAltCount），
+            // 候选只有 1 个 = 换中继能力实际从未生效，中继一死只能整条重连。
+            //
+            // 补备选**只限同一个国家**（cc 相等）：用户点名的是「这个节点」，
+            // 但同意备用只能落在同国 —— 理由和上面那条 2026-11-01 的教训一致，
+            // 绝不能因为「本国的都挂了」就悄悄连到别的国家去。
+            // 固定节点的优先级仍然最高：它永远排第一个，引擎先试它。
+            val sameCountry = nodes
+                .filter {
+                    it.id != fixed.id &&
+                        it.cc.equals(fixed.cc, ignoreCase = true) &&
+                        usable(it)
+                }
+                .let(::sortedOf)
+                .take(OPENVPN_CANDIDATE_CAP - 1)
+            if (sameCountry.isNotEmpty()) {
+                EngineBridge.note(
+                    "[vpn] 固定节点 ${fixed.id}（${fixed.cc}）同国备选 ${sameCountry.size} 个：" +
+                        sameCountry.joinToString("、") { it.id }
+                )
+            } else {
+                EngineBridge.note(
+                    "[vpn] 固定节点 ${fixed.id}（${fixed.cc}）同国没有其它可用节点：" +
+                        "中继挂了只能整条重连（不会越境到别的国家）"
+                )
+            }
+            return listOf(fixed) + sameCountry
         }
 
         // 2) 只钉了国家：同样只在该国里挑，越境一律不做。

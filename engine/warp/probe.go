@@ -284,6 +284,55 @@ func ProbeLatency(ctx context.Context, timeout time.Duration) (int64, bool) {
 	return time.Since(start).Milliseconds(), true
 }
 
+// CountersTrustworthy 报告 Counters() 的读数是否可信到能用来判「零流量 = 出口已死」。
+//
+// 只有赛风这一支需要判断：它的字节数来自 tunnel-core 自己上报的
+// BytesTransferred 通知，第一帧到达之前读到的 0 只是「还没数据」，
+// 不代表「隧道没在传」。
+func (s *Session) CountersTrustworthy() bool {
+	if s == nil {
+		return true
+	}
+	if s.psiphon != nil {
+		return s.psiphon.bytesSeen.Load()
+	}
+	return true
+}
+
+// ExitLatency 经**当前出口**测一次真实往返延迟（毫秒）。
+//
+// 为什么需要它（2026-11-30 真机两份日志的两个问题）：
+//
+//   - 订阅模式 + OpenVPN 出口：首页延迟从开始到结束都是「测量中」；
+//   - WARP 模式 + 赛风出口：延迟有、上下行 0（延迟来自别处，见下）。
+//
+// 引擎里原有的延迟来源在出口模式下**都不成立**：
+//
+//  1. warp.ProbeLatency —— 走宿主栈。出口模式下进程被 addDisallowedApplication
+//     排除出 VPN（真机日志第 711 行：「本进程的 socket 不进隧道…」），源地址是
+//     wlan0 的 192.168.x，发往隧道内地址必超时；而 hostsProbe 为假时整段被跳过。
+//  2. mihomo 的 /proxies/<组>/delay —— 只对「订阅出口」成立（出口是 mihomo
+//     里一个出站）。WARP 模式 + 赛风时出口在 mihomo 之外，没有这个组。
+//
+// 正确做法：经**出口自己的本地 SOCKS** 拨一次（Psiphon 的 127.0.0.1:xxxxx）。
+// 那是数据真正经过的那条路，且不受「进程是否在隧道内」影响。
+//
+// ok=false 表示「这次没测通」（出口还没就绪 / 请求超时），调用方应保留上一次
+// 的数值 —— 清零在首页等于退回「测量中」，正是要修的那个现象。
+func (s *Session) ExitLatency(tries int, perTry time.Duration) (int64, bool) {
+	if s == nil {
+		return 0, false
+	}
+	// 订阅模式的出口组延迟走 warpBackend.SubExitDelay（mihomo /delay），更贴近
+	// 内核自己的统计口径，不由这里负责。
+	if s.psiphon != nil {
+		if addr := s.psiphon.SocksAddr(); addr != "" {
+			return ProbeLatencyViaSocks(context.Background(), addr, tries, perTry)
+		}
+	}
+	return 0, false
+}
+
 // DataPlaneFailReason 报告出口数据面通道「确定建不起来」的原因（没有则为空）。
 //
 // 两种出口会走到这里，原因不同但后果一样（隧道显示已连接、一个网页都打不开）：
@@ -324,6 +373,16 @@ func (s *Session) Counters() (tx, rx uint64) {
 	// 以前这里直接落到下面的 tn == nil 分支返回 (0,0)，于是「订阅 + 赛风」
 	// 首页永远显示上下行 0 —— 用户据此以为没流量，其实数据在走。
 	if s.psiphon != nil {
+		// **首选 Psiphon 自己的实时字节通知**（0.2.95）。
+		//
+		// 读网卡统计（下面两条）在真机上不可靠：Android 对 VPN 接口的
+		// /sys/class/net/<iface>/statistics 常被 SELinux 挡住，而 /proc/net/dev
+		// 里 tun0 的计数在「packet tunnel 自己 hold fd」时也不一定涨。
+		// 2026-11-30 两份真机日志就是铁证：Psiphon 结束时报 received=32 MB，
+		// 而这里读出 0，于是采样器判「30 秒零流量」→ 自动重连两次。
+		if tx, rx, ok := s.psiphon.liveBytes(); ok {
+			return tx, rx
+		}
 		// 网卡名的解析放在 psiphonExit 里（内部用 atomic 缓存，可并发调用）：
 		// Counters 由采样协程每 2 秒调一次，不在这里改 Session 字段就不会有竞态。
 		if iface := s.psiphon.tunIfaceForCounters(); iface != "" {

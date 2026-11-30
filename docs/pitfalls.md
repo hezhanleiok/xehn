@@ -4223,5 +4223,152 @@ TCP 节点不支持 peer-id，走 `PDataV1` 头部格式。这只影响每包 3 
 **必须先做前两个对照实验**，否则无法判断第三个方向是否必要 —— 如果换 UDP
 节点就好了，那问题在节点侧，重写 mux 是白费。
 
+---
+
+## 64. 0.2.95：三个「读数不对」其实是一个病 —— 判据条件写太宽 / 变量漏设
+
+标记：`延迟一直测量中` / `上下行 0` / `赛风自动重连` / `备选中继 0 个`
+
+### 64.1 现场（2026-11-30，两份真机日志，4708 + 5503 行）
+
+用户报了三件事，看着互不相关：
+
+1. **订阅模式 + OpenVPN**：上下行有数据，但**延迟从头到尾「测量中」**。日本、韩国两次
+   都是我手动断开的，没有自动断。
+2. **订阅模式 + 赛风**：**上下行都没数据、也没有延迟**，但能上网。选新加坡节点后
+   **自动断开重连了几次**。
+3. **WARP 模式 + 赛风**：**上下行没数据**，但延迟有（OpenVPN 出口下一切正常）。
+
+三件事的根因不是三个 bug，而是**同一类错误的三种表现**：判据条件写得太宽，
+或者该设的标志位漏设。
+
+### 64.2 问题 1：延迟测量被 `hostProbe` 整段挡掉
+
+`engine.startStats` 里延迟那一段原来长这样：
+
+```go
+if hostProbe && now.Sub(started) >= probeGrace {
+    // 订阅出口：问 mihomo 的 /proxies/<组>/delay
+    // 其它：warp.ProbeLatency（宿主栈）
+}
+```
+
+而出口模式下 `hostProbe` **恒为 false** —— 进程被 `addDisallowedApplication`
+排除出 VPN，`HostStackProbeInTunnel()` 为假。日志第 711 行就是这句话：
+
+```
+[engine] 本进程的 socket 不进隧道（排除自身/分流未覆盖）：延迟探测不参与健康判断
+```
+
+于是延迟一次都不测，`latencyMS` 永远是 0，首页 `pingLabel(bars=0)` 落到 else
+分支 → 显示「测量中…」。
+
+**关键认识**：订阅出口的延迟**本来就不走宿主栈**。它问的是 mihomo 的
+`/proxies/订阅出口/delay`，由内核经节点发一次真实 HTTP 请求。这条路和
+「进程在不在隧道里」毫无关系，被 `hostProbe` 一起挡掉纯粹是条件写太宽。
+
+**修法**：把「显示用的延迟」从 `hostProbe` 解耦，按出口类型分三条：
+
+| 出口 | 延迟怎么来 | 要不要 hostProbe |
+|---|---|---|
+| 订阅 + 原生 OpenVPN | `/proxies/订阅出口/delay` | 不要 |
+| 订阅 + 赛风 / WARP + 赛风 | 经出口自己的 SOCKS 拨一次 `ProbeLatencyViaSocks` | 不要 |
+| 普通 WARP / 纯节点 | `warp.ProbeLatency`（隧道内往返） | 要 |
+
+健康判据那一段**保留** `hostProbe` —— 宿主探针在出口模式下确实不可信，
+不能因为要显示延迟就把它放宽。
+
+### 64.3 问题 2：读数恒 0，于是「健康的出口」被自己的看门狗杀掉
+
+日志铁证（第二份，第 4957 行）：
+
+```
+[mihomo] [TCP] 127.0.0.1:43494 --> ip-api.com:80 match Match using 订阅出口[TW-trojan]
+[engine] 出口模式 30 秒内 tun 上零流量（保活也没有回包）：判定出口数据面已死
+[vpn] 出口长时间无数据，自动重连（第 1 次）
+[subout] [psiphon] Psiphon[TotalBytesTransferred] {"received":32082945,"sent":2581842}
+```
+
+**引擎判它零流量，Psiphon 自己报 32 MB。** 数据一直在走，是我们读不到。
+
+读数为什么读不到：赛风的实时字节以前只有两条路，两条都不成立 ——
+
+- `/sys/class/net/<iface>/statistics`：Android 对 VPN 接口常不给读；
+- `/proc/net/dev` 里 `tun0`：packet tunnel 自己 hold fd 时计数不一定涨；
+- `TotalBytesTransferred`：**只在会话结束时发**（tunnel-core 的 `Stop` 里
+  checkpoint），做不了实时速率。
+
+而 tunnel-core **自带**一条频繁通知，我们从来没打开过它（`psiphon/tunnel.go:2062`）：
+
+```go
+if tunnel.config.EmitBytesTransferred && (sent > 0 || received > 0) {
+    NoticeBytesTransferred(diagnosticID, sent, received)
+}
+```
+
+**修法两层**：
+
+1. 配置里 `cfg["EmitBytesTransferred"] = true`，`handleNotice` 解析
+   `BytesTransferred`（字段是 `sent` / `received`，**每个 ticker 周期的增量**，
+   必须累加，不能直接赋值 —— 直接赋值会让读数每秒归零，首页速率先冲高再掉回 0）。
+2. 判死前先问「读数可信吗」（`CountersTrustworthy()`）。赛风在收到第一帧通知
+   之前读到的 0 只是「还没数据」，不代表「没在传」。**读不到时宁可漏判** ——
+   漏判一条真死的代价是用户手动重连一次，误杀一条健康隧道的代价是用户正用着
+   就断网。
+
+注意 `BytesTransferred` 有流量时每秒一条，**必须从日志里静音**
+（`forwardNotice` 里直接 return），否则会把真正有用的行全冲走。
+
+### 64.4 问题 3：WARP 模式漏设「出口类型」，所有出口专属逻辑被跳过
+
+`connectPsiphon`（WARP 模式走这条）原来**没有**调用 `setSubEgressKind`。
+而引擎里几乎所有出口逻辑都读它：
+
+- `dataCounters`：出口叠加时不要用 mihomo 的 `/connections`；
+- `DataPlaneFailReason`：原生出口短路；
+- 零流量判死：只有 `egressKind != ""` 才生效；
+- 延迟来源判断：就是 64.2 那条分支。
+
+`SubEgressKind()` 返回空 = 引擎**不知道自己在跑出口**，这些保护全部失效。
+真机表现就是「WARP 模式 + 赛风：上下行没数据」（延迟有是因为那条走了
+另一条路径）。
+
+**修法**：`connectPsiphon` 成功返回前补一次 `b.setSubEgressKind("psiphon")`。
+订阅模式的 `StartSubMode` 早就调了，WARP 模式这条当时漏了。
+
+### 64.5 附带发现：备选中继从来没生效
+
+日志固定出现：
+
+```
+[subout] 订阅模式：OpenVPN 出口候选 1 个（首选 jp-118.105.84.229-1744 + 0 个备选中继）
+```
+
+查到 `pickOpenVPNCandidates` 的「钉死节点」分支直接 `return listOf(fixed)`。
+用户点的是**具体节点**（日志：`OpenVPN 出口 = JP家宽01`），所以候选永远 1 个。
+而换中继靠的是出口组里预渲染的备选（`nativeEgressAltCount = 2`），
+候选只有 1 个 = 这个能力从上线起就是死代码，中继一挂只能整条重连。
+
+**修法**：钉死节点时**在同国家内**补备选，首选永远排第一。守住 2026-11-01
+的教训（不越境），又让换中继真正生效。日志会明确写出补了几个、以及
+「同国没有其它可用节点」这种情况。
+
+### 64.6 这四条共同的教训
+
+**「读数为 0」和「确实没有」是两件完全不同的事。**
+
+四处的错误都是把「没读到」当成「不存在」：
+
+| 位置 | 把什么当成了不存在 | 后果 |
+|---|---|---|
+| 延迟段 | `hostProbe` 为假 → 认为「不能测延迟」 | 延迟永远测量中 |
+| Counters | 读到 0 → 认为「没在传数据」 | 健康出口被重连 |
+| SubEgressKind | 没设 → 认为「不是出口模式」 | 所有出口保护失效 |
+| 候选列表 | 只有 1 个 → 认为「只有一次机会」 | 换中继能力是死代码 |
+
+对应的护栏测试写在 `engine/egress_latency_test.go`，四条各一个用例，
+钉住「哪条分支必须存在」：这类 bug 全是条件写宽/变量漏设，一旦被人
+「顺手简化」掉，真机立刻复发。
+
 
 

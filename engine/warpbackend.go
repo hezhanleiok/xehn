@@ -1101,6 +1101,32 @@ func (b *warpBackend) SetTunFD(fd int) {
 	b.mu.Unlock()
 }
 
+// CountersTrustworthy 报告当前会话的字节计数器是否**可信到能用来判死**。
+//
+// 只有赛风出口这一支会返回 false：
+//
+// 赛风的数据面是 tunnel-core 自己 hold 的 tun fd，我们只能从外部观察。
+// 两条观察路径都可能静默失败 ——
+//   - /sys/class/net/<iface>/statistics：Android 对 VPN 接口常不给读；
+//   - /proc/net/dev 里 tun0：packet tunnel 自己持 fd 时计数不一定涨。
+//
+// 两条都失败时 Counters() 恒 0，采样器就会把一条正在跑几十 MB 的隧道判成
+// 「30 秒零流量」（2026-11-30 真机：received=32 MB 却触发两次自动重连）。
+//
+// 0.2.95 起赛风开了 EmitBytesTransferred，有了可靠读数；在**收到第一帧通知之前**
+// （就绪后几百毫秒内）仍然读不到 —— 这段窗口不能当「确实是 0」。
+func (b *warpBackend) CountersTrustworthy() bool {
+	b.mu.Lock()
+	sess := b.session
+	b.mu.Unlock()
+	if sess == nil {
+		return true
+	}
+	// 其它出口（OpenVPN 泵 / WARP netstack / 原生出站的 mihomo 读数）都自带计数，
+	// 不需要额外判断。
+	return sess.CountersTrustworthy()
+}
+
 // Counters 报告 tun 设备累计进出的字节数（fd 模式下才有）。
 func (b *warpBackend) Counters() (uint64, uint64) {
 	b.mu.Lock()
@@ -1814,6 +1840,22 @@ func (b *warpBackend) connectPsiphon(
 	b.session = sess
 	b.mu.Unlock()
 
+	// **WARP 模式 + 赛风出口也必须登记出口类型**（0.2.95）。
+	//
+	// 这是 2026-11-30 真机「WARP 模式 + 赛风：首页上下行没有数据，延迟有」的
+	// 根因之一。以前只有订阅模式那条分支调 setSubEgressKind，WARP 模式这条
+	// 走完就散了，于是：
+	//
+	//   · SubEgressKind() 返回 ""  → dataCounters 里那条「出口叠加时不要用
+	//     mihomo 的 /connections」的保护不生效（这条影响小，WARP 模式没有内核）；
+	//   · 但 DataPlaneFailReason / 零流量判死 / 延迟来源判断全都读它 → 全部没做；
+	//   · 更关键的是「出口模式下 tun 上的流量该从哪儿读」没有判据，
+	//     Counters() 落到的仍是 Session.Counters()，而赛风的实时读数要靠
+	//     BytesTransferred 通知（见 warp/probe.go 的 Counters）。
+	//
+	// 不登记就等于「引擎不知道自己在跑出口」，所有出口专属的逻辑都被跳过。
+	b.setSubEgressKind("psiphon")
+
 	return Result{
 		ExitIP:   sess.ExitIP,
 		Country:  sess.Country,
@@ -2368,6 +2410,53 @@ func freeLoopbackPort() int {
 		return a.Port
 	}
 	return 0
+}
+
+// SubEgressLatency 经**当前叠加的出口**测一次真实往返延迟（毫秒）。
+//
+// 两种出口走两条完全不同的路，必须分开：
+//
+//   - 原生 OpenVPN 出口：出口是 mihomo 的一个出站，/proxies/订阅出口/delay
+//     就是最准的读数（内核自己发的请求，含节点与中继两跳）；
+//   - 赛风出口（订阅模式与 WARP 模式都一样）：出口在 mihomo 之外，mihomo 里
+//     只有一个「订阅出口」组指向**前置节点**，问它得到的是前置的延迟，
+//     不是用户实际链路的延迟。必须经 Psiphon 自己的 SOCKS 拨。
+//
+// 为什么要这个方法（2026-11-30 真机）：
+//
+//	订阅模式 + OpenVPN：延迟从头到尾「测量中」（hostProbe=false 把整段挡掉）；
+//	WARP 模式 + 赛风：延迟有但上下行 0（延迟其实来自另一条路径）。
+//
+// 返回值 ok=false = 这次没测通，调用方应保留上一次的数值。
+func (b *warpBackend) SubEgressLatency() (int64, bool) {
+	b.mu.Lock()
+	sess := b.session
+	kind := b.subEgressKind
+	native := kind == "openvpn" && b.subExitNodeID != ""
+	b.mu.Unlock()
+
+	// 赛风出口：经它自己的 SOCKS 拨，这条路与 hostProbe 无关。
+	if kind == "psiphon" && sess != nil {
+		if ms, ok := sess.ExitLatency(3, 6*time.Second); ok {
+			return ms, true
+		}
+		return 0, false
+	}
+	if native {
+		return b.SubExitDelay()
+	}
+	// 纯节点订阅：出口组就是节点本身，问 mihomo 即可。
+	if kind == "" && b.SubExitKindNode() {
+		return b.SubExitDelay()
+	}
+	return 0, false
+}
+
+// SubExitKindNode 报告「当前订阅会话是纯节点模式（没有叠加出口）」。
+func (b *warpBackend) SubExitKindNode() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.subEgressKind == "" && b.subPorts != nil
 }
 
 // SubExitDelay 问 mihomo 要「当前订阅出口组」的真实延迟（经节点发一次 HTTP）。

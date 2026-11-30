@@ -200,6 +200,21 @@ type psiphonExit struct {
 	// 用 atomic.Pointer 而不是 string：Counters 在采样协程上每 2 秒调一次，
 	// 而这里可能同时被连接协程写入，普通字段就是数据竞争。
 	tunIface atomic.Pointer[string]
+
+	// ---- 实时字节（来自 BytesTransferred notice，0.2.95）----
+	//
+	// 这是**唯一可靠的实时读数**。网卡统计那条路在真机上读不到（VPN 接口的
+	// statistics 常被 SELinux 挡住），而 TotalBytesTransferred 只在会话结束时发。
+	//
+	// 存的都是**累计值**：notice 上报的是每个 ticker 周期的增量
+	// （tunnel.go 里 recentBytesSent.Swap(0)），这里累加，口径与
+	// Session.Counters 一致（tx=上传, rx=下载），换出口/重连也不会回退。
+	bytesUp   atomic.Uint64
+	bytesDown atomic.Uint64
+	// bytesSeen 标记「至少收到过一次字节通知」。
+	// 用它区分「真的零流量」和「通知还没到」：没收到过通知时不能拿 0 去判死，
+	// 否则刚连上的头一两秒就会被当成断流。
+	bytesSeen atomic.Bool
 }
 
 func newPsiphonExit(reqRegion string) *psiphonExit {
@@ -239,6 +254,21 @@ func (p *psiphonExit) tunIfaceForCounters() string {
 
 // dataPlaneNow 返回 packet tunnel 通道是否已经建好。
 func (p *psiphonExit) dataPlaneNow() bool { return p.dataPlaneFlag.Load() == 1 }
+
+// liveBytes 返回 Psiphon 自己上报的累计收发字节（tx=上传, rx=下载）。
+//
+// ok=false 表示「还没收到过任何字节通知」—— 此时调用方必须退回网卡统计，
+// 而不是把 0 当成真实读数：刚连上的头一两秒本来就没有通知，
+// 拿 0 去判「30 秒零流量」会把健康会话直接杀掉（0.2.94 之前的自动重连就是这么来的）。
+//
+// 为什么不用 TotalBytesTransferred：它只在会话结束时发一条（tunnel.go 的
+// Stop 里 checkpoint），做不了实时速率。BytesTransferred 才是每秒一条的增量。
+func (p *psiphonExit) liveBytes() (tx, rx uint64, ok bool) {
+	if !p.bytesSeen.Load() {
+		return 0, 0, false
+	}
+	return p.bytesUp.Load(), p.bytesDown.Load(), true
+}
 
 // resetDataPlane 在重建 controller 之前把「就绪 / 数据面」判据清回初始态。
 //
@@ -375,6 +405,13 @@ func (p *psiphonExit) forwardNotice(kind, raw string, report func(string)) {
 	if strings.Contains(trimmed, "Memory metrics") || strings.Contains(trimmed, "netlinkrib") {
 		return
 	}
+	// **BytesTransferred 一律不进日志**（0.2.95）：
+	// 它是「流量显示」用的功能通知，有流量时每秒一条（tunnel-core 的
+	// EmitBytesTransferred 语义），限流上限也没意义 —— 首页的上下行已经从
+	// 它取到了数，日志里再写一遍只是把真正有用的行冲走。
+	if kind == "BytesTransferred" {
+		return
+	}
 	p.noticeMu.Lock()
 	if p.noticeSeen == nil {
 		p.noticeSeen = map[string]int{}
@@ -472,6 +509,46 @@ func (p *psiphonExit) handleNotice(raw string, report func(string)) {
 			p.readyFlag.Store(1)
 			if report != nil {
 				report(fmt.Sprintf("Psiphon 隧道已建立（%d 条）", d.Count))
+			}
+		}
+	case "BytesTransferred":
+		// 实时字节（上面 EmitBytesTransferred 打开后每 1s 一条，仅在有流量时发）。
+		//
+		// 字段是**本周期增量**，不是累计值 —— tunnel.go:2062 传的是
+		// recentBytesSent.Swap(0)/recentBytesReceived.Swap(0) 的结果。
+		// 所以这里必须累加，不能直接赋值（直接赋值会让读数在 1s 内归零，
+		// 首页速率先冲高再掉回 0，比显示 0 更像故障）。
+		var d struct {
+			Sent     int64 `json:"sent"`
+			Received int64 `json:"received"`
+		}
+		if json.Unmarshal(n.Data, &d) == nil {
+			if d.Sent > 0 {
+				p.bytesUp.Add(uint64(d.Sent))
+				p.bytesSeen.Store(true)
+			}
+			if d.Received > 0 {
+				p.bytesDown.Add(uint64(d.Received))
+				p.bytesSeen.Store(true)
+			}
+		}
+	case "TotalBytesTransferred":
+		// 会话结束时的一条累计值，只用来兜底校正：它数的是整条隧道从建立到现在的
+		// 总字节，正常情况下早被 BytesTransferred 累加到了同量级。
+		// **只在「一次实时通知都没收到」时采用**，否则会把累计值和增量值加起来翻倍。
+		var d struct {
+			Sent     int64 `json:"sent"`
+			Received int64 `json:"received"`
+		}
+		if json.Unmarshal(n.Data, &d) == nil && !p.bytesSeen.Load() {
+			if d.Sent > 0 {
+				p.bytesUp.Store(uint64(d.Sent))
+			}
+			if d.Received > 0 {
+				p.bytesDown.Store(uint64(d.Received))
+			}
+			if d.Sent > 0 || d.Received > 0 {
+				p.bytesSeen.Store(true)
 			}
 		}
 	case "ConnectingServer":
@@ -743,6 +820,32 @@ func buildPsiphonConfigWithMode(
 	// 隧道」。日志量由 handleNotice 的按类型限流兜住。
 	cfg["EmitDiagnosticNotices"] = true
 	cfg["EmitDiagnosticNetworkParameters"] = false
+
+	// **实时字节通知**（0.2.95）：开启 BytesTransferred notice。
+	//
+	// 为什么必须有它（2026-11-30 真机两个问题同一个根因）：
+	//
+	//   · 订阅模式 + 赛风：首页上下行全 0，还因为「30 秒零流量」被自动重连了
+	//     两次 —— 而 Psiphon 自己结束时报 received=32082945（32 MB）。数据一直在走，
+	//     只是我们拿不到实时值。
+	//   · WARP 模式 + 赛风：同样上下行全 0（延迟有）。
+	//
+	// 以前的可选读数只有两条，都不成立：
+	//   1. /proc/net/dev 或 /sys/class/net/<iface>/statistics —— 依赖 system tun
+	//      的网卡统计，Android 对 VPN 接口的 statistics 常常整个文件不可读；
+	//   2. TotalBytesTransferred —— 只在**会话结束**时发（tunnel.go 的 Stop 里
+	//      checkpoint），拿不到实时速率。
+	//
+	// tunnel-core 其实自带一条频繁通知（psiphon/tunnel.go:2062）：
+	//
+	//	if tunnel.config.EmitBytesTransferred && (sent > 0 || received > 0) {
+	//	    NoticeBytesTransferred(diagnosticID, sent, received)
+	//	}
+	//
+	// `sent` / `received` 是**这一段 ticker 周期的增量**（recentBytesSent.Swap(0)），
+	// ticker 周期 1s，且只在「有流量」时发。这就是最准的实时读数：它数的是
+	// Psiphon 自己读写 tun 的字节，不依赖任何系统文件权限。
+	cfg["EmitBytesTransferred"] = true
 
 	// 迁移字段指向本机其它 Psiphon 安装的 datastore，安卓上必然不存在，
 	// 留着只会让它去 adopt 一个不该碰的目录。
