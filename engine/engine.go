@@ -408,6 +408,41 @@ func (e *Engine) countersTrustworthy() bool {
 	return wb.CountersTrustworthy()
 }
 
+// egressIdleVerdictUsable 报告「当前出口的零流量读数能不能当『出口已死』的证据」。
+//
+// 与 countersTrustworthy 是**两个不同的问题**，必须分开判：
+//
+//	countersTrustworthy  → 这个数字准不准？（读不到时它恒为 0，是假的 0）
+//	egressIdleVerdictUsable → 这个数字准，但它数为 0 是否等于出口死了？
+//
+// 2026-12-01 用户反馈「订阅模式，赛风出口出现一次自动断开重连」就是第二类：
+// 读数完全准确，可它数的是 **packet tunnel 上的载荷字节**，而赛风的 SSH/OSSH
+// 保活走隧道自己的控制通道，不产生载荷。用户空闲三十秒（看首页、锁屏、
+// 微信不动），载荷自然是 0 —— 但隧道好得很。
+//
+// 所以这两个出口的「零流量」不作为判死依据，健康交给真实探测
+// （probeEgressHealth 经出口发一次真请求，一次成功就清零全部失败）：
+//
+//   - psiphon：计数器口径是载荷，不含保活；
+//   - openvpn 原生出站：载体由 mihomo 自己保活/重连，整条重连比它自愈慢一个
+//     数量级（见 warpBackend.DataPlaneFailReason 的 nativeEgress 分支）。
+//
+// 老路径的 OpenVPN（自研包泵）仍然走零流量判死：那条路的失败模式正是「泵静默
+// 卡在 ReadIPPacket 上，保活 ping 也进了黑洞」，除了重连没有别的出路。
+func (e *Engine) egressIdleVerdictUsable() bool {
+	switch e.subEgressKindNow() {
+	case "psiphon":
+		return false
+	case "openvpn":
+		// 原生出站才豁免；老路径（包泵）没有 subExitNodeID，必须照旧判死。
+		if wb := e.warpBackendOf(); wb != nil && wb.NativeEgressActive() {
+			return false
+		}
+		return true
+	}
+	return true
+}
+
 // SetAccountJSON 让 Kotlin 直接喂一份账号（例如放在 assets 里的 account.json），
 // 绕开 api.cloudflareclient.com 不可达时的注册步骤。
 func (e *Engine) SetAccountJSON(raw string) {
@@ -1476,6 +1511,8 @@ func (e *Engine) startStats() {
 		var egressIdleWarned bool
 		// 「读不到字节计数」只提示一次，避免每轮刷屏。
 		var countersUntrustedWarned bool
+		// 「这个出口的零流量不能当死亡证据」只提示一次（0.2.97）。
+		var egressIdleVerdictWarned bool
 		// 出口模式真实探测的状态（对齐电脑版 judgeHealth 的语义）。
 		var lastEgressProbeAt time.Time
 		var egressProbeFails int
@@ -1600,6 +1637,36 @@ func (e *Engine) startStats() {
 						countersUntrustedWarned = true
 						e.sess.logf("[engine] 出口读不到字节计数（网卡统计不可用）：" +
 							"本次不按「零流量」判死，避免误杀正在工作的出口")
+					}
+				} else if !e.egressIdleVerdictUsable() {
+					// **读数可信不等于「能拿它当判死依据」**（0.2.97）。
+					//
+					// 这是「订阅模式 + 赛风：选了新加坡节点，用着用着自己断开重连
+					// 一次」的第二个成因，和上面那条不是一回事：
+					//
+					//   · 上面那条讲「读不到」—— 计数器恒 0，读数不可信；
+					//   · 这条讲「读得到，但它天然就是 0」—— 读数**准**，只是
+					//     它数的东西在空闲时本来就是零。
+					//
+					// 赛风的 BytesTransferred 数的是 packet tunnel 上的**载荷字节**
+					// （tunnel-core 的 recentBytesSent/Swap），而它的 SSH/OSSH 保活
+					// 走的是隧道自己的控制通道，一个载荷字节都不产生。所以：
+					//
+					//	用户挂着不动（看首页、刷微信不动、锁屏）→ 载荷恒 0
+					//	→ 30 秒后这里判「保活也没有回包」→ markNeedsRecover
+					//	→ 看门狗 [vpn] 出口长时间无数据，自动重连（第 1 次）
+					//
+					// 注意日志里那句「保活也没有回包」对赛风是**错的**：保活正常，
+					// 只是它不进这个计数器。原生 OpenVPN 出站同理 —— 它的载体由
+					// mihomo 自己保活/重连（见 DataPlaneFailReason 的 nativeEgress
+					// 分支为什么刻意不返回失败回执）。
+					//
+					// 这两种出口的空闲不能当死亡证据，交给真实探测
+					// （probeEgressHealth，经出口发一次真请求）判。
+					if !egressIdleVerdictWarned {
+						egressIdleVerdictWarned = true
+						e.sess.logf("[engine] 出口 %s 的字节计数只统计载荷、不含保活："+
+							"「零流量」不作为判死依据（改为依赖真实探测）", egressKind)
 					}
 				} else {
 					if !egressIdleWarned {

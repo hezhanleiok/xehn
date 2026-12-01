@@ -191,6 +191,24 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 		// 前置是后续流程的必经之路：起不来就不能静默降级，否则我们会拿到一条
 		// 「WARP 通了、但出口永远握不上手」的会话。
 		SocksRequired: true,
+		// **必须是内部监听**（SocksInternal），否则下面 InternalSocksAddr() 恒为空。
+		//
+		// 这就是 0.2.96 真机「点连接 3 个节点全失败、每次都报内部错误」的根因：
+		// startSocksAt 按这个标志决定把 listener 记进 s.ln 还是 s.userLn，
+		// 不传就是 false → 记进 userLn → s.ln 保持 nil → InternalSocksAddr()
+		// 返回 ""（它只认 ln）→ 每次都在「桥的真实端口取不回来」这一步退出。
+		//
+		// 日志里那几行是这个 bug 的完整现场：隧道明明建好了，出口 IP 也验证到了
+		//
+		//	[tunnel] [warp] 8.6.112.189:2408 上游实测 ≈23088 KB/s，达标
+		//	[tunnel] [warp] 出口 104.28.245.200 (CN)
+		//	[tunnel] [warp] 本地 SOCKS5 已监听 127.0.0.1:38319（仅本机）
+		//	[engine] 连接失败: WARP 前置的本地 SOCKS 没有拿到实际端口（内部错误）
+		//
+		// 端口 38319 就在上一行印着 —— 只是被记在了「面向用户」的那个字段里，
+		// 而取端口的地方只读内部字段。两条路要的语义不同，不能混用（见 session.go
+		// 的 startSocksAt 与 InternalSocksAddr 的注释）。
+		SocksInternal: true,
 		Rules:         b.rules,
 		Report:        func(s string) { report("[warp] " + s) },
 	})

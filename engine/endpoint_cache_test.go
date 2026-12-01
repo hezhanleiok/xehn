@@ -222,6 +222,45 @@ func TestBridgeAddrComesFromSession(t *testing.T) {
 	}
 }
 
+// TestWARPOpenVPNBridgeIsInternal 钉住「传 127.0.0.1:0 之后必须能读回端口」。
+//
+// 0.2.96 真机（日志 xhwarp-log-20261201-033208）的完整现场：
+//
+//	[tunnel] [warp] 本地 SOCKS5 已监听 127.0.0.1:38319（仅本机）
+//	[engine] 连接失败: WARP 前置的本地 SOCKS 没有拿到实际端口（内部错误）
+//
+// 端口上一条日志刚印出来，下一条就说没拿到 —— 因为 Dial 只传了
+// SocksRequired、漏了 SocksInternal，监听被记进 userLn，而 InternalSocksAddr()
+// 只读 ln。3 个候选节点 × 3 轮，9 次全部倒在这一步，用户看到的是「点连接就失败」。
+//
+// 这条测试同时守两件事：
+//  1. WARP 前置必须声明成内部监听（否则端口取不回来）；
+//  2. 用户的「本地代理 / 局域网共享」必须另开（否则这个开关静默失效）。
+func TestWARPOpenVPNBridgeIsInternal(t *testing.T) {
+	src := readEngineSource(t, "egress_native_warp_openvpn.go")
+
+	if !strings.Contains(src, "SocksInternal: true") {
+		t.Fatal("WARP 前置桥没有声明 SocksInternal：监听会记进 userLn，" +
+			"InternalSocksAddr() 恒为空 → 每次连接都报「没有拿到实际端口」")
+	}
+	// 该声明必须和 SocksRequired 在同一个 Dial 字面量里，不能只加在别处。
+	// 距离上限放宽到 4 KB：两者之间隔着一整段说明注释，不能因为注释变长就误报。
+	reqIdx := strings.Index(src, "SocksRequired: true")
+	intIdx := strings.Index(src, "SocksInternal: true")
+	if reqIdx < 0 || intIdx < 0 {
+		t.Fatal("warp.Dial 的前置 SOCKS 参数不全")
+	}
+	if intIdx < reqIdx || intIdx-reqIdx > 4096 {
+		t.Fatalf("SocksInternal 不在 SocksRequired 附近（相距 %d 字节）："+
+			"可能加到了别的 Dial 调用上", intIdx-reqIdx)
+	}
+
+	// 面向用户的监听必须仍然单独开：改内部监听不能把「局域网共享」弄丢。
+	if !strings.Contains(src, "ListenUserSocks") {
+		t.Fatal("用户本地代理监听被删了：WARP + OpenVPN 下这个开关会静默失效")
+	}
+}
+
 // errString 让小工具函数在测试里当 error 用。
 type errString string
 

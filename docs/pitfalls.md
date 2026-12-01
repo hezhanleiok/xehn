@@ -4479,3 +4479,205 @@ bridgeAddr := baseSess.InternalSocksAddr()
 护栏测试：`engine/endpoint_cache_test.go` 的
 `TestWARPOpenVPNSharesSubscribeTunAddress`（钉住三处前提）和
 `TestBridgeAddrComesFromSession`（钉住端口读回）。
+
+---
+
+## 66. 0.2.97：端口印在上一行，下一行说没拿到 —— 两个参数只传了一个
+
+标记：`没有拿到实际端口（内部错误）` / `本地 SOCKS5 已监听` / `9 次连接全失败`
+
+### 66.1 现场
+
+真机日志 `xhwarp-log-20261201-033208`（356 行，WARP 模式）。用户报的是
+「刷新测试正常、连接失败」。日志里点了三轮，每轮试 3 个节点，
+**9 次全部失败，而且每一次的现场一模一样**：
+
+```
+[tunnel] [warp] 8.6.112.189:2408 上游实测 ≈23088 KB/s，达标
+[tunnel] [warp] 出口 104.28.245.200 (CN)
+[tunnel] [warp] 本地 SOCKS5 已监听 127.0.0.1:38319（仅本机）
+[engine] 连接失败: WARP 前置的本地 SOCKS 没有拿到实际端口（内部错误）
+```
+
+注意这两行的关系：**端口 38319 就印在上一行，下一行却说没拿到。**
+
+同时「刷新 + 测速」是好的（43/95 个节点握手成功、测到速度），
+所以不是网络问题，也不是节点问题 —— 是这两条路唯一的分歧：
+刷新走 `dialFetchUnderlay`（不传 `SocksListen`），连接走
+`connectNativeOpenVPNWARPMode`（传 `127.0.0.1:0`）。
+
+### 66.2 根因：`SocksRequired` 传了，`SocksInternal` 漏了
+
+`warp.Dial` 有两个看起来很像、作用完全不同的开关：
+
+| 参数 | 语义 | 0.2.96 传入 |
+|---|---|---|
+| `SocksRequired` | bind 失败时整个拨号失败（而不是写行日志继续） | `true` |
+| `SocksInternal` | 这个监听是**内部上游**（记 `s.ln`）还是**面向用户**（记 `s.userLn`） | **漏传 → false** |
+
+`startSocksAt` 完全按 `SocksInternal` 决定记哪个字段（`warp/session.go:606`）：
+
+```go
+if internal {
+    s.ln = ln          // 内部：InternalSocksAddr() 读它
+} else {
+    s.userLn = ln      // 面向用户：SocksAddr() 优先读它
+}
+```
+
+而 `InternalSocksAddr()` **只认 `ln`**（它存在的全部理由就是「只取内部那个，
+不要被 0.0.0.0 的用户监听顶掉」）：
+
+```go
+func (s *Session) InternalSocksAddr() string {
+    if s == nil || s.ln == nil { return "" }
+    return s.ln.Addr().String()
+}
+```
+
+于是调用方拿到 `""` → 走 `if bridgeAddr == ""` 分支 → 报「内部错误」→
+`baseSess.Close()`。**监听本身是开出来的、也真的在听**（所以日志里印得出
+38319），只是被记到了另一个字段里，取端口的地方看不见它。
+
+### 66.3 为什么 0.2.96 会漏
+
+0.2.96 把前置桥从「复用用户的本地代理地址」改成独立的 `127.0.0.1:0`：
+
+```diff
+- _, cands, err := b.connectNativeWARPOpenVPN(ctx, tunFD, "", socksListen, report)
++ bridgeListen := warpBridgeListen   // "127.0.0.1:0"
++ _, cands, err := b.connectNativeWARPOpenVPN(ctx, tunFD, "", bridgeListen, report)
+```
+
+改的是「传什么地址」，但同一个 `Dial` 字面量里的**另一个参数**也得跟着改 ——
+以前的地址是用户监听那一路（本来就该进 `userLn`），改成内部桥却还是没声明
+`internal`。订阅模式 + OpenVPN 那条原生路一直是
+`SocksInternal: true`（见 `warp/psiphon.go:1246` 的上游用法），
+只有 WARP 模式这条漏了。
+
+这是一个典型的「**同一个结构体里两个同前缀字段，只改了一个**」——
+`SocksRequired` 和 `SocksInternal` 名字差三个字母，语义正交，
+漏了不报错、编译也过、类型也对。
+
+### 66.4 修法与护栏
+
+```go
+SocksRequired: true,
+SocksInternal: true,   // 补上：否则 InternalSocksAddr() 恒为空
+```
+
+新增 `TestWARPOpenVPNBridgeIsInternal`（`engine/endpoint_cache_test.go`）：
+
+1. 必须出现 `SocksInternal: true`；
+2. 它必须紧跟在 `SocksRequired: true` 后面（同一个 `Dial` 字面量，距离 < 4 KB）；
+3. 用户的「本地代理 / 局域网共享」必须仍然走 `ListenUserSocks` 另开
+   —— 改内部监听不能把这个开关弄丢（这正是 0.2.96 一并做对的事，别再改回去）。
+
+### 66.5 「刷新正常、连接失败」这个形状本身就是线索
+
+用户给的第一句话非常有用：**同一个网络、同一批节点，刷新能测出速度，
+连接却全失败**。这说明问题不在链路质量，而在两条路的**代码路径分歧**上。
+
+排查方法：把两条路的 `Dial` 参数打出来对比，而不是继续测端点。
+刷新走 `dialFetchUnderlay`（`warp/vpngate.go:771`），连接走
+`connectNativeOpenVPNWARPMode`（`egress_native_warp_openvpn.go`）。
+两者差的就是 `SocksListen` / `SocksRequired` / `SocksInternal` 这一组，
+答案就在其中。
+
+---
+
+## 67. 0.2.97：赛风空转三十秒就被判死 —— 计数器只数载荷，不数保活
+
+标记：`出口长时间无数据，自动重连` / `订阅模式 + 赛风` / `BytesTransferred`
+
+### 67.1 现场
+
+用户报：「订阅模式，赛风出口出现一次自动断开重连」。
+日志里是这两行成对出现：
+
+```
+[engine] 出口模式 30 秒内 tun 上零流量（保活也没有回包）：判定出口数据面已死
+[vpn] 出口长时间无数据，自动重连（第 1 次）
+```
+
+注意日志说「**保活也没有回包**」——**这句话对赛风是错的**。
+赛风一直好好的，保活也一直在跑，只是保活不进我们读的那个计数器。
+
+### 67.2 这是 0.2.95 修过的问题的**第二类**成因
+
+0.2.95 已经修过「30 秒零流量 → 重连」，但它只堵了一个洞。两个问题的形状很像，
+**判据完全不同**，必须分开看：
+
+| | 数字准不准？ | 数字为 0 是否等于出口死了？ |
+|---|---|---|
+| 0.2.95 修的（`countersTrustworthy`） | 读不到时恒 0 —— 是**假**的 0 | — |
+| 0.2.97 修的（`egressIdleVerdictUsable`） | **准**，但它数的只是载荷 | **不等于** |
+
+第一类是「**读不到**」：网卡统计在 Android 上被 SELinux 挡住，
+`Counters()` 恒返回 0，而隧道正在跑 32 MB（2026-11-30 真机）。
+修法是「读数不可信就不许判死」。
+
+第二类是「**读得到，但它天然就是 0**」：读数完全准确，只是在用户空闲时
+它本来就该是 0。这是 0.2.97 用户报的这一条。
+
+### 67.3 根因：`BytesTransferred` 数的是载荷
+
+赛风的实时字节来自 tunnel-core 的 `BytesTransferred` 通知
+（`psiphon/tunnel.go:2062`）：
+
+```go
+sent := tunnel.recentBytesSent.Swap(0)
+received := tunnel.recentBytesReceived.Swap(0)
+if tunnel.config.EmitBytesTransferred && (sent > 0 || received > 0) {
+    NoticeBytesTransferred(...)
+}
+```
+
+这两个计数器数的是 **packet tunnel 上的 IP 载荷**。而赛风的 SSH/OSSH
+**保活（keepalive）走隧道自己的控制通道**，不产生任何 IP 载荷 ——
+所以「保活正常 + 载荷为 0」是完全健康的组合，却正好命中
+`egressIdleLimit = 30s` 那条判死。
+
+用户场景极其常见：连上之后看首页、切到微信不动、锁屏 —— 三十秒没有新载荷，
+就被断开重连一次。用户感受是「用着用着自己断了」，日志里是一场谋杀。
+
+### 67.4 修法：判死前加第二道门闩
+
+```go
+} else if !e.countersTrustworthy() {
+    // 第一道（0.2.95）：读不到 → 不许判死
+} else if !e.egressIdleVerdictUsable() {
+    // 第二道（0.2.97）：读得到但这个 0 不算证据 → 不判死，交给真实探测
+} else {
+    // 两道都过才判死
+}
+```
+
+豁免名单与理由：
+
+| 出口 | 豁免？ | 理由 |
+|---|---|---|
+| 赛风 | 是 | 计数口径是载荷，保活不进计数器 |
+| OpenVPN 原生出站 | 是 | 载体由 mihomo 自己保活/重连，整条重连比自愈慢一个数量级 |
+| OpenVPN 老路径（自研包泵） | **否** | 它的失败模式正是「泵静默卡在 `ReadIPPacket`，保活 ping 也进黑洞」，除了重连没有出路 |
+
+两类出口的健康改由 `probeEgressHealth` 判：经出口发一次真请求，
+**一次成功清零全部失败**，连续 3 次才动手（对齐电脑版 `healthFailLimit`）。
+这比「数字节」准得多 —— 它问的是「现在到底能不能出网」，
+而不是「刚才有没有人用」。
+
+### 67.5 教训：同一个现象，两种成因
+
+「零流量 → 重连」这个 bug 修了两次，因为第一次只想到了「读不到」。
+判断一个健康判据能不能用，要问**两个**问题，缺一不可：
+
+1. 这个数字**准不准**？（采样是否成功、口径是否对）
+2. 这个数字**为 0 是否等于故障**？（口径里包含的东西，在空闲时会不会天然为 0）
+
+第 2 问比第 1 问更容易漏，因为它要求你去读被计数对象的**语义**，
+而不只是读我们的代码。赛风这一条要翻到 tunnel-core 的 `Swap(0)` 才知道
+「它数的是载荷」。
+
+护栏：`TestEgressIdleNeedsVerdictGate`（`engine/egress_idle_test.go`）钉住
+门闩存在、真的接在判死分支上、赛风与原生出口都在豁免名单里、
+而老路径的包泵没有被一起豁免掉。
