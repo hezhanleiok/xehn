@@ -15,6 +15,7 @@ package engine
 // 配置解析失败」。
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -83,21 +84,101 @@ func TestWARPModeEgressParsesWithoutNodes(t *testing.T) {
 	}
 }
 
-// TestWARPModeRequiresTCPRelay 守的是 WARP 前置的能力边界：
-// warp-bridge 只支持 TCP，udp 传输的 OpenVPN 节点在这里不可用。
-func TestWARPModeRequiresTCPRelay(t *testing.T) {
-	b := &warpBackend{}
-	// 直接验证归一化函数，避免依赖节点缓存。
+// TestNormalizeOVPNProto 守的是「proto 只有一处归一化」这件事。
+//
+// 0.2.98 的根因就是两处判断不一致：筛选用 normalizeOVPNProto（认 tcp-client），
+// 渲染用自己那套（不认，直接改成 udp）。这里把两处都钉住。
+func TestNormalizeOVPNProto(t *testing.T) {
 	cases := map[string]string{
-		"tcp":        "tcp",
-		"tcp-client": "tcp",
-		"udp":        "udp",
-		"":           "udp",
+		"tcp":          "tcp",
+		"tcp-client":   "tcp",
+		"TCP":          "tcp",
+		"tcp4":         "tcp",
+		"tcp6-client":  "tcp",
+		"udp":          "udp",
+		"udp6":         "udp",
+		"":             "udp",
+		"  tcp-client": "tcp",
 	}
 	for in, want := range cases {
 		if got := normalizeOVPNProto(in); got != want {
 			t.Fatalf("normalizeOVPNProto(%q) = %q，期望 %q", in, got, want)
 		}
 	}
-	_ = b
+}
+
+// TestNativeOpenVPNProxyKeepsTCPClient 是 0.2.98 那条真机 bug 的护栏。
+//
+// VPN Gate 的 TCP 节点写的是 `proto tcp-client`。渲染器以前把它改成 udp，
+// 于是 mihomo 拿 UDP 去连一个只开 TCP 的端口 —— 立刻失败，入站的 retry(10 次)
+// 把它包成「每次恰好 5 秒、32 秒窗口一次都没成功」，界面上只有一句 502。
+func TestNativeOpenVPNProxyKeepsTCPClient(t *testing.T) {
+	base := warp.OpenVPNConfig{
+		RemoteHost: "203.0.113.9",
+		RemotePort: 1417,
+		Dev:        "tun",
+		CA:         "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+	}
+	for _, proto := range []string{"tcp", "tcp-client", "TCP", "tcp6-client"} {
+		cfg := base
+		cfg.Proto = proto
+		got, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+		if err != nil {
+			t.Fatalf("proto=%q: %v", proto, err)
+		}
+		if got["proto"] != "tcp" {
+			t.Fatalf("proto=%q 渲染成 %v，期望 tcp（被错误地改成了 udp）", proto, got["proto"])
+		}
+	}
+	for _, proto := range []string{"udp", "", "udp6"} {
+		cfg := base
+		cfg.Proto = proto
+		got, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+		if err != nil {
+			t.Fatalf("proto=%q: %v", proto, err)
+		}
+		if got["proto"] != "udp" {
+			t.Fatalf("proto=%q 渲染成 %v，期望 udp", proto, got["proto"])
+		}
+	}
+	// 认不出来的协议必须报错，不能静默当成 udp。
+	cfg := base
+	cfg.Proto = "sctp"
+	if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap); err == nil {
+		t.Fatal("未知 proto 应该报错，而不是静默改成 udp")
+	}
+}
+
+// TestWARPOpenVPNKernelTunIsDuped 守的是 0.2.98 那次闪退。
+//
+// tombstone：
+//
+//	SIGABRT fdsan: failed to exchange ownership of file descriptor:
+//	fd 171 is owned by ParcelFileDescriptor 0x86742cc, was expected to be unowned
+//
+// 171 是 Kotlin establish 出来的 tun。把**原始 fd** 交给 mihomo 后，sing-tun
+// 在 Shutdown 时直接 close 它；Kotlin 随后关同一个号就是双主 → native abort，
+// Java 层 catch 不到，用户看到的是点连接后闪退。
+//
+// 订阅模式那条路早就 dup 了（warpbackend.go 的 dupTunFD），这条新分支漏了。
+// 这里做源码级断言：BuildConfig 必须收到 dup 出来的 fd，而不是原始 fd。
+func TestWARPOpenVPNKernelTunIsDuped(t *testing.T) {
+	b, rerr := os.ReadFile("egress_native_warp_openvpn.go")
+	if rerr != nil {
+		t.Fatalf("读 egress_native_warp_openvpn.go 失败: %v", rerr)
+	}
+	src := string(b)
+	if !strings.Contains(src, "dupTunFD(tunFD)") {
+		t.Fatal("WARP+OpenVPN 的内核启动没有 dup tun fd：会把 Kotlin 的 fd 交给 sing-tun，Shutdown 时 fdsan abort")
+	}
+	if !strings.Contains(src, "TUNFD: kernelTunFD") {
+		t.Fatal("BuildConfig 收到的不是 dup 后的 fd（kernelTunFD）")
+	}
+	if strings.Contains(src, "TUNFD: tunFD,") {
+		t.Fatal("BuildConfig 又直接用原始 tunFD 了")
+	}
+	// 失败路径必须把副本关掉，否则每次连接失败都漏一个 fd。
+	if !strings.Contains(src, "closeDup()") {
+		t.Fatal("dup 出来的副本在失败路径没有关闭，会泄漏 fd")
+	}
 }

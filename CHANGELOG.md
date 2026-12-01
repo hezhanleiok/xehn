@@ -5,6 +5,136 @@
 
 ---
 
+## 0.2.98
+
+现场日志 `xhwarp-log-20261201-212714`（512 行，WARP 模式 + OpenVPN 出口）。
+用户报两件事：**点连接仍然失败，而且会闪退**。这一轮挖到四个根因，其中两个
+是 0.2.96 新分支里从没在真机上跑过的代码路径。
+
+### 1. 闪退：tun fd 双主，fdsan abort（tombstone 已定位）
+
+```
+SIGABRT  fdsan: failed to exchange ownership of file descriptor:
+fd 171 is owned by ParcelFileDescriptor 0x86742cc, was expected to be unowned
+```
+
+171 是 Kotlin 这次 `establish()` 出来的 tun。0.2.96 新写的
+`startNativeWARPOpenVPNKernel` 把它**原样**塞进了 mihomo 的
+`tun.file-descriptor`；sing-tun 在 `Shutdown()` 时直接 `close(fd)`，
+而它的 fdsan owner tag 仍属于 Kotlin 的 `ParcelFileDescriptor` ——
+Kotlin 随后关同一个号就是「双主」，native abort，Java 层 catch 不到。
+
+订阅模式那条路（`warpbackend.go` 的 `dupTunFD`）早就是这么做的，**这条新分支漏了**。
+修法：dup 一份再交给内核，失败路径负责关掉副本。
+
+顺带修掉一个静默 bug：原来写的是
+
+```go
+if serr := subout.Start(yamlText); err != nil {   // 检查的是命名返回值 err，不是 serr
+```
+
+内核启动失败根本不会被捕获，函数会带着「成功」继续往下走。
+
+### 2. 连接失败：warp-bridge 只支持 TCP，把 21/22 个节点挡在门外
+
+日志里这句话是全部线索：
+
+```
+[vpn] 固定节点 jp-60.100.42.123-1417（JP）同国备选 21 个：…
+[engine] OpenVPN 出口 = JP家宽01（JP），候选 1 个
+[tunnel] WARP 模式：OpenVPN 出口候选 1 个（首选 … + 0 个备选中继）
+```
+
+**22 个同国候选，只有 1 个进了候选表。** 原因在
+`buildWARPOpenVPNEgress` 里的一句过滤：
+
+```go
+if proto := normalizeOVPNProto(cfg.Proto); proto != "tcp" { skippedUDP++; continue }
+```
+
+warp-bridge 是我们自己的 SOCKS5，以前只实现 CONNECT，所以只能放行 tcp 节点。
+而 VPN Gate 的节点**绝大多数是 udp**。于是「能不能连上」完全押在那唯一一个
+TCP 节点上，它一旦拨不通，整次连接就是 100% 失败 —— 用户看到的就是
+「刷新测速全正常、点连接必失败」。
+
+修法：给 SOCKS5 补上 **UDP ASSOCIATE**（`warp/socks_udp.go`），并把桥的
+`udp` 打开。现在 22 个候选都能进表，udp 节点经
+`mihomo → UDP ASSOCIATE → netstack UDP → 端点` 拨出。
+
+> 注意这个开关**只对 WARP 模式那条桥开**（`subout.Options.BridgeUDP`）。
+> 订阅模式那条桥保持 `udp: false`：写 true 会让 mihomo 先试 UDP ASSOCIATE，
+> 服务端不支持就整个 outbound 不可用（真机 2026-11-13 的 65535 全红）。
+
+### 3. 连接失败：预热被入站的 5s 上限判死，还看不到原因
+
+日志里预热失败的节奏是**每次恰好 5 秒**：
+
+```
+[tunnel] 订阅模式 + OpenVPN：出口握手中…（17s，第 3 次）
+[tunnel] 订阅模式 + OpenVPN：出口握手中…（35s，第 6 次）
+[tunnel] …中继 jp-60.100.42.123-1417 未能起来（出口在 32s 内没能开始转发: HTTP 502）
+```
+
+5 秒 = mihomo 的 `C.DefaultTCPTimeout`。`tunnel.HandleTCPConn` 给一次拨号
+只有 5s，而它外面还套着 `retry(10 次)` —— 于是任何「需要超过 5s 才握手完」
+的节点，**在这个探测方式下永远等不到成功**。
+
+更糟的是这条路径没有注册 `subout.SetLogf`（只有订阅那三条路注册过），
+mihomo 的日志**全被丢掉**。512 行真机日志里一条 `[mihomo]` 都没有，
+而出口握不上手的原因只在那一层写着 —— 我们只能对着 502 猜。
+
+修法：
+- 预热改走内核 API `/proxies/{name}/delay`：超时由我们给（15s）、只拨一次、
+  失败时把内核的原始错误文本带回来；
+- 探测目标是**字面 IP**（`http://1.1.1.1/`），绕开 DNS —— 出口没起来时解析
+  域名本身要经这条出口，是个死结，只会把失败伪装成「握手超时」；
+- 这条路径接上 `SetLogf`，内核日志进 UI；
+- 老的 mixed-port 探测保留为 API 不可用时的兜底。
+
+### 4. proto 两处归一化，一处是错的（潜伏，两种模式都中）
+
+`nativeOpenVPNProxy` 以前自己写了一套判断：
+
+```go
+if proto != "udp" && proto != "tcp" { proto = "udp" }
+```
+
+而 VPN Gate 的 TCP 节点写的是 `proto tcp-client` —— 它既不是 `udp` 也不是
+`tcp`，于是**被静默改写成 udp**。上层的筛选用的是 `normalizeOVPNProto`
+（认 tcp-client），所以放行；两层判断不一致，渲染出来就是「拿 UDP 去连一个
+只开 TCP 的端口」。
+
+修法：只保留 `normalizeOVPNProto` 一处，认不出来的协议**报错**而不是当成 udp。
+
+### 5. 日志标签
+
+`订阅模式 + OpenVPN：…` 这句在 WARP 模式下也照打，排查时误导性很强。
+统一改成 `OpenVPN 出口：…`（两种模式共用同一套预热代码）。
+
+### 验证
+
+```
+go build ./...            通过
+go vet ./...              通过
+go test ./...             全绿
+新增护栏：
+  TestSocksUDPAssociateRoundTrip        本地 UDP 回环，验握手/封装/回包
+  TestParseSocksUDPDatagramRejectsFragments
+  TestNormalizeOVPNProto                9 种写法
+  TestNativeOpenVPNProxyKeepsTCPClient  tcp-client 必须渲染成 tcp
+  TestWARPOpenVPNKernelTunIsDuped       BuildConfig 必须收到 dup 后的 fd
+```
+
+### 还没解决的
+
+- **WARP 模式的前置隧道要 19s 才就绪**（端点扫描 + 出口验证 + 上游测速）。
+  这一轮没动，属于「连接慢」的那一半。
+- 电脑版的做法是把 WARP 直接渲染成 mihomo 的 `wireguard` 出站（`dialer-proxy`
+  指向它），整条链在同一个内核里，没有 SOCKS 这一跳。手机端要这么做需要把
+  awg 参数也搬进 mihomo 的出站，是单独一轮的活。
+
+---
+
 ## 0.2.97
 
 用户报三个问题，现场日志 `xhwarp-log-20261201-033208`（356 行，WARP 模式）。

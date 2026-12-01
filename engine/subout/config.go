@@ -40,6 +40,11 @@ type Options struct {
 	// 从物理网卡拨出，此时必须给 Interface 绑定物理网卡，否则内核的所有出站
 	// 会被自己的 tun 抓走（自己抓自己，连上就卡死）。
 	BridgeAddr string
+	// BridgeUDP 声明这条桥支持 SOCKS5 UDP ASSOCIATE（0.2.98）。
+	//
+	// 只有「本引擎自己的 netstack 桥」能给 true；订阅模式那条桥连的是
+	// mihomo 自己的 mixed-port，保持 false。
+	BridgeUDP bool
 	// Proxies 是 Clash 格式的节点定义（来自订阅，字段原样透传）。
 	Proxies []map[string]any
 	// Egress 是叠加在订阅节点之上的**最终出口**，与电脑版的
@@ -227,10 +232,16 @@ func BuildConfig(o Options) (string, error) {
 			"type":   "socks5",
 			"server": "127.0.0.1",
 			"port":   portOf(o.BridgeAddr),
-			// **不能写 udp: true**：那会让 mihomo 先尝试 UDP ASSOCIATE，而本引擎的
-			// SOCKS5 服务端只做 TCP CONNECT —— 握手被拒后整个 outbound 都不可用，
-			// 表现是所有节点 health check 全 65535（真机 2026-11-13）。
-			"udp": false,
+			// udp 只有桥真的实现了 UDP ASSOCIATE 才能开。
+			//
+			// 默认 false（订阅模式那条桥）：写 true 会让 mihomo 先试 UDP ASSOCIATE，
+			// 服务端不支持就整个 outbound 不可用，表现为所有节点 health check 全
+			// 65535（真机 2026-11-13）。
+			//
+			// WARP 模式 + OpenVPN 出口必须 true（0.2.98）：VPN Gate 的节点绝大多数
+			// 是 udp 传输，只支持 TCP 的桥把它们全挡在门外 —— 22 个同国候选只剩
+			// 1 个能进候选表，那一个拨不通就整次连接失败。
+			"udp": o.BridgeUDP,
 		})
 	}
 	for _, p := range o.Proxies {

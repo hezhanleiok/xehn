@@ -30,6 +30,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xhwarp/android-engine/subout"
@@ -134,7 +135,104 @@ func (b *warpBackend) buildNativeOpenVPNEgress(
 //
 // 成功即返回 nil；窗口内一直失败返回最后一次错误（调用方据此换节点）。
 // 取消（用户点断开）立刻返回 ctx 的错误，不拖住收尾流程。
+//
+// **0.2.98 起优先走内核 API**（`/proxies/{name}/delay`），而不是「经 mixed-port
+// 发 HTTP 请求」。这不是为了好看，是因为两条路的**判据完全不同**：
+//
+//	mixed-port 请求：mihomo 的入站给一次拨号 5s（C.DefaultTCPTimeout），
+//	                 并且 retry(10 次) 会在这个 5s 里反复重拨。真机日志里
+//	                 「每次恰好 5 秒、32 秒窗口一次都没成功」就是它 ——
+//	                 一次都等不满，握手再健康也可能被判死。
+//	API delay：      超时由**我们**传（15s），只拨一次，失败时还能把内核的
+//	                 原始错误文本拿回来（"openvpn authentication failed"、
+//	                 "UDP is not supported" 之类）。
+//
+// 而且 delay 用的目标是**字面 IP**（http://1.1.1.1/），绕开 DNS：
+// 出口还没起来时，解析一个域名本身就要经这条出口，那是一个先有鸡还是先有蛋
+// 的死结，只会把失败伪装成「握手超时」。
 func (b *warpBackend) warmupNativeOpenVPN(
+	ctx context.Context, apiPort, mixedPort int, exitName, label string,
+	report func(string),
+) error {
+	if apiPort > 0 && exitName != "" {
+		err, unavailable := b.warmupNativeViaAPI(ctx, apiPort, exitName, label, report)
+		if err == nil {
+			return nil
+		}
+		if !unavailable {
+			return err
+		}
+		report("出口 delay API 不可用，改用 mixed-port 探测…")
+	}
+	return b.warmupNativeViaMixedPort(ctx, mixedPort, label, report)
+}
+
+// warmupNativeViaAPI 用内核的 /proxies/{name}/delay 拉一次真实转发。
+//
+// 返回值 unavailable=true 表示「这个接口用不了」（连不上/404），调用方应该
+// 回落到 mixed-port；否则 err 就是这次出口的真实失败原因。
+func (b *warpBackend) warmupNativeViaAPI(
+	ctx context.Context, apiPort int, exitName, label string, report func(string),
+) (err error, unavailable bool) {
+	// 单次预算 15s：VPN Gate 的握手实测 4.8–12.5s（见 handshakeWindow 注释），
+	// 15s 能覆盖健康节点的长尾，又不会把一个死节点拖满整个窗口。
+	const perTry = 15 * time.Second
+	// 目标是字面 IP：不依赖 DNS（见函数注释）。
+	const probeURL = "http://1.1.1.1/"
+	deadline := time.Now().Add(nativeOpenVPNWarmupWindow)
+	started := time.Now()
+	tries := 0
+	var lastMsg string
+	for time.Now().Before(deadline) {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr, false
+		}
+		tries++
+		msg, delay, derr := subout.ProbeProxyDelay(apiPort, exitName, probeURL, int(perTry/time.Millisecond))
+		if derr != nil {
+			// 连不上控制器 / 没有这个 proxy：接口不可用，交给回落路径。
+			return derr, true
+		}
+		if delay > 0 {
+			report(fmt.Sprintf(
+				"OpenVPN 出口已开始转发（%s，第 %d 次探测，%ds，%dms）",
+				label, tries, int(time.Since(started).Seconds()), delay))
+			return nil, false
+		}
+		lastMsg = msg
+		if tries%3 == 0 {
+			report(fmt.Sprintf("OpenVPN 出口握手中…（%ds，第 %d 次）%s",
+				int(time.Since(started).Seconds()), tries, tailMsg(lastMsg)))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err(), false
+		case <-time.After(nativeOpenVPNWarmupRetryGap):
+		}
+	}
+	if lastMsg == "" {
+		lastMsg = "窗口内没有一次探测完成"
+	}
+	return fmt.Errorf("出口在 %s 内没能开始转发: %s", nativeOpenVPNWarmupWindow, lastMsg), false
+}
+
+// tailMsg 截短内核返回的错误，避免一行日志被证书/路径刷满。
+func tailMsg(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if len(s) > 160 {
+		s = s[:160] + "…"
+	}
+	return "：" + s
+}
+
+// warmupNativeViaMixedPort 是老的探测方式：经 mixed-port 发一个明文 HTTP 请求。
+//
+// 保留它只作为 API 不可用时的兜底。它的致命限制见 warmupNativeOpenVPN 的注释：
+// 入站的 5s 上限 + retry(10 次) 会把「握手需要更久」误判成「节点死了」。
+func (b *warpBackend) warmupNativeViaMixedPort(
 	ctx context.Context, mixedPort int, label string, report func(string),
 ) error {
 	if mixedPort <= 0 {
@@ -153,7 +251,7 @@ func (b *warpBackend) warmupNativeOpenVPN(
 	}
 	// 用明文 HTTP：出口只需要证明它能转发字节，走 TLS 只是给每次尝试多付一个
 	// RTT 的握手时间（电脑版同样是 generate_204 的明文请求）。
-	const target = "http://www.gstatic.com/generate_204"
+	const target = "http://1.1.1.1/"
 
 	deadline := time.Now().Add(nativeOpenVPNWarmupWindow)
 	started := time.Now()
@@ -169,9 +267,9 @@ func (b *warpBackend) warmupNativeOpenVPN(
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusNoContent ||
-				(resp.StatusCode >= 200 && resp.StatusCode < 400) {
+				(resp.StatusCode >= 200 && resp.StatusCode < 500) {
 				report(fmt.Sprintf(
-					"订阅模式 + OpenVPN：出口已开始转发（%s，第 %d 次探测，%ds）",
+					"OpenVPN 出口已开始转发（%s，第 %d 次探测，%ds）",
 					label, attempts, int(time.Since(started).Seconds())))
 				return nil
 			}
@@ -180,7 +278,7 @@ func (b *warpBackend) warmupNativeOpenVPN(
 		lastErr = gerr
 		// 每 3 次报一行：窗口内大约 30 行以内，既能看到在推进，又不会刷屏。
 		if attempts%3 == 0 {
-			report(fmt.Sprintf("订阅模式 + OpenVPN：出口握手中…（%ds，第 %d 次）",
+			report(fmt.Sprintf("OpenVPN 出口握手中…（%ds，第 %d 次）",
 				int(time.Since(started).Seconds()), attempts))
 		}
 		select {
@@ -226,33 +324,34 @@ func (b *warpBackend) verifyNativeOpenVPNEgress(
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		// 当前这个候选在配置里的出口名（首选 openvpn-exit，备选 openvpn-exit~N）。
+		exitName, ok := cands.AltName(i)
+		if !ok {
+			report(fmt.Sprintf("OpenVPN 出口：没有第 %d 个候选出口，停止尝试", i))
+			break
+		}
 		if i > 0 {
-			// 换到第 i 个备选出口。名字规则与 subout.nativeEgressAltName 一致。
-			altName, ok := cands.AltName(i)
-			if !ok {
-				report(fmt.Sprintf("订阅模式 + OpenVPN：没有第 %d 个备选出口，停止尝试", i))
-				break
-			}
-			if err := b.switchNativeEgressExit(apiPort, altName); err != nil {
-				report(fmt.Sprintf("订阅模式 + OpenVPN：切到备选出口「%s」失败（%v），继续下一个",
-					altName, err))
+			// 换到第 i 个备选出口。名字规则与 subout.NativeEgressAltName 一致。
+			if err := b.switchNativeEgressExit(apiPort, exitName); err != nil {
+				report(fmt.Sprintf("OpenVPN 出口：切到备选出口「%s」失败（%v），继续下一个",
+					exitName, err))
 				lastErr = err
 				continue
 			}
-			report(fmt.Sprintf("订阅模式 + OpenVPN：换中继节点「%s」再试（%d/%d）…",
+			report(fmt.Sprintf("OpenVPN 出口：换中继节点「%s」再试（%d/%d）…",
 				nodeID, i+1, len(cands.NodeIDs)))
 			// 切完之后必须甩掉旧连接：select 组只影响新建连接，出口的载体
 			// 是一条长连接，不主动断就会继续挂在**旧出口**上（subout 里
 			// CloseAllConnections 的注释记录过这个真机坑）。
 			subout.CloseAllConnections(apiPort)
 		}
-		err := b.warmupNativeOpenVPN(ctx, mixedPort, nodeID, report)
+		err := b.warmupNativeOpenVPN(ctx, apiPort, mixedPort, exitName, nodeID, report)
 		if err == nil {
 			b.markNativeEgressReady(nodeID)
 			return nil
 		}
 		lastErr = err
-		report(fmt.Sprintf("订阅模式 + OpenVPN：中继 %s 未能起来（%v）", nodeID, err))
+		report(fmt.Sprintf("OpenVPN 出口：中继 %s 未能起来（%v）", nodeID, err))
 		b.markOpenVPNFailed(nodeID)
 	}
 	if lastErr == nil {

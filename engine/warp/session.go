@@ -735,9 +735,10 @@ func (s *Session) socksPath() socksPath {
 		if s.ovpn == nil {
 			if st := s.tn.stack(); st != nil {
 				return socksPath{
-					dial:             st.tnet.DialContext,
-					inTunnel:         true,
-					tnet:             st.tnet,
+					dial:     st.tnet.DialContext,
+					dialUDP:  st.tnet.DialUDPContext,
+					inTunnel: true,
+					tnet:     st.tnet,
 					hostResolveFirst: s.hostResolveFirst,
 				}
 			}

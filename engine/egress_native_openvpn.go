@@ -61,9 +61,22 @@ func nativeOpenVPNProxy(cfg warp.OpenVPNConfig, mtuCap int) (map[string]any, err
 	if strings.TrimSpace(cfg.CA) == "" {
 		return nil, fmt.Errorf("节点配置里没有内联 <ca>，原生出站无法校验证书")
 	}
-	proto := strings.ToLower(strings.TrimSpace(cfg.Proto))
+	// **必须走 normalizeOVPNProto**（0.2.98 根因）。
+	//
+	// 以前这里是自己一套判断：`if proto != "udp" && proto != "tcp" { proto = "udp" }`。
+	// 而 VPN Gate 的 TCP 节点写的是 `proto tcp-client` —— 它不是 "tcp"，
+	// 于是被静默改写成 udp。上层筛选（buildWARPOpenVPNEgress）用的是
+	// normalizeOVPNProto，认得出 tcp-client 所以放行，两层判断不一致：
+	//
+	//	筛选：tcp-client → tcp → 放行（这是对的，桥只支持 TCP）
+	//	渲染：tcp-client → 不是 udp 也不是 tcp → 强行改成 udp → 必然失败
+	//
+	// 真机表现：mihomo 拿 UDP 去连一个只开 TCP 的端口，还要经 udp:false 的
+	// warp-bridge 拨，立刻失败；入站的 retry(10 次) 把它包成「每次 5 秒、
+	// 32 秒窗口一次都不成功」，界面上只看到一句 502。
+	proto := normalizeOVPNProto(cfg.Proto)
 	if proto != "udp" && proto != "tcp" {
-		proto = "udp"
+		return nil, fmt.Errorf("节点配置的传输协议 proto=%q 无法识别（只支持 udp/tcp）", cfg.Proto)
 	}
 	dev := strings.ToLower(strings.TrimSpace(cfg.Dev))
 	if dev == "" {

@@ -370,7 +370,73 @@ func RankNodes(apiPort, mixedPort int, group string, names []string, timeout tim
 	return out, ""
 }
 
-// SwitchGroup 把 select 组切到指定节点。
+// ProbeProxyDelay 调内核的 `/proxies/{name}/delay`，让**指定的出站**真的转发// 一次请求（0.2.98）。
+//
+// 与「经 mixed-port 发一个 HTTP 请求」的区别（这是它存在的唯一理由）：
+//
+//	mixed-port：入站给一次拨号 5s（C.DefaultTCPTimeout），而且 tunnel.HandleTCPConn
+//	            里的 retry() 会在这个 5s 内重拨最多 10 次 —— 一个握手需要 6s 的
+//	            健康节点永远等不到成功，日志上表现为「每次恰好 5 秒」。
+//	本函数：    timeout 由调用方给（最长 32767ms），只拨一次，失败时把内核的
+//	            原始错误文本带回来。
+//
+// 返回约定：
+//
+//	delay > 0       成功，值是毫秒
+//	delay == 0      这次探测失败，msg 是内核的原始错误（可能为空）
+//	err != nil      **接口本身用不了**（控制器连不上 / 没有这个 proxy / 参数错），
+//	                调用方应该换一种探测方式，而不是把节点判死
+func ProbeProxyDelay(apiPort int, name, targetURL string, timeoutMs int) (string, int, error) {
+	if apiPort <= 0 || name == "" {
+		return "", 0, fmt.Errorf("控制器未就绪")
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 15000
+	}
+	// API 的 timeout 是 int16（毫秒），超过 32767 会被拒。
+	if timeoutMs > 32000 {
+		timeoutMs = 32000
+	}
+	q := url.Values{}
+	q.Set("timeout", strconv.Itoa(timeoutMs))
+	q.Set("url", targetURL)
+	// 目标用字面 IP 时通常只会拿到 3xx/2xx；把 200-499 都算「通了」——
+	// 出口只要能带回一个 HTTP 响应就证明字节双向流动。
+	q.Set("expected", "200-499")
+	endpoint := fmt.Sprintf("http://127.0.0.1:%d/proxies/%s/delay?%s",
+		apiPort, url.PathEscape(name), q.Encode())
+
+	// HTTP 超时要比内核的探测预算再宽一点：否则我们先把连接掐了，
+	// 拿回来的永远是「超时」，看不到内核的真实结论。
+	cli := &http.Client{Timeout: time.Duration(timeoutMs)*time.Millisecond + 5*time.Second}
+	resp, err := cli.Get(endpoint)
+	if err != nil {
+		return "", 0, fmt.Errorf("控制器请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+
+	var payload struct {
+		Delay   int    `json:"delay"`
+		Message string `json:"message"`
+	}
+	_ = json.Unmarshal(body, &payload)
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+		if payload.Delay > 0 {
+			return "", payload.Delay, nil
+		}
+		return payload.Message, 0, nil
+	case http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		// 内核试过了、失败了：这是**节点**的结论，不是接口不可用。
+		return payload.Message, 0, nil
+	default:
+		return payload.Message, 0, fmt.Errorf("delay 接口返回 HTTP %d", resp.StatusCode)
+	}
+}
+
+// SwitchGroup 把 select 组切到指定节点（PUT /proxies/{group}）。
 func SwitchGroup(apiPort int, group, name string) error {
 	body := strings.NewReader(fmt.Sprintf(`{"name":%q}`, name))
 	req, err := http.NewRequest(http.MethodPut,

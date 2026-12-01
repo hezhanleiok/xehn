@@ -4681,3 +4681,134 @@ if tunnel.config.EmitBytesTransferred && (sent > 0 || received > 0) {
 护栏：`TestEgressIdleNeedsVerdictGate`（`engine/egress_idle_test.go`）钉住
 门闩存在、真的接在判死分支上、赛风与原生出口都在豁免名单里、
 而老路径的包泵没有被一起豁免掉。
+
+---
+
+## 68. 0.2.98：闪退是「同一个 fd 两个主人」，连接失败是「桥只支持一半协议」
+
+这一轮两个症状，四个根因，都在 0.2.96 新写的 WARP+OpenVPN 分支里 —— 而那条
+分支在真机上**从来没跑通过一次**（0.2.93 起 Kotlin 一直传 `setTunFD(0)`，
+判据不成立，永远退回自研包泵）。新代码第一次上真机，就是这种形状：
+几个独立的、各自都致命的坑同时暴露。
+
+### 现场一：点连接后闪退
+
+```
+[app] 上次退出原因：原生崩溃（Native）
+[crash] SIGABRT  fdsan: failed to exchange ownership of file descriptor:
+        fd 171 is owned by ParcelFileDescriptor 0x86742cc, was expected to be unowned
+```
+
+`fd 171` 是 Kotlin `establish()` 出来的 tun，日志上一行还印着
+`系统 VPN 已启用（tun fd=171, MTU=1280）`。
+
+### 根因一：把「借来的 fd」交给了会自己关它的消费者
+
+`startNativeWARPOpenVPNKernel` 写的是 `TUNFD: tunFD` —— 原始 fd。
+sing-tun 把它当自己的，`Shutdown()` 时直接 `close()`。而它的 fdsan owner tag
+仍属于 Kotlin 的 `ParcelFileDescriptor`，Kotlin 随后关同一个号就撞上「双主」。
+
+**这类 abort 在 Java 层 catch 不到**，只能从所有权上根治。订阅模式那条路
+（`warpbackend.go` 的 `dupTunFD`）早就是这么做的，本文件是新分支，漏了。
+
+规矩：**凡是把 fd 交给会自己 close 的第三方（sing-tun、tunnel-core），
+必须传 `syscall.Dup` 出来的副本**。dup 出来的新号没有 owner tag，关它不会
+留脏标记，号被复用也不会再撞 fdsan。
+
+顺带挖出一个静默 bug：
+
+```go
+if serr := subout.Start(yamlText); err != nil {   // ← 检查的是命名返回值 err
+```
+
+`err` 此时恒为 nil，内核启动失败会被当成成功继续往下走。**`if x := f(); cond`
+里 cond 写错变量，编译器不会提醒。**
+
+### 现场二：候选 22 个，进表 1 个
+
+```
+[vpn] 固定节点 jp-60.100.42.123-1417（JP）同国备选 21 个：…
+[engine] OpenVPN 出口 = JP家宽01（JP），候选 1 个
+[tunnel] WARP 模式：OpenVPN 出口候选 1 个（首选 … + 0 个备选中继）
+```
+
+### 根因二：能力边界写在了筛选里，而能力本身没实现
+
+`buildWARPOpenVPNEgress` 有一句 `if proto != "tcp" { skip }`，注释写着
+「桥只支持 TCP」。这是实话 —— warp-bridge 是我们自己的 SOCKS5，当时只实现了
+CONNECT。可 VPN Gate 的节点**绝大多数是 udp**，于是「能不能连上」完全押在
+那唯一一个 TCP 节点上。
+
+**这不是「过滤写错了」，是「能力缺了一半，用过滤把它藏起来」。** 过滤让
+代码看起来是自洽的（不会去拨一个拨不通的东西），代价是把 95% 的候选
+静默扔掉，而日志里只有一句「候选 1 个」。
+
+修法是补上 SOCKS5 的 UDP ASSOCIATE（RFC 1928 的单跳无分片子集），
+然后把过滤删掉。mihomo 的数据报格式与 RFC 一致
+（`transport/socks5/socks5.go:500` 的 `{0,0,0} + addr + payload`），
+可以直接对接。
+
+> **开关只对 WARP 模式那条桥开**。订阅模式那条桥保持 `udp: false`：
+> 写 true 会让 mihomo 先试 UDP ASSOCIATE，服务端不支持就整个 outbound 不可用
+> （真机 2026-11-13 的 health check 全 65535）。
+
+### 现场三：每次恰好 5 秒，32 秒窗口一次都没成功
+
+```
+[tunnel] 订阅模式 + OpenVPN：出口握手中…（17s，第 3 次）
+[tunnel] 订阅模式 + OpenVPN：出口握手中…（35s，第 6 次）
+[tunnel] …（出口在 32s 内没能开始转发: HTTP 502）
+```
+
+### 根因三：探测方式本身给了一个「健康节点也过不去」的门槛
+
+`HTTP 502` 是 mihomo 的 HTTP 入站在**出口拨号失败**时回的，不是 API 错误。
+而 5 秒 = `C.DefaultTCPTimeout`：
+
+```go
+// tunnel/tunnel.go:574
+ctx, cancel := context.WithTimeout(context.Background(), C.DefaultTCPTimeout)  // 5s
+remoteConn, err := retry(ctx, func(ctx) { return proxy.DialContext(ctx, dialMetadata) })
+```
+
+`retry` 会在这个 5s 里重拨最多 10 次。**任何「握手需要超过 5s」的节点，
+用「经 mixed-port 发 HTTP 请求」这种方式永远等不到成功** —— 判据比被测对象
+还严格，这在日志上就是一个整齐的「每次 5 秒」。
+
+更麻烦的是**这条路径没有注册 `subout.SetLogf`**（只有 `PrepareSubNodes` /
+`StartSubMode` / `TestSubNodeDelays` 注册过）。512 行真机日志里一条
+`[mihomo]` 都没有 —— 我们等于蒙着眼睛调了一整轮。
+
+修法：预热改走内核 API `/proxies/{name}/delay`（超时我们给、只拨一次、
+失败带原始错误），目标用**字面 IP** 绕开 DNS，并把 logf 接上。
+
+> 为什么目标不能用域名：出口还没起来时，解析域名本身要经这条出口 ——
+> 一个先有鸡还是先有蛋的死结，最后伪装成「握手超时」。
+
+### 现场四（潜伏）：`tcp-client` 被渲染成 `udp`
+
+```go
+// 旧代码
+proto := strings.ToLower(strings.TrimSpace(cfg.Proto))
+if proto != "udp" && proto != "tcp" { proto = "udp" }
+```
+
+VPN Gate 的 TCP 节点写的是 `proto tcp-client`。它既不是 `udp` 也不是 `tcp`，
+于是**被静默改成 udp**。上层筛选用的是 `normalizeOVPNProto`（认 tcp-client）
+所以放行 —— 两层判断不一致，渲染出来就是「拿 UDP 去连一个只开 TCP 的端口」。
+
+这次真机那个节点的 proto 正好是 `tcp`，所以它没被触发；但**订阅模式 +
+OpenVPN 一样中招**，只是还没人跑到。
+
+规矩：**归一化只能有一个入口。** 认不出来的值要报错，不要「兜底成某个值」——
+兜底会把配置错误变成运行时故障，而且故障现场离错误现场很远。
+
+### 教训
+
+1. **新分支第一次上真机前，先把「所有权」和「能力边界」这两类问题清掉。**
+   它们都不会在桌面上暴露：Windows 没有 fdsan，也没有 VpnService 的 fd。
+2. **判据比被测对象还严格，就是一种 bug。** 「5s 内没成功 = 节点死了」这句话
+   在节点需要 6s 时是错的，而日志会整齐得像一个确定的结论。
+3. **日志被丢掉比日志报错更糟。** 报错至少知道有错；丢掉会让人以为「什么都没发生」。
+4. **同一现象两种成因时，先看节奏。** 「每次恰好 5 秒」指向超时，
+   「几百毫秒就失败」指向拒绝 —— 节奏比错误文本更早暴露性质。

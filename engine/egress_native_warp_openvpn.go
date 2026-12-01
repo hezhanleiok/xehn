@@ -36,6 +36,7 @@ package engine
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/xhwarp/android-engine/subout"
@@ -52,12 +53,12 @@ type nativeWARPOpenVPNReady struct {
 	NodeID   string
 }
 
-// buildWARPOpenVPNEgress 从候选里挑出能经 warp-bridge 拨出的节点，渲染出口。
+// buildWARPOpenVPNEgress 从候选里挑出可用的节点，渲染出口。
 //
-// bridgeAddr 是本地 WARP SOCKS（只支持 TCP）。UDP 传输的 .ovpn 在这里不可用：
-// SOCKS5 的 UDP ASSOCIATE 没实现，mihomo 会以「无法承载 UDP」失败。
-// 直接跳过它们，而不是渲染出一个注定失败的出站 —— 后者在 warmup 阶段才会
-// 暴露成「握手超时」，看起来像节点质量问题，实际是我们用错了前置。
+// 0.2.98 起不再按传输协议过滤：桥实现了 SOCKS5 UDP ASSOCIATE
+// （warp/socks_udp.go），udp 传输的节点也能经它拨出。以前只放行 tcp，
+// 而 VPN Gate 绝大多数节点是 udp，22 个同国候选只剩 1 个 —— 那个拨不通
+// 就整次连接失败。
 func (b *warpBackend) buildWARPOpenVPNEgress(
 	ids []string, bridgeAddr string, report func(string),
 ) (*nativeEgressCandidates, error) {
@@ -67,7 +68,7 @@ func (b *warpBackend) buildWARPOpenVPNEgress(
 	want := 1 + nativeEgressAltCount
 	cfgs := make([]warp.OpenVPNConfig, 0, want)
 	nodeIDs := make([]string, 0, want)
-	skippedUDP := 0
+	tcpN, udpN := 0, 0
 	var lastErr error
 	for _, id := range ids {
 		if len(cfgs) >= want {
@@ -84,35 +85,27 @@ func (b *warpBackend) buildWARPOpenVPNEgress(
 			report(lastErr.Error())
 			continue
 		}
-		// WARP 前置只支持 TCP。VPN Gate 绝大多数节点是 udp（1194），
-		// 少数是 tcp（443）。这里必须过滤，否则渲染出来的出口拨不出去。
-		if proto := normalizeOVPNProto(cfg.Proto); proto != "tcp" {
-			skippedUDP++
-			continue
-		}
 		if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap); err != nil {
 			lastErr = fmt.Errorf("节点 %s 不能作为原生出口: %w", id, err)
 			report(lastErr.Error())
 			continue
 		}
+		if normalizeOVPNProto(cfg.Proto) == "tcp" {
+			tcpN++
+		} else {
+			udpN++
+		}
 		cfgs = append(cfgs, cfg)
 		nodeIDs = append(nodeIDs, id)
 	}
 	if len(cfgs) == 0 {
-		if skippedUDP > 0 {
-			return nil, fmt.Errorf(
-				"WARP 前置的本地 SOCKS 只支持 TCP，而 %d 个候选 OpenVPN 节点都是 udp 传输："+
-					"请改用「订阅模式 + OpenVPN 出口」（那边可以直连 UDP），或刷新节点列表",
-				skippedUDP)
-		}
 		if lastErr == nil {
 			lastErr = fmt.Errorf("候选节点里没有一份可用的 .ovpn 配置")
 		}
 		return nil, lastErr
 	}
-	if skippedUDP > 0 {
-		report(fmt.Sprintf("注意：跳过 %d 个 udp 传输的节点（WARP 前置的 SOCKS 只支持 TCP）", skippedUDP))
-	}
+	report(fmt.Sprintf("WARP 前置候选：%d 个 tcp + %d 个 udp（桥已支持 UDP ASSOCIATE）",
+		tcpN, udpN))
 	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false)
 	if err != nil {
 		return nil, err
@@ -121,14 +114,25 @@ func (b *warpBackend) buildWARPOpenVPNEgress(
 }
 
 // normalizeOVPNProto 归一化 OpenVPN 的传输协议名。
+//
+// **这是全工程唯一的 proto 归一化入口**（0.2.98）。以前 nativeOpenVPNProxy
+// 自己又写了一套 `if proto != "udp" && proto != "tcp" { proto = "udp" }`，
+// 于是 `proto tcp-client`（VPN Gate 的 TCP 节点全都是这个写法）在筛选那一层
+// 被认成 tcp 放行、到渲染那一层却被改成 udp —— 拿 UDP 去连一个只开 TCP 的
+// 端口，再经只支持 TCP 的 warp-bridge，必然立刻失败。
+//
+// 症状特别好认：mihomo 的入站在 5s 上限内 retry(10 次) 全是快速失败，
+// 日志里就是「每次恰好 5 秒、整窗 32s 一次都没成功」的 502。
+//
+// OpenVPN 允许带 4/6 后缀（tcp4 / udp6 / tcp6-client），一律按前缀归一。
 func normalizeOVPNProto(p string) string {
-	switch p {
-	case "tcp", "tcp-client", "TCP":
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "tcp", "tcp-client", "tcp4", "tcp4-client", "tcp6", "tcp6-client":
 		return "tcp"
-	case "udp", "":
+	case "udp", "udp4", "udp6", "":
 		return "udp"
 	}
-	return p
+	return strings.ToLower(strings.TrimSpace(p))
 }
 
 // warpBridgeListen 是 WARP 前置 SOCKS5 的监听地址（内部用，不是给用户的）。
@@ -236,9 +240,26 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 		}
 	}
 
+	// **内核日志必须接进 UI**（0.2.98）。
+	//
+	// 以前这条路径没有注册 logf（只有 PrepareSubNodes / StartSubMode /
+	// TestSubNodeDelays 注册过），于是 mihomo 的日志全被丢掉 —— 真机日志里
+	// 一条 `[mihomo]` 都没有，而出口握不上手的原因只在那一层写着。
+	// 结果是用户只能看到一句「HTTP 502」，我们只能靠猜。
+	subout.SetLogf(func(s string) { report(s) })
+
 	apiPort, mixedPort, kerr := b.startNativeWARPOpenVPNKernel(
 		ctx, spec, cands, tunFD, "", bridgeAddr, 1280, report)
 	if kerr != nil {
+		// 内核已经起来了但出口没验过：必须收掉。
+		//
+		// 不收的后果有两层：
+		//   · sing-tun 继续持有 tun 的副本（dup 出来的那个号），下一次连接
+		//     再 dup 一份，两个内核抢同一个 tun；
+		//   · 上一份配置里的 openvpn 出站会继续按 ping-restart 重连，
+		//     白白占着节点。
+		// 注意 Stop 之后那份副本由 sing-tun 关闭，我们不再碰它。
+		subout.Stop()
 		baseSess.Close()
 		return Result{}, kerr
 	}
@@ -313,11 +334,46 @@ func (b *warpBackend) startNativeWARPOpenVPNKernel(
 	if apiPort == 0 || mixedPort == 0 || dnsPort == 0 {
 		return 0, 0, fmt.Errorf("分配本地端口失败")
 	}
+	// **tun fd 必须先 dup 再交给内核**（0.2.98 真机 SIGABRT 根因）。
+	//
+	// tombstone 原文：
+	//
+	//	SIGABRT  fdsan: failed to exchange ownership of file descriptor:
+	//	fd 171 is owned by ParcelFileDescriptor 0x86742cc, was expected to be unowned
+	//
+	// 171 正是 Kotlin 这次 establish 出来的 tun。sing-tun 在 Stop()/Shutdown()
+	// 时直接 close 这个 fd，而它的 fdsan owner tag 仍属于 Kotlin 的
+	// ParcelFileDescriptor —— Kotlin 随后关同一个号就是「双主」，native abort，
+	// Java 层 catch 不到，用户看到的就是点连接后闪退。
+	//
+	// 订阅模式那条路（warpbackend.go 的 dupTunFD）早就是这么做的，本文件是
+	// 0.2.96 新写的分支，漏了这一步。dup 出来的新号没有 owner tag，内核关它
+	// 不会留脏标记，号被复用也不会再撞 fdsan。
+	kernelTunFD := tunFD
+	dupOwned := false
+	if d, derr := dupTunFD(tunFD); derr == nil {
+		kernelTunFD, dupOwned = d, true
+		report(fmt.Sprintf("内核用 tun fd %d（dup 自 %d，避免 fdsan 双主导致闪退）", d, tunFD))
+	} else {
+		report(fmt.Sprintf("注意：dup tun fd 失败（%v），仍直接用原 fd（可能出现 fdsan 闪退）", derr))
+	}
+	// 内核没接管之前，副本归我们关；一旦 Start 成功，它归 sing-tun，
+	// 再关一次就会误伤被复用的号。
+	closeDup := func() {
+		if dupOwned {
+			closeTunFD(kernelTunFD)
+			dupOwned = false
+		}
+	}
 	yamlText, berr := subout.BuildConfig(subout.Options{
-		TUNFD: tunFD,
+		TUNFD: kernelTunFD,
 		MTU:   mtu,
 		// 桥模式：节点（含出口的拨号）全部 dialer-proxy 到 warp-bridge。
 		BridgeAddr: bridgeAddr,
+		// 本引擎的 SOCKS5 已经实现 UDP ASSOCIATE（见 warp/socks_udp.go），
+		// 所以 udp 传输的 OpenVPN 节点也能经这条桥拨出。不声明的话 mihomo
+		// 会拒绝 udp 出站，等于只剩极少数 tcp 节点可用。
+		BridgeUDP: true,
 		MixedPort:  mixedPort,
 		DNSPort:    dnsPort,
 		APIPort:    apiPort,
@@ -330,11 +386,16 @@ func (b *warpBackend) startNativeWARPOpenVPNKernel(
 		Egress:  spec,
 	})
 	if berr != nil {
+		closeDup()
 		return 0, 0, berr
 	}
-	if serr := subout.Start(yamlText); err != nil {
+	if serr := subout.Start(yamlText); serr != nil {
+		closeDup()
 		return 0, 0, fmt.Errorf("内核启动失败: %w", serr)
 	}
+	// 从这里开始 tun fd 归内核（sing-tun 会在 Shutdown 时 close 它），
+	// 我们不再持有副本。
+	dupOwned = false
 	b.mu.Lock()
 	b.subPorts = &subPorts{api: apiPort, mixed: mixedPort, group: "订阅出口"}
 	b.mu.Unlock()
