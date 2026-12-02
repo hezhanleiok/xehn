@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -79,7 +80,25 @@ func egressProbeReasonStrict(ctx context.Context, tn tunnel, timeout time.Durati
 	if ctx.Err() != nil {
 		return "", "系统网络请求超时", false
 	}
-	return "", "系统网络请求失败（数据面不通）", false
+	// 把**最后一跳的真实错误**带出来（0.2.101）。
+	//
+	// 以前这里只有一句「数据面不通」，于是 wwarp 失败时（外层 wg 已上线、
+	// 内层 13 个端点全部握手成功但数据面不通）完全分不清是：
+	//   · 宿主栈的包没进 tun（路由/排除名单问题）；
+	//   · 进了 tun 但内层设备没往上送（bind / 嵌套问题）；
+	//   · 送出去了但回程被丢（MTU / 对端策略）。
+	// 这三类的修法完全不同，日志里必须能分开。
+	return "", "系统网络请求失败（数据面不通）：" + lastSystemProbeErr(), false
+}
+
+// lastSystemProbeErr 返回最近一次 fd 模式出口验证的底层错误（可能为空）。
+func lastSystemProbeErr() string {
+	systemProbeErrMu.Lock()
+	defer systemProbeErrMu.Unlock()
+	if systemProbeErr == "" {
+		return "没有拿到具体错误"
+	}
+	return systemProbeErr
 }
 
 // fetchExitViaSystem 只做「IP 字面量」的出口验证。
@@ -132,14 +151,40 @@ func fetchMetaViaLiteral(ctx context.Context, timeout time.Duration, network str
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	client := &http.Client{Timeout: timeout, Transport: freshTransport(timeout, network)}
+	var lastErr error
 	for _, u := range traceIPURLs {
-		if body, ok := fetchMeta(reqCtx, client, u); ok {
-			if ip, _ := parseExitIPCountry(body); ip != "" {
-				return body, true
-			}
+		body, err := fetchMetaErr(reqCtx, client, u)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", u, err)
+			continue
 		}
+		if ip, _ := parseExitIPCountry(body); ip != "" {
+			setSystemProbeErr("")
+			return body, true
+		}
+		lastErr = fmt.Errorf("%s: 响应里没有 ip", u)
+	}
+	if lastErr != nil {
+		setSystemProbeErr(lastErr.Error())
 	}
 	return "", false
+}
+
+// systemProbeErr 记录 fd 模式出口验证**最后一次**的底层错误。
+//
+// 为什么要有：`fetchMetaViaLiteral` 把错误吞掉只返回 bool，失败时日志里只剩
+// 一句「数据面不通」。wwarp 那次（外层 wg 已上线、内层 13 个端点全握手成功
+// 但数据面不通）就是被这句话挡住，分不清是「包没进 tun」还是「进了没送出去」
+// 还是「送出去回程被丢」—— 三者的修法完全不同。
+var (
+	systemProbeErrMu sync.Mutex
+	systemProbeErr   string
+)
+
+func setSystemProbeErr(s string) {
+	systemProbeErrMu.Lock()
+	systemProbeErr = s
+	systemProbeErrMu.Unlock()
 }
 
 // fetchViaSystem fetches the exit metadata over the normal network stack.

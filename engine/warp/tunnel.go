@@ -107,13 +107,35 @@ func newTunnel(run protoRun) (tunnel, error) {
 	return newWGTunnel(run.isAWG())
 }
 
-type wgTunnel struct {
-	// ipStack is nil in fd mode: there is no userspace netstack because the
+type wgTunnel struct {	// ipStack is nil in fd mode: there is no userspace netstack because the
 	// packets come from the OS tun device instead.
 	*ipStack
 	dev *device.Device
 	// byteCounter is the tun device's byte counter (nil in netstack mode).
 	byteCounter tunCounter
+}
+
+// tunnelMTUFor 计算一条隧道该用多大 MTU。
+//
+// **嵌套时必须减掉 nestedOverhead**（0.2.101）：内层的每个 IP 包还要再套一层
+// 封装，而外层 netstack 的 MTU 就是 tunMTU —— 内层密文包一旦超过它就被整包丢掉。
+//
+// 旧写法是 `mtu := tunnelMTU; if outer != nil { mtu -= 60 } else if tunMTU > 0 { mtu = tunMTU }`，
+// 嵌套时完全忽略 tunMTU：内层永远是 1280-60，而外层用的是 tunMTU。
+// 默认值下两者刚好对得上，用户一改 MTU 就错位。
+//
+// 真机（xhwarp-log-20261202-172949）：wwarp 外层已上线、内层 13 个端点全部
+// 「握手成功、数据面不通」—— 握手包 ~150 字节能过，TLS 证书包是满尺寸，
+// 全被外层丢掉。同一条链路在桌面 netstack 模式下是通的。
+func tunnelMTUFor(nested bool, tunMTU int) int {
+	mtu := tunnelMTU
+	if tunMTU > 0 {
+		mtu = tunMTU
+	}
+	if nested {
+		mtu -= nestedOverhead
+	}
+	return mtu
 }
 
 func newWGTunnel(awg bool) (*wgTunnel, error) {
@@ -123,12 +145,7 @@ func newWGTunnel(awg bool) (*wgTunnel, error) {
 	}
 
 	// 内层隧道（WARP-in-WARP）要给外层封装留 MTU；外层本身用满 MTU。
-	mtu := tunnelMTU
-	if outer != nil {
-		mtu -= nestedOverhead
-	} else if tunMTU > 0 {
-		mtu = tunMTU
-	}
+	mtu := tunnelMTUFor(outer != nil, tunMTU)
 
 	// Two data planes, chosen by whether the platform gave us a tun device:
 	//

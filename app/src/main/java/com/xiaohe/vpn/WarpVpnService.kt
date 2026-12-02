@@ -128,6 +128,22 @@ class WarpVpnService : VpnService() {
             if (s.ipv6) MASQUE_TUN_MTU_V6 else MASQUE_TUN_MTU_V4
 
         /**
+         * WARP-in-WARP 的系统 tun MTU。
+         *
+         * 嵌套之后内层的每个 IP 包还要再套一层封装（`engine/warp/nest.go` 的
+         * `nestedOverhead = 60`），而外层 netstack 的 MTU 就是用户设置的那个值
+         * （默认 1280）—— 内层的密文包一旦超过 1280，就被外层整包丢掉。
+         *
+         * **必须与引擎算出来的一致**：`newWGTunnel` 里 `mtu = tunMTU - nestedOverhead`。
+         *
+         * 真机（xhwarp-log-20261202-172949）：外层 wg 已上线、内层 13 个端点
+         * 全部「握手成功、数据面不通」。握手包只有 ~150 字节能过，TLS 证书包是
+         * 满尺寸，全被外层丢掉 —— 同一条链路在桌面 netstack 模式下是通的
+         * （实测 10.7s 连上、出口 104.28.245.204），差别只有这一格 MTU。
+         */
+        private const val WWARP_NESTED_OVERHEAD = 60
+
+        /**
          * OpenVPN 出口的系统 tun MTU。
          *
          * 服务端 tun-mtu 通常是 1500，但经 WARP 时外层 netstack MTU 只有 1280
@@ -1292,6 +1308,7 @@ class WarpVpnService : VpnService() {
         val mtu = when {
             psiphon -> PSIPHON_TUN_MTU
             proto.startsWith("masque") -> masqueTunMtu(s)
+            // wwarp：传给引擎的是**外层** MTU，引擎自己减 nestedOverhead 得内层。
             else -> s.mtu
         }
         return try {
@@ -1811,6 +1828,9 @@ class WarpVpnService : VpnService() {
             // 的 MTU 切包、而接口按另一个值收 —— 超过那个值的包整包丢弃，
             // 表现为「大请求（下载/上传）失败、小请求正常」。
             s.isSubscription -> SUB_TUN_MTU
+            // WARP-in-WARP：内层还要再套一层，接口 MTU 必须减掉嵌套开销。
+            // 不减的话握手能过（包小）、数据全丢（包满）—— 见 WWARP_NESTED_OVERHEAD。
+            proto == "wwarp" -> (s.mtu - WWARP_NESTED_OVERHEAD).coerceAtLeast(576)
             else -> s.mtu
         }
 

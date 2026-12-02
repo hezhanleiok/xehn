@@ -5,6 +5,83 @@
 
 ---
 
+## 0.2.101
+
+现场日志 `xhwarp-log-20261202-172949`（65 行，专门跑 WARP-in-WARP 的那一次）。
+
+### WARP-in-WARP：MTU 少减了 60 字节
+
+日志干净得只剩一条线索：
+
+```
+[tunnel] 数据面 = 系统 VPN（tun fd 190, MTU 1280）
+[tunnel] 外层 wg 端点 8.6.112.112:2408 已上线
+[tunnel] 外层已就绪（8.6.112.112:2408），在内层 wg 上选点…
+[tunnel] 8.6.112.208:2408 握手成功，验证出口…
+[tunnel] 8.6.112.208:2408 数据面不通（系统网络请求失败（数据面不通）），换下一个
+… 13 个端点，全部同一个死法
+```
+
+**外层是通的**（`已上线` = 它的数据面验过了），**内层每个端点握手也都成功**，
+只有「握手之后的第一个数据请求」全失败。
+
+为了把「嵌套本身坏了」和「fd 模式坏了」分开，写了个实网测试
+（`XEHN_LIVE_WWARP=1 go test ./warp/ -run TestLiveWWarpNetstack`）在桌面上跑
+**netstack 模式**的 wwarp —— 同一份代码、同一条链路，只是不碰系统 tun：
+
+```
+[warp] 外层已就绪（8.6.112.229:2408），在内层 wg 上选点…
+[warp] 出口 104.28.213.203 (CN)
+PASS (8.77s)
+```
+
+**嵌套没问题，问题在 fd 模式那一段。** 而 fd 模式与 netstack 模式唯一没对齐的
+东西就是 MTU：
+
+- 系统 tun 由 Kotlin 建，MTU = `s.mtu`（默认 **1280**）；
+- 嵌套后内层的每个 IP 包还要再套一层封装（`nestedOverhead = 60`），
+  所以内层最多只能装 **1220**；
+- 内层密文包一旦超过外层 netstack 的 1280，就被整包丢掉。
+
+握手包 ~150 字节能过（所以日志里全是「握手成功」），**TLS 证书包是满尺寸，
+全被丢** —— 表现就是「数据面不通」。
+
+顺带修掉引擎侧的一个隐患：旧写法
+
+```go
+mtu := tunnelMTU
+if outer != nil { mtu -= nestedOverhead } else if tunMTU > 0 { mtu = tunMTU }
+```
+
+嵌套时**完全忽略 tunMTU**：内层永远是 `1280-60`，而外层用的是 `tunMTU`。
+默认值下刚好对得上，用户一改 MTU 就错位。现在统一成
+`tunnelMTUFor(nested, tunMTU)`：先取 tunMTU，嵌套再减 60。
+
+### 顺带：fd 模式的出口验证不再吞错误
+
+`fetchMetaViaLiteral` 原来把错误吞掉只返回 bool，失败时日志里只剩一句
+「数据面不通」。wwarp 这次就是被这句话挡住 —— 分不清是「包没进 tun」、
+「进了没送出去」还是「送出去回程被丢」，三者的修法完全不同。
+现在会把最后一跳的真实错误（`dial tcp … i/o timeout` / `tls: …`）带进日志。
+
+### 验证
+
+```
+go build ./...            通过
+go vet ./...              通过
+go test ./...             全绿
+XEHN_LIVE_WWARP=1 go test ./warp/ -run TestLiveWWarpNetstack   实网通过（8.77s，出口 104.28.213.203）
+```
+
+新增护栏：
+
+- `TestTunnelMTUFor` —— 5 种组合（嵌套 × 是否设置 MTU）；
+- `TestNestedMTUFitsOuter` —— 不变量：内层 MTU + 封装 ≤ 外层 MTU；
+- `TestKotlinNestedOverheadMatchesEngine` —— Kotlin 的 `WWARP_NESTED_OVERHEAD`
+  必须等于引擎的 `nestedOverhead`（跨语言常量，不一致就是这次这个 bug）。
+
+---
+
 ## 0.2.100
 
 现场日志 `xhwarp-log-20261202-161229`（2825 行，WARP + OpenVPN）与
