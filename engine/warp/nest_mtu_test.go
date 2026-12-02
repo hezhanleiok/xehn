@@ -27,9 +27,9 @@ func TestTunnelMTUFor(t *testing.T) {
 	}{
 		{"普通隧道用默认值", false, 0, tunnelMTU},
 		{"普通隧道用设置值", false, 1300, 1300},
-		{"嵌套：默认 1280 减 60", true, 0, tunnelMTU - nestedOverhead},
-		{"嵌套：设置值 1280 减 60", true, 1280, 1220},
-		{"嵌套：设置值 1400 减 60", true, 1400, 1340},
+		{"嵌套：默认 1280 减封装", true, 0, tunnelMTU - nestedOverhead},
+		{"嵌套：设置值 1280 减封装", true, 1280, 1200},
+		{"嵌套：设置值 1400 减封装", true, 1400, 1320},
 	}
 	for _, c := range cases {
 		if got := tunnelMTUFor(c.nested, c.tunMTU); got != c.want {
@@ -39,18 +39,32 @@ func TestTunnelMTUFor(t *testing.T) {
 	}
 }
 
-// TestNestedMTUFitsOuter 守的是这次根因本身：
-// 内层密文包（内层 MTU + 封装开销）不能超过外层 MTU，否则整包被丢。
+// TestNestedMTUFitsOuter 守的是这次根因本身：**满尺寸的内层 IP 包**封装之后
+// 不能超过外层 MTU，否则整包被丢。
+//
+// 必须按真实账算，不能只比「内层 + nestedOverhead」：
+//
+//	WG 载荷补齐到 16 的倍数（最多 +15），再加 16 头 + 16 标签，外面再套
+//	20 外层 IP + 8 外层 UDP。
+//
+// 真机就是这么栽的：内层 1220 补到 1232，+32 头标签 = 1264，+28 = 1292 > 1280。
 func TestNestedMTUFitsOuter(t *testing.T) {
+	const (
+		wgHeaderTag = 32 // 16 头 + 16 Poly1305
+		outerIPUDP  = 28 // 20 IP + 8 UDP
+	)
+	pad16 := func(n int) int { return (n + 15) &^ 15 }
 	for _, outer := range []int{1280, 1400, 1500} {
 		inner := tunnelMTUFor(true, outer)
-		if inner+nestedOverhead > outer {
-			t.Fatalf("外层 %d：内层 %d + 封装 %d = %d 超过外层，会被丢包",
-				outer, inner, nestedOverhead, inner+nestedOverhead)
-		}
 		if inner <= 0 {
 			t.Fatalf("外层 %d 算出的内层 MTU 是 %d", outer, inner)
 		}
+		wire := pad16(inner) + wgHeaderTag + outerIPUDP
+		if wire > outer {
+			t.Fatalf("外层 %d：内层 %d 补到 %d + %d = %d 超过外层，满尺寸包会被丢",
+				outer, inner, pad16(inner), wgHeaderTag+outerIPUDP, wire)
+		}
+		t.Logf("外层 %d：内层 %d，封装后 %d（余量 %d）", outer, inner, wire, outer-wire)
 	}
 }
 

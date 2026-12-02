@@ -131,8 +131,12 @@ class WarpVpnService : VpnService() {
          * WARP-in-WARP 的系统 tun MTU。
          *
          * 嵌套之后内层的每个 IP 包还要再套一层封装（`engine/warp/nest.go` 的
-         * `nestedOverhead = 60`），而外层 netstack 的 MTU 就是用户设置的那个值
+         * `nestedOverhead`），而外层 netstack 的 MTU 就是用户设置的那个值
          * （默认 1280）—— 内层的密文包一旦超过 1280，就被外层整包丢掉。
+         *
+         * 80 = 20 外层 IP + 8 外层 UDP + 16 WG 头 + 16 标签 + ≤15 载荷填充 + 余量。
+         * **不能取 60**：那漏了 WG 的载荷填充（补齐到 16 的倍数），
+         * 内层 1220 补到 1232 后加 60 就是 1292，照样超。
          *
          * **必须与引擎算出来的一致**：`newWGTunnel` 里 `mtu = tunMTU - nestedOverhead`。
          *
@@ -141,7 +145,7 @@ class WarpVpnService : VpnService() {
          * 满尺寸，全被外层丢掉 —— 同一条链路在桌面 netstack 模式下是通的
          * （实测 10.7s 连上、出口 104.28.245.204），差别只有这一格 MTU。
          */
-        private const val WWARP_NESTED_OVERHEAD = 60
+        private const val WWARP_NESTED_OVERHEAD = 80
 
         /**
          * OpenVPN 出口的系统 tun MTU。
