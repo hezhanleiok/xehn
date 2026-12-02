@@ -5,6 +5,53 @@
 
 ---
 
+## 0.2.105
+
+用户用 0.2.104 的日志（`xhwarp-log-20261202-115209`，669 行）证明**OpenVPN 出口直接
+连不上了**：
+
+```
+[tunnel] WARP 前置改用内核出站（8.35.211.113:2408，awg jc=6）…
+[tunnel] OpenVPN 出口：中继 kr-222.102.135.142-995 未能起来（出口在 32s 内没能开始转发: Timeout）
+[tunnel] OpenVPN 出口：中继 kr-210.223.191.140-1232 未能起来（… Timeout）
+[tunnel] OpenVPN 出口：中继 kr-220.124.16.159-995 未能起来（… Timeout）
+[engine] 连接失败: 试了 3 个 OpenVPN 中继都没能开始转发
+```
+
+日志里 `[WG](warp-base)` 确实起来了（UAPI / peer / Interface up / receive started
+全都在），但**没有完成过一次握手**。
+
+### 回退：WARP 前置回到本地 SOCKS 桥
+
+`warpBase` 重新固定为 nil，`BuildConfig` 走原来的 `socks5` + `dialer-proxy: warp-bridge`。
+0.2.104 那套渲染代码（`Options.WARPBase` / `renderWARPBase` / `warp.CurrentEgressBase`）
+保留但**不接线**，并加了护栏 `TestKernelWARPBaseStaysOff`：谁再把它接回去，测试立刻红。
+
+**失败原因的最可能解释**（写在调用点注释里）：同一把账号密钥同时跑了两条 WARP 会话 ——
+本引擎的 netstack 已经用这份账号拨通了一个端点（桥要靠它），mihomo 又用同一把 key
+拨第二个端点；Cloudflare 按 key 绑会话，第二条起不来。电脑版没有这个问题：它只有
+mihomo 那一条。
+
+要真正搬过来，得先让「本引擎的 WARP 会话」在切到内核出站时彻底让位（关掉 netstack +
+桥），而桥现在同时承担「本地代理 / 局域网共享」。那是下一轮的事，**且必须先有可复现的
+验证**，不能再让用户当测试机。
+
+### 验证：数据面与 0.2.99 逐字节相同
+
+用 `git worktree` 把 0.2.99 的代码树拉出来，两边用**同一份测试**渲染同一份出口配置
+（端口全部固定），逐字节 diff：
+
+```
+WARP 模式 + OpenVPN 出口   80 行  → diff 为空（逐字节相同）
+订阅模式   + OpenVPN 出口   90 行  → diff 为空（逐字节相同）
+```
+
+也就是说这一版交给 mihomo 的配置与用户说「快」的那一版**完全一致**，
+0.2.100/0.2.101/0.2.102 的改动都不在渲染结果里（出口 IP 补全、流量读数、
+wwarp MTU 都不改配置）。
+
+---
+
 ## 0.2.104
 
 用户反馈 0.2.103 比之前更差（没有一个能上 1 兆），并指出**电脑版同样是 mihomo 核心、

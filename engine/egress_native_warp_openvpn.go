@@ -249,29 +249,25 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 	// 结果是用户只能看到一句「HTTP 502」，我们只能靠猜。
 	subout.SetLogf(func(s string) { report(s) })
 
-	// 把 WARP 账号交给内核，让它自己渲染 wireguard/awg 出站当载体。
+	// **WARP 前置暂时仍走本地 SOCKS 桥**（0.2.105 回退 0.2.104）。
 	//
-	// 拿不到账号（未注册 / 没有密钥）就传 nil，BuildConfig 会回落到 SOCKS 桥 ——
-	// 那条路是通的，只是多一跳、吞吐差，不该因为这一项让整次连接失败。
-	var warpBase *subout.WARPBase
-	if eb, ok := warp.CurrentEgressBase(); ok && baseSess.Endpoint != "" {
-		warpBase = &subout.WARPBase{
-			PrivateKey:    eb.PrivateKey,
-			PeerPublicKey: eb.PeerPublicKey,
-			Address4:      eb.Address4,
-			Address6:      eb.Address6,
-			Endpoint:      baseSess.Endpoint,
-			MTU:           1280,
-			Jc:            eb.Jc,
-			Jmin:          eb.Jmin,
-			Jmax:          eb.Jmax,
-			I1:            eb.I1,
-		}
-		report(fmt.Sprintf("WARP 前置改用内核出站（%s，awg jc=%d）：出口不再经本地 SOCKS 桥",
-			baseSess.Endpoint, eb.Jc))
-	} else {
-		report("WARP 前置仍用本地 SOCKS 桥（没有账号参数）")
-	}
+	// 0.2.104 试过把 WARP 渲染成内核自己的 wireguard 出站（电脑版的结构），
+	// 真机日志证明它连不上：
+	//
+	//	[tunnel] WARP 前置改用内核出站（8.35.211.113:2408，awg jc=6）…
+	//	[tunnel] OpenVPN 出口：中继 kr-222.102.135.142-995 未能起来（出口在 32s 内没能开始转发: Timeout）
+	//	… 三个中继全部 Timeout
+	//
+	// 日志里 [WG](warp-base) 起来了（UAPI/peer/Interface up 都在），但没有完成过
+	// 一次握手。最可能的原因：**同一把账号密钥同时跑了两条 WARP 会话** ——
+	// 本引擎的 netstack 已经用这份账号拨通了一个端点（桥要靠它），mihomo 又用
+	// 同一把 key 拨第二个端点，Cloudflare 侧按 key 绑定会话，第二条起不来。
+	// 电脑版没有这个问题：它只有 mihomo 那一条。
+	//
+	// 要真正搬过来，得先让「本引擎的 WARP 会话」在切到内核出站时彻底让位
+	// （关掉 netstack + 桥），而桥现在同时承担「本地代理 / 局域网共享」。
+	// 那是下一轮的事，且必须先有可复现的验证，不能靠改完让用户试。
+	var warpBase *subout.WARPBase // 保持 nil：见上面的说明，暂不启用内核出站
 	apiPort, mixedPort, kerr := b.startNativeWARPOpenVPNKernel(
 		ctx, spec, cands, tunFD, "", bridgeAddr, warpBase, 1280, report)
 	if kerr != nil {
