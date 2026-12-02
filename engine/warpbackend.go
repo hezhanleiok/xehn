@@ -2321,12 +2321,19 @@ func (b *warpBackend) StartSubMode(
 	} else if tunFD > 0 {
 		// 内核会在 Stop() 时 close 这个 fd；给它一份**裸 dup** 的副本，
 		// 原始 fd 仍归 Kotlin 的 ParcelFileDescriptor（见 tunfd_unix.go）。
-		if d, derr := dupTunFD(tunFD); derr == nil {
-			subTunFD, subDup = d, d
-			report(fmt.Sprintf("订阅模式：内核用 tun fd %d（dup 自 %d，避免 fdsan 双主导致闪退）", d, tunFD))
-		} else {
-			report(fmt.Sprintf("注意：dup tun fd 失败（%v），仍直接用原 fd（可能出现 fdsan 闪退）", derr))
+		//
+		// dup 失败 = 这个 fd 已经不归我们了（典型：连接过程中用户点了断开，
+		// Kotlin 把 PFD 关了）。**必须整次失败**，不能拿原 fd 硬上 ——
+		// 0.2.98 真机就是这么闪退的（见 egress_native_warp_openvpn.go 同一处注释）。
+		if cerr := ctx.Err(); cerr != nil {
+			return fail(cerr)
 		}
+		d, derr := dupTunFD(tunFD)
+		if derr != nil {
+			return fail(fmt.Errorf("系统 tun 已失效（%v）：连接多半已被取消，请重新连接", derr))
+		}
+		subTunFD, subDup = d, d
+		report(fmt.Sprintf("订阅模式：内核用 tun fd %d（dup 自 %d，避免 fdsan 双主导致闪退）", d, tunFD))
 	}
 
 	// 原生 OpenVPN 出口：先把节点配置渲染成出站定义。
@@ -3775,7 +3782,21 @@ func (b *warpBackend) SubEgressKind() string {
 func (b *warpBackend) NativeEgressActive() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.subEgressKind == "openvpn" && b.subExitNodeID != ""
+	// 判据是「内核正在跑我们这份出口配置」，而不是「节点 ID 非空」。
+	//
+	// 0.2.98 真机（xhwarp-log-20261202-123307）里这条判据返回了 false，
+	// 后果是一连串：
+	//   · dataCounters 回落到 Session.Counters()，而 netstack 模式**没有**
+	//     tun 设备计数器（wgTunnel.byteCounter 为 nil）→ 恒 0；
+	//   · egressIdleVerdictUsable 于是认为「零流量可以判死」；
+	//   · 36 秒后 [engine] 判定出口数据面已死 → 看门狗断开重连 → 用户看到
+	//     「反复断开重连」，而 mihomo 那边隧道一直是好的（日志里同时在
+	//     handshake complete、在解析域名）。
+	//
+	// subPorts 是「内核已经起来了」的直接证据（启动内核的地方写、StopSubExit 清），
+	// 比 subExitNodeID 可靠：后者只在 markNativeEgressReady 里写一次，任何一条
+	// 漏调的路径都会让它静默为空。两个条件取或，保留旧语义。
+	return b.subEgressKind == "openvpn" && (b.subPorts != nil || b.subExitNodeID != "")
 }
 
 func (b *warpBackend) setSubEgressKind(kind string) {

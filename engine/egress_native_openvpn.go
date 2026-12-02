@@ -158,6 +158,17 @@ func nativeOpenVPNProxy(cfg warp.OpenVPNConfig, mtuCap int) (map[string]any, err
 	if proto == "udp" && mtuCap > 0 {
 		out["mtu"] = mtuCap
 	}
+	// 关于「连上了但所有网页打不开」（0.2.99）：
+	//
+	// 这里曾经试过加 `remote-dns-resolve: true` + `dns: [1.1.1.1, 8.8.8.8]`，
+	// 想让 L3 出站自带解析器绕开 fake-ip。**但实测证明那条路是错的**：
+	// mihomo 的内部解析器本来就不返回假地址（见 subout/fakeip_test.go 的
+	// TestInternalResolverIgnoresFakeIP，用本地 DNS 上游验过），假地址来自
+	// 「内核自己的上游查询被自己的 dns-hijack 接住」—— 而 remote-dns-resolve
+	// 配的 1.1.1.1 同样会被接住，等于原地打转。
+	//
+	// 真正的修法在 subout/config.go：dns-hijack 收窄 + 内核上游换地址。
+
 	// 握手上限：从入站拨号里解耦（见常量注释）。
 	out["handshake-timeout"] = nativeOpenVPNHandshakeTimeout
 	return out, nil

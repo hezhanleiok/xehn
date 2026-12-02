@@ -1405,7 +1405,17 @@ func (e *Engine) dataCounters() (uint64, uint64) {
 		//     这时它就是唯一（也是最好的）读数来源。
 		kind := wb.SubEgressKind()
 		nativeEgress := kind == "openvpn" && wb.NativeEgressActive()
-		if e.sess.snapshot().Egress == "sub" && (kind == "" || nativeEgress) {
+		// **不能用 `Egress == "sub"` 限定**（0.2.99）。
+		//
+		// 那条限定是为「缓存刷新会起临时内核」加的，但它把 WARP 模式 + 原生
+		// OpenVPN 出口挡在了门外：那条会话的 Egress 是 "openvpn"，于是读数
+		// 回落到 Session.Counters()，而 netstack 模式没有 tun 设备计数器
+		// （wgTunnel.byteCounter 为 nil）→ 恒 0 → 36 秒后判「零流量」→
+		// 看门狗把一条健康的隧道断开重连（0.2.98 真机 4 次）。
+		//
+		// 原生出口的判据用 nativeEgress 就够了：它同时要求 kind == "openvpn"
+		// 和「内核在跑」，临时内核（kind 为空）不会命中。
+		if nativeEgress || (e.sess.snapshot().Egress == "sub" && kind == "") {
 			if tx, rx := wb.SubExitTraffic(); tx > 0 || rx > 0 {
 				return tx, rx
 			}
@@ -1671,8 +1681,15 @@ func (e *Engine) startStats() {
 				} else {
 					if !egressIdleWarned {
 						egressIdleWarned = true
-						e.sess.logf("[engine] 出口模式 %d 秒内 tun 上零流量（保活也没有回包）：判定出口数据面已死",
-							int(now.Sub(noFlowSince)/time.Second))
+						// 把判据一起打出来：这一行下次再出现时，能直接看出是
+						// 「出口类型判错」还是「读数来源不对」，不用再猜一轮。
+						native := false
+						if wb := e.warpBackendOf(); wb != nil {
+							native = wb.NativeEgressActive()
+						}
+						e.sess.logf("[engine] 出口模式 %d 秒内 tun 上零流量（保活也没有回包）："+
+							"判定出口数据面已死（kind=%s，原生出口=%v）",
+							int(now.Sub(noFlowSince)/time.Second), egressKind, native)
 					}
 					e.sess.markNeedsRecover()
 				}

@@ -79,8 +79,12 @@ func TestBuildConfigDNSRouting(t *testing.T) {
 	if strings.Contains(noTun, "223.5.5.5") {
 		t.Errorf("临时内核的解析器里不该有国内 DNS（0/63 的根因）：\n%s", noTun)
 	}
-	if !strings.Contains(noTun, "1.1.1.1") || !strings.Contains(noTun, "8.8.8.8") {
-		t.Errorf("临时内核必须用境外解析器：\n%s", noTun)
+	// 境外解析器，且**不能**是下发给应用、被 dns-hijack 接住的那两个地址
+	// （0.2.99：撞了就会让内核自己拿到 fake-ip，见 dns_hijack_test.go）。
+	for _, ip := range overseasResolverDNS {
+		if !strings.Contains(noTun, ip) {
+			t.Errorf("临时内核必须用境外解析器 %s：\n%s", ip, noTun)
+		}
 	}
 	if _, err := config.Parse([]byte(noTun)); err != nil {
 		t.Fatalf("临时内核的配置解析失败: %v", err)

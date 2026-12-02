@@ -351,11 +351,31 @@ func (b *warpBackend) startNativeWARPOpenVPNKernel(
 	// 不会留脏标记，号被复用也不会再撞 fdsan。
 	kernelTunFD := tunFD
 	dupOwned := false
+	// 连接已经被取消（用户点断开 / 看门狗重连 / 系统撤销）时不要往下走：
+	// 这一刻 Kotlin 可能已经把 PFD 关了，我们手里的号随时会失效。
+	if cerr := ctx.Err(); cerr != nil {
+		return 0, 0, cerr
+	}
 	if d, derr := dupTunFD(tunFD); derr == nil {
 		kernelTunFD, dupOwned = d, true
 		report(fmt.Sprintf("内核用 tun fd %d（dup 自 %d，避免 fdsan 双主导致闪退）", d, tunFD))
 	} else {
-		report(fmt.Sprintf("注意：dup tun fd 失败（%v），仍直接用原 fd（可能出现 fdsan 闪退）", derr))
+		// **dup 失败必须整次失败**（0.2.98 真机闪退根因）。
+		//
+		// 0.2.98 这里只打了一句警告就继续用原始 fd。真机现场：
+		//
+		//	[app] 正常退出（服务停止）            ← 用户点了断开，Kotlin 关掉 tun
+		//	[tunnel] 注意：dup tun fd 失败（bad file descriptor），仍直接用原 fd
+		//	[mihomo] [TUN] Tun adapter listening at: xehn-sub(fd=198)…
+		//	SIGABRT fdsan: fd 198 is owned by unique_fd 0x7be92bba3c,
+		//	        was expected to be unowned
+		//
+		// 那个号在 Kotlin 关掉 PFD 之后已经被系统回收、分配给了别的对象；
+		// mihomo 启动后又把它当自己的 tun 关了一次 → fdsan abort。
+		// dup 拿到 EBADF 就是「这个 fd 已经不归我们了」的直接证据，此时
+		// 唯一安全的动作是放弃这次连接。
+		return 0, 0, fmt.Errorf(
+			"系统 tun 已失效（%v）：连接多半已被取消，请重新连接", derr)
 	}
 	// 内核没接管之前，副本归我们关；一旦 Start 成功，它归 sing-tun，
 	// 再关一次就会误伤被复用的号。

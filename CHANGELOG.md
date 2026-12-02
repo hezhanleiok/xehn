@@ -5,6 +5,136 @@
 
 ---
 
+## 0.2.99
+
+现场日志 `xhwarp-log-20261202-123307`（4640 行，WARP 模式 + OpenVPN 出口）。
+用户报四件事：**连不上 / 连上不能上网 / 反复断开重连 / 闪退**。
+
+先说好消息：0.2.98 的 UDP ASSOCIATE 生效了 —— 日志里第一次出现
+`WARP 前置候选：0 个 tcp + 1 个 udp（桥已支持 UDP ASSOCIATE）`，
+并且真的连上了（`OpenVPN 出口已开始转发`）。这一轮是它的三个下游问题。
+
+### 1. 连上了但所有网页打不开：内核自己的 DNS 查询被自己接住
+
+这是本轮最重的一条。日志里所有域名请求都是同一个形状：
+
+```
+[DNS] android.apis.google.com --> [198.19.0.10] A from udp://1.1.1.1:53
+[TCP] dial 订阅出口 ... --> android.apis.google.com:443
+      error: dial tcp 10.211.1.137:53761->198.19.0.10:443: context deadline exceeded
+```
+
+`10.211.1.137` 是隧道内的本机地址、`198.19.0.10` 是 fake-ip 池里的**假地址**。
+等于往 VPN 里发一个只在本机有意义的地址，必然不通。而预热用的是字面 IP
+（`http://1.1.1.1/`），所以「已开始转发」和「全部超时」能同时成立。
+
+**根因**：两个列表撞了。
+
+```yaml
+tun:
+  dns-hijack: [any:53]        # 把内核自己的上游查询也接住了
+dns:
+  nameserver: [1.1.1.1, 8.8.8.8]   # 正是应用用的那两个地址
+```
+
+内核解析域名 → 查询发往 1.1.1.1:53 → 进 tun → **被自己的 dns-hijack 抓走**
+→ 自己的 fake-ip 中间件回一个 198.19.x.x → L3 出口把假地址塞进隧道。
+
+订阅模式一直没暴露，是因为它的节点 `server` 已经是 IP 字面量，内核根本不用
+解析域名；只有 L3 出口（openvpn）必须把域名解析成真实 IP。
+
+**排查过程中的一次自我纠错**：一开始的判断是「fake-ip 把假地址写进了共享
+缓存，L3 出站自己解析时又拿了回来」，对应的修法是给出口加
+`remote-dns-resolve`。写了个本地 DNS 上游的实验去证实，结果是**反证**：
+`resolver.ResolveIP` 返回的是真实地址（`subout/fakeip_test.go` 的
+`TestInternalResolverIgnoresFakeIP`）。也就是说内部解析器是干净的，假地址
+只能来自「上游查询被劫持」—— 而 `remote-dns-resolve` 配的 1.1.1.1 同样会被
+劫持，那条修法是原地打转。**这个实验做在改代码之前，省了一版白改。**
+
+**修法**（必须成对）：
+
+- `dns-hijack` 收窄成 `["1.1.1.1:53", "8.8.8.8:53"]`（只接应用发往这两个地址的）；
+- 内核自己的上游换成 `8.8.4.4` / `9.9.9.9`，避开这个劫持。
+
+### 2. 反复断开重连：读数恒 0 被当成「出口死了」
+
+```
+[engine] 出口模式 36 秒内 tun 上零流量（保活也没有回包）：判定出口数据面已死
+[vpn] 出口长时间无数据，自动重连（第 1 次）
+```
+
+可同一时刻 mihomo 还在 handshake、还在解析域名 —— 隧道是好的。
+
+**根因是两层**：
+
+1. `dataCounters` 用 `Egress == "sub"` 限定「能不能读内核的 /connections」。
+   WARP 模式 + OpenVPN 的 `Egress` 是 `"openvpn"`，被挡在门外 → 回落到
+   `Session.Counters()`；而 netstack 模式**没有** tun 设备计数器
+   （`wgTunnel.byteCounter` 为 nil）→ 恒 0。
+2. `egressIdleVerdictUsable` 靠 `NativeEgressActive()` 判断要不要豁免，而它
+   要求 `subExitNodeID != ""`。真机上这个字段是空的（只有
+   `markNativeEgressReady` 一处写），于是豁免没生效。
+
+**修法**：`dataCounters` 按 nativeEgress 取内核读数；`NativeEgressActive`
+改判「内核在跑」（`subPorts != nil`），并把判据打进日志，下次一眼能看出来。
+
+### 3. 闪退：dup 失败后仍然用了失效的 fd
+
+```
+[app] 正常退出（服务停止）                                  ← 用户点了断开
+[tunnel] 注意：dup tun fd 失败（bad file descriptor），仍直接用原 fd
+[mihomo] [TUN] Tun adapter listening at: xehn-sub(fd=198)…
+SIGABRT fdsan: fd 198 is owned by unique_fd 0x7be92bba3c, was expected to be unowned
+```
+
+用户点断开 → Kotlin 关掉 PFD → 连接协程还在跑 → `dup` 拿到 EBADF（这就是
+「这个 fd 已经不归我们了」的直接证据）→ 0.2.98 只打了句警告就继续用 → mihomo
+启动后又关了一次，而那个号已经被系统回收给别的对象 → fdsan abort。
+
+**修法**：dup 失败**整次失败**（两条路径都改：WARP 模式与订阅模式），
+并且在启动内核前先看 `ctx.Err()`。
+
+### 4. 「延迟排名第一的节点连不上」就整条失败
+
+```
+[vpn] 固定节点 gb-80.76.58.193-8059（GB）同国没有其它可用节点：中继挂了只能整条重连
+[engine] OpenVPN 出口 = GB家宽01（GB），候选 1 个
+```
+
+WARP 模式只把**一个**节点交给引擎（那是自研包泵时代的限制：每换一个节点要
+重新 establish 一次系统 VPN）。原生出口不是这样：一次 establish、一个内核，
+换中继只是把出口组切到配置里已渲染好的 `openvpn-exit~1/~2`。
+
+**修法**：交给引擎**同国前 3 个**候选，由引擎在同一个内核里换。只取同国，
+不越过用户的地区选择。
+
+### 验证
+
+```
+go build ./...            通过
+go vet ./...              通过
+go test ./...             全绿
+```
+
+本轮新增的验证都是**能证伪的**，不是「跑一下不报错」：
+
+- `TestInternalResolverIgnoresFakeIP` —— 本地 DNS 上游（回 203.0.113.77）+
+  fake-ip 内核：客户端拿到 198.19.0.4，内部解析器必须拿到 203.0.113.77。
+  这条同时钉死「remote-dns-resolve 不是正确修法」。
+- `TestResolverDNSMustNotCollideWithHijack` —— 两个列表不许有交集。
+- `TestDNSHijackOnlyAppServers` —— 渲染结果里不许再出现 `any:53`。
+- `TestMihomoAcceptsNarrowHijack` —— `ip:53` 这种写法这个版本的 mihomo 认。
+- `TestSocksUDPAssociateRoundTrip`（0.2.98）继续守着 UDP 桥。
+
+### 还没解决的
+
+- **WARP 前置隧道要 19s 才就绪**（端点扫描 + 出口验证 + 上游测速）。
+- **同国没有备选时仍然只能整条重连**（用户固定了一个冷门节点时）。
+- 电脑版把 WARP 直接渲染成 mihomo 的 `wireguard` 出站，整条链在同一个内核里，
+  没有 SOCKS 这一跳。手机端要拉平得把 awg 参数搬进 mihomo 出站，单独一轮。
+
+---
+
 ## 0.2.98
 
 现场日志 `xhwarp-log-20261201-212714`（512 行，WARP 模式 + OpenVPN 出口）。

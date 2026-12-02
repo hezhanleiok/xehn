@@ -1127,8 +1127,28 @@ class WarpVpnService : VpnService() {
                     "自报 ${if (first.speedBps > 0) "${first.speedBps / 1024} KB/s" else "未知"}，" +
                     "实测 ${first.measuredText}）"
             )
-            // 只给引擎 1 个节点：一次 connect 只有 1 次 establish。
-            e.setOpenVPNExit(first.id, nodeSlotLabel(nodes, first), first.cc)
+            // 给引擎**同国的前 3 个**候选，而不是只给 1 个（0.2.99）。
+            //
+            // 老路径「一次只给 1 个」是因为它每换一个节点就要重新 establish 一次
+            // 系统 VPN，真机上第 3~5 次之后进程直接消失（见上面 tried 的注释）。
+            // 原生出口不是这样：一次 establish、一个内核，换中继只是把出口组切到
+            // 配置里已经渲染好的 openvpn-exit~1/~2，不动 tun、不重建配置。
+            //
+            // 真机依据（xhwarp-log-20261202-123307）：固定节点 GB 只有 1 个候选，
+            // 它握手超时后整次连接直接失败 —— 用户看到的就是「延迟排名第一的
+            // 节点连不上」。同国候选有 3 个的话，引擎会自己换。
+            //
+            // 只取同国：用户的地区选择不能被静默越过（跨国会换掉出口国家）。
+            val group = buildList {
+                add(first)
+                for (n in ranked) {
+                    if (size >= 3) break
+                    if (n.id == first.id) continue
+                    if (n.country != first.country) continue
+                    add(n)
+                }
+            }
+            e.setOpenVPNExit(group.joinToString(",") { it.id }, nodeSlotLabel(nodes, first), first.cc)
             if (!connectSafely(e, proto, endpointExtra, psiphon, s)) {
                 EngineBridge.note("[vpn] 引擎拒绝这次连接（状态未就绪），稍后重试")
                 awaitIdle(e)

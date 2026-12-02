@@ -427,10 +427,22 @@ func BuildConfig(o Options) (string, error) {
 			// 路由由 VpnService 管，内核不要碰系统路由表。
 			"auto-route":            false,
 			"auto-detect-interface": false,
-			// 应用的 DNS（UDP:53）必须被内核接住：我们的 SOCKS 桥只支持 TCP
-			// （`udp: false`），UDP:53 直接走节点会**全部失败**，表现就是
-			// 「TCP 能通、但所有域名解析不出来 → 网页打不开」。
-			"dns-hijack": []string{"any:53"},
+			// 应用的 DNS（UDP:53）必须被内核接住：节点是 L4 代理时 UDP:53 直接
+			// 走节点会**全部失败**，表现就是「TCP 能通、但所有域名解析不出来 →
+			// 网页打不开」。
+			//
+			// **只接住下发给应用的那两个地址，不要 any:53**（0.2.99 根因）。
+			//
+			// any:53 会把**内核自己**的上游查询也接进来：内核解析域名用的
+			// nameserver 一旦也是 1.1.1.1/8.8.8.8，它的查询就会被自己的
+			// fake-ip 中间件答成一个 198.19.x.x 的假地址；L3 出口（openvpn）
+			// 再把这个假地址塞进隧道 —— 真机日志里所有域名请求都是
+			// `dial tcp 10.211.1.137:xxxx->198.19.0.10:443: context deadline exceeded`。
+			//
+			// 收窄之后：应用（用 VpnService 下发的 1.1.1.1/8.8.8.8）照旧被接住、
+			// 拿到 fake-ip；内核自己的上游换成了另外两个地址（见 overseasResolverDNS），
+			// 查询进 tun → 走出口 → 拿到真实地址。
+			"dns-hijack": hijackAddrs(),
 		}
 	}
 	// 内核 DNS：
@@ -561,11 +573,41 @@ var cnBootstrapDNS = []string{"223.5.5.5", "119.29.29.29"}
 //  3. 电脑版实测：119.29.29.29 -> 146.75.113.242（死路），
 //     1.1.1.1 -> 151.101.x.x（可用）。所以**只能留境外解析器**。
 //
-// 裸 UDP 53（不用 DoH）：DoH 在这条网络里是 `tls: handshake failure` /
-// `unexpected EOF`（2026-11-28 日志成片出现），而 UDP 53 在电脑版上稳定可用。
+// **地址不能和 dns-hijack 撞**（0.2.99 根因：连上了但所有网页打不开）。
+//
+// 这里原来写的是 1.1.1.1 / 8.8.8.8 —— 也就是 VpnService 下发给应用的那两个
+// 地址，而 `dns-hijack: any:53` 会把**发往它们的所有 UDP:53** 接进内核自己的
+// DNS 服务端。内核自己解析节点/目标域名时用的就是这两个地址，于是它的查询
+// 也被自己的 fake-ip 中间件接住了，拿回一个 198.19.x.x 的假地址：
+//
+//	[DNS] android.apis.google.com --> [198.19.0.10] A from udp://1.1.1.1:53
+//	[TCP] dial 订阅出口 ... error: dial tcp 10.211.1.137:53761->198.19.0.10:443
+//
+// 订阅模式一直没暴露这个问题，是因为它的节点 server 已经是 IP 字面量，
+// 内核根本不需要解析域名；而 L3 出口（openvpn）必须把域名解析成真实 IP
+// 才能往隧道里发，一解析就中招。预热用的是字面 IP（http://1.1.1.1/），
+// 所以日志上「已开始转发」和「全部超时」能同时成立。
+//
+// 修法有两条，必须成对：
+//   · dns-hijack 收窄到「只接应用发往 1.1.1.1/8.8.8.8 的查询」；
+//   · 内核自己的上游换成另外两个境外地址，避开这个劫持。
 var overseasResolverDNS = []string{
-	"1.1.1.1",
-	"8.8.8.8",
+	"8.8.4.4", // Google 备用
+	"9.9.9.9", // Quad9
+}
+
+// hijackDNS 是**下发给应用**的那两个地址，也是 dns-hijack 的唯一目标。
+//
+// 不能写 any:53：那会把内核自己的上游查询也接住（见 overseasResolverDNS）。
+var hijackDNS = []string{"1.1.1.1", "8.8.8.8"}
+
+// hijackAddrs 把 hijackDNS 展开成 dns-hijack 要的 "ip:53" 形式。
+func hijackAddrs() []string {
+	out := make([]string, 0, len(hijackDNS))
+	for _, ip := range hijackDNS {
+		out = append(out, ip+":53")
+	}
+	return out
 }
 
 // mtuOrDefault 归一化 tun MTU。
