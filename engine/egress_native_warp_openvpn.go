@@ -53,26 +53,6 @@ type nativeWARPOpenVPNReady struct {
 	NodeID   string
 }
 
-// udpFirstOrder 返回「udp 传输的排前面、同组内保持原顺序」的下标序列。
-//
-// 为什么需要它见 buildWARPOpenVPNEgress 里的说明：openvpn 走 tcp 传输时是
-// TCP-over-TCP（应用 TCP 套在 openvpn 里，openvpn 又套在一条 TCP 上），
-// 真机实测同一节点 udp 传输 ≈22.5 MB/s、tcp 传输 ≈0.3 MB/s。
-func udpFirstOrder(protos []string) []int {
-	out := make([]int, 0, len(protos))
-	for i, p := range protos {
-		if normalizeOVPNProto(p) != "tcp" {
-			out = append(out, i)
-		}
-	}
-	for i, p := range protos {
-		if normalizeOVPNProto(p) == "tcp" {
-			out = append(out, i)
-		}
-	}
-	return out
-}
-
 // buildWARPOpenVPNEgress 从候选里挑出可用的节点，渲染出口。
 //
 // 0.2.98 起不再按传输协议过滤：桥实现了 SOCKS5 UDP ASSOCIATE
@@ -126,41 +106,6 @@ func (b *warpBackend) buildWARPOpenVPNEgress(
 	}
 	report(fmt.Sprintf("WARP 前置候选：%d 个 tcp + %d 个 udp（桥已支持 UDP ASSOCIATE）",
 		tcpN, udpN))
-
-	// **udp 中继优先**（0.2.103）。
-	//
-	// 真机（xhwarp-log-20261202-195723）同一批节点、同一条 WARP 上游：
-	//
-	//	节点探测（我们的 OpenVPN 客户端 → WARP → 节点）  JP家宽02 实测 ≈22.5 MB/s
-	//	出口（mihomo → SOCKS 桥 → WARP → 节点）          出口实测速度 ≈329 KB/s
-	//
-	// 三次出口连接全是「3 个 tcp + 0 个 udp」，而用户历史上测到 100+ 兆的那次
-	// 是「0 个 tcp + 1 个 udp」。差别在 openvpn 的**传输层**：
-	//
-	//	tcp 传输：应用 TCP 套在 openvpn 里，openvpn 又套在一条 TCP 上
-	//	          （mihomo → SOCKS 桥 → WARP netstack → 节点）。两层 TCP 各自
-	//	          重传、互相等待，吞吐塌到几百 KB/s —— TCP-over-TCP 的经典
-	//	          失效模式，不是节点慢。
-	//	udp 传输：只有应用那一层 TCP，丢包交给 openvpn 自己的可靠性层。
-	//
-	// 桥从 0.2.98 起支持 UDP ASSOCIATE，udp 中继不再是禁区。全 tcp 时保持
-	// 原顺序（没有更好的选择）。
-	if udpN > 0 && tcpN > 0 {
-		protos := make([]string, len(cfgs))
-		for i := range cfgs {
-			protos[i] = cfgs[i].Proto
-		}
-		ordered := udpFirstOrder(protos)
-		sortedCfgs := make([]warp.OpenVPNConfig, len(cfgs))
-		sortedIDs := make([]string, len(cfgs))
-		for i, src := range ordered {
-			sortedCfgs[i] = cfgs[src]
-			sortedIDs[i] = nodeIDs[src]
-		}
-		copy(cfgs, sortedCfgs)
-		copy(nodeIDs, sortedIDs)
-		report("中继顺序已调整：udp 传输优先（tcp 传输要套两层 TCP，实测吞吐只有几十分之一）")
-	}
 
 	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false)
 	if err != nil {
@@ -304,8 +249,31 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 	// 结果是用户只能看到一句「HTTP 502」，我们只能靠猜。
 	subout.SetLogf(func(s string) { report(s) })
 
+	// 把 WARP 账号交给内核，让它自己渲染 wireguard/awg 出站当载体。
+	//
+	// 拿不到账号（未注册 / 没有密钥）就传 nil，BuildConfig 会回落到 SOCKS 桥 ——
+	// 那条路是通的，只是多一跳、吞吐差，不该因为这一项让整次连接失败。
+	var warpBase *subout.WARPBase
+	if eb, ok := warp.CurrentEgressBase(); ok && baseSess.Endpoint != "" {
+		warpBase = &subout.WARPBase{
+			PrivateKey:    eb.PrivateKey,
+			PeerPublicKey: eb.PeerPublicKey,
+			Address4:      eb.Address4,
+			Address6:      eb.Address6,
+			Endpoint:      baseSess.Endpoint,
+			MTU:           1280,
+			Jc:            eb.Jc,
+			Jmin:          eb.Jmin,
+			Jmax:          eb.Jmax,
+			I1:            eb.I1,
+		}
+		report(fmt.Sprintf("WARP 前置改用内核出站（%s，awg jc=%d）：出口不再经本地 SOCKS 桥",
+			baseSess.Endpoint, eb.Jc))
+	} else {
+		report("WARP 前置仍用本地 SOCKS 桥（没有账号参数）")
+	}
 	apiPort, mixedPort, kerr := b.startNativeWARPOpenVPNKernel(
-		ctx, spec, cands, tunFD, "", bridgeAddr, 1280, report)
+		ctx, spec, cands, tunFD, "", bridgeAddr, warpBase, 1280, report)
 	if kerr != nil {
 		// 内核已经起来了但出口没验过：必须收掉。
 		//
@@ -382,7 +350,8 @@ func (b *warpBackend) connectNativeWARPOpenVPN(
 // 让所有节点（含出口）都经 WARP netstack 出去 —— 这正是 WARP 模式的定义。
 func (b *warpBackend) startNativeWARPOpenVPNKernel(
 	ctx context.Context, spec *subout.EgressSpec, cands *nativeEgressCandidates,
-	tunFD int, iface, bridgeAddr string, mtu int, report func(string),
+	tunFD int, iface, bridgeAddr string, warpBase *subout.WARPBase,
+	mtu int, report func(string),
 ) (apiPort, mixedPort int, err error) {
 	apiPort = freeLoopbackPort()
 	mixedPort = freeLoopbackPort()
@@ -450,6 +419,13 @@ func (b *warpBackend) startNativeWARPOpenVPNKernel(
 		// 所以 udp 传输的 OpenVPN 节点也能经这条桥拨出。不声明的话 mihomo
 		// 会拒绝 udp 出站，等于只剩极少数 tcp 节点可用。
 		BridgeUDP: true,
+		// **WARP 前置优先渲染成内核自己的 wireguard 出站**（0.2.104）。
+		//
+		// 这是电脑版的结构：openvpn 出站的 dialer-proxy 直接指向 wireguard 出站，
+		// 中间没有本地 SOCKS 跳。真机实测同一节点两条路径差 68 倍
+		// （本引擎客户端 22.5 MB/s vs 经桥的出口 329 KB/s），差别就在这一跳。
+		// warpBase 为空时 BuildConfig 会回落到 warp-bridge，行为与以前一致。
+		WARPBase:   warpBase,
 		MixedPort:  mixedPort,
 		DNSPort:    dnsPort,
 		APIPort:    apiPort,

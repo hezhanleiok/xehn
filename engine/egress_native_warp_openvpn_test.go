@@ -182,37 +182,3 @@ func TestWARPOpenVPNKernelTunIsDuped(t *testing.T) {
 		t.Fatal("dup 出来的副本在失败路径没有关闭，会泄漏 fd")
 	}
 }
-
-// TestUDPFirstOrder 守「udp 中继优先」这条排序（0.2.103）。
-//
-// 真机（xhwarp-log-20261202-195723）同一批节点、同一条 WARP 上游：
-//
-//	节点探测（我们的 OpenVPN 客户端 → WARP → 节点）  JP家宽02 实测 ≈22.5 MB/s
-//	出口（mihomo → SOCKS 桥 → WARP → 节点）          出口实测速度 ≈329 KB/s
-//
-// 三次出口连接全是「3 个 tcp + 0 个 udp」，而历史上测到 100+ 兆的那次是 udp。
-// openvpn 走 tcp 传输时是 TCP-over-TCP，吞吐塌到几十分之一。
-func TestUDPFirstOrder(t *testing.T) {
-	cases := []struct {
-		name   string
-		in     []string
-		want   []int
-	}{
-		{"全 udp 保持原序", []string{"udp", "udp", "udp"}, []int{0, 1, 2}},
-		{"全 tcp 保持原序", []string{"tcp", "tcp"}, []int{0, 1}},
-		{"混排：udp 提到前面", []string{"tcp", "udp", "tcp", "udp"}, []int{1, 3, 0, 2}},
-		{"tcp-client 算 tcp", []string{"tcp-client", "udp"}, []int{1, 0}},
-		{"空协议算 udp", []string{"tcp", ""}, []int{1, 0}},
-	}
-	for _, c := range cases {
-		got := udpFirstOrder(c.in)
-		if len(got) != len(c.want) {
-			t.Fatalf("%s: 长度 %d，期望 %d", c.name, len(got), len(c.want))
-		}
-		for i := range got {
-			if got[i] != c.want[i] {
-				t.Fatalf("%s: 顺序 %v，期望 %v", c.name, got, c.want)
-			}
-		}
-	}
-}

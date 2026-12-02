@@ -2,7 +2,9 @@ package subout
 
 import (
 	"fmt"
+	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -40,6 +42,9 @@ type Options struct {
 	// 从物理网卡拨出，此时必须给 Interface 绑定物理网卡，否则内核的所有出站
 	// 会被自己的 tun 抓走（自己抓自己，连上就卡死）。
 	BridgeAddr string
+	// WARPBase 非空时，前置渲染成**内核自己的 wireguard 出站**，不再用
+	// BridgeAddr 那条 SOCKS 桥（见 WARPBase 的说明）。两者互斥。
+	WARPBase *WARPBase
 	// BridgeUDP 声明这条桥支持 SOCKS5 UDP ASSOCIATE（0.2.98）。
 	//
 	// 只有「本引擎自己的 netstack 桥」能给 true；订阅模式那条桥连的是
@@ -77,6 +82,97 @@ type Options struct {
 
 // bridgeName 是本地 SOCKS5 桥在配置里的名字。
 const bridgeName = "warp-bridge"
+
+// warpBaseName 是「WARP 前置渲染成内核出站」时那条出站的名字。
+//
+// 与 bridgeName 二选一：有 WARPBase 就用内核出站，没有才用 SOCKS 桥。
+const warpBaseName = "warp-base"
+
+// WARPBase 把 WARP 前置渲染成 mihomo 的原生 wireguard 出站（0.2.104）。
+//
+// 这是电脑版的结构：一个进程里两条出站，`openvpn` 的 `dialer-proxy` 直接指向
+// 这条 `wireguard`，中间没有本地 SOCKS 跳。
+//
+// 手机端以前是 `openvpn` 出站 → 本地 SOCKS5 → 本引擎 netstack，多一跳。
+// 真机（xhwarp-log-20261202-195723）同一节点：本引擎自己的客户端 22.5 MB/s，
+// 经桥的出口 329 KB/s —— 68 倍。桥本身能跑 10 MB/s（PC 实测），所以差的不
+// 是桥的转发能力，而是「openvpn 的 TCP 传输套在桥的 TCP 上」这件事；
+// 把 WARP 搬进内核之后，这一层 TCP 就不存在了。
+type WARPBase struct {
+	PrivateKey    string
+	PeerPublicKey string
+	Address4      string
+	Address6      string
+	// Endpoint 是选好的 WARP 端点，形如 "8.6.112.105:2408"。
+	Endpoint string
+	MTU      int
+	// AmneziaWG 参数；Jc 为 0 时按普通 wireguard 渲染。
+	Jc, Jmin, Jmax int
+	I1             string
+}
+
+// renderWARPBase 把 WARPBase 渲染成 mihomo 的 wireguard 出站。
+//
+// 字段名与电脑版 wgconf.go 的 mihomoPeer 一一对应（那边已经在用同一份内核
+// 跑通了）：ip/ipv6、private-key、peers[].public-key / allowed-ips /
+// persistent-keepalive，awg 走 amnezia-wg-option。
+func renderWARPBase(b *WARPBase) (map[string]any, error) {
+	host, portStr, err := net.SplitHostPort(b.Endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("WARP 端点 %q: %w", b.Endpoint, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return nil, fmt.Errorf("WARP 端点 %q: %w", b.Endpoint, err)
+	}
+	allowed := []string{"0.0.0.0/0"}
+	if strings.TrimSpace(b.Address6) != "" {
+		allowed = append(allowed, "::/0")
+	}
+	peer := map[string]any{
+		"server":               host,
+		"port":                 port,
+		"public-key":           b.PeerPublicKey,
+		"allowed-ips":          allowed,
+		"persistent-keepalive": 25,
+	}
+	p := map[string]any{
+		"name":        warpBaseName,
+		"type":        "wireguard",
+		"private-key": b.PrivateKey,
+		"udp":         true,
+		"peers":       []map[string]any{peer},
+	}
+	if strings.TrimSpace(b.Address4) != "" {
+		p["ip"] = b.Address4
+	}
+	if strings.TrimSpace(b.Address6) != "" {
+		p["ipv6"] = b.Address6
+	}
+	if b.MTU > 0 {
+		p["mtu"] = b.MTU
+	}
+	if b.Jc > 0 {
+		awg := map[string]any{
+			"jc": b.Jc, "jmin": b.Jmin, "jmax": b.Jmax,
+			"s1": 0, "s2": 0,
+			"h1": 1, "h2": 2, "h3": 3, "h4": 4,
+		}
+		if strings.TrimSpace(b.I1) != "" {
+			awg["i1"] = b.I1
+		}
+		p["amnezia-wg-option"] = awg
+	}
+	return p, nil
+}
+
+// baseProxyName 返回出口的 dialer-proxy 该指向谁。
+func baseProxyName(o Options) string {
+	if o.WARPBase != nil {
+		return warpBaseName
+	}
+	return bridgeName
+}
 
 // openvpnEgressName 是原生 openvpn 出站在配置里的名字。
 //
@@ -214,7 +310,7 @@ func BuildConfig(o Options) (string, error) {
 	// 两种模式：
 	//   桥模式（BridgeAddr 非空）：WARP 前置，节点全部 dialer-proxy 到本地 SOCKS；
 	//   直连模式（BridgeAddr 空）：订阅模式，节点直接拨出，必须绑物理网卡。
-	direct := strings.TrimSpace(o.BridgeAddr) == ""
+	direct := strings.TrimSpace(o.BridgeAddr) == "" && o.WARPBase == nil
 	// 直连模式不再要求 Interface：Kotlin 侧已经把自身包名排除出 VPN，
 	// 本进程的出站天然直连（见文件末尾「不写 interface-name」）。
 	_ = o.Interface
@@ -226,7 +322,13 @@ func BuildConfig(o Options) (string, error) {
 
 	proxies := make([]map[string]any, 0, len(o.Proxies)+1)
 	names := make([]string, 0, len(o.Proxies))
-	if !direct {
+	if !direct && o.WARPBase != nil {
+		wb, err := renderWARPBase(o.WARPBase)
+		if err != nil {
+			return "", err
+		}
+		proxies = append(proxies, wb)
+	} else if !direct {
 		proxies = append(proxies, map[string]any{
 			"name":   bridgeName,
 			"type":   "socks5",
@@ -325,7 +427,7 @@ func BuildConfig(o Options) (string, error) {
 				if len(names) > 0 {
 					exit["dialer-proxy"] = baseGroupName
 				} else if !direct {
-					exit["dialer-proxy"] = bridgeName
+					exit["dialer-proxy"] = baseProxyName(o)
 				}
 			}
 			return exit

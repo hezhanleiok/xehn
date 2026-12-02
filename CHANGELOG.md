@@ -5,6 +5,66 @@
 
 ---
 
+## 0.2.104
+
+用户反馈 0.2.103 比之前更差（没有一个能上 1 兆），并指出**电脑版同样是 mihomo 核心、
+WARP 模式 OpenVPN 出口很快**。这一版把电脑版的结构搬过来。
+
+### 一、差在哪：手机端比电脑版多了一跳
+
+```
+电脑版   app → mihomo tun → openvpn 出站 → dialer-proxy → wireguard 出站 → 物理网卡
+手机端   app → mihomo tun → openvpn 出站 → dialer-proxy → 本地 SOCKS5 → 本引擎 netstack → 物理网卡
+                                                          └────────── 多出来的一跳 ──────────┘
+```
+
+真机（xhwarp-log-20261202-195723）同一节点两条路径：
+
+| 路径 | 读数 |
+|---|---|
+| 节点探测（本引擎自己的客户端 → WARP → 节点） | JP家宽02 **≈22.5 MB/s** |
+| 出口（mihomo → SOCKS 桥 → netstack → 节点） | **≈329 KB/s** |
+
+桥本身不慢（PC 实测经桥下载 10462 KB/s）。差的是结构：openvpn 的 **TCP 传输**
+套在桥那条 TCP 上，两层 TCP 互相等，吞吐塌一个数量级。电脑版没有这一跳，所以同样
+的节点在它那里是快的。
+
+### 二、修法：WARP 前置渲染成内核自己的 wireguard 出站
+
+`subout.BuildConfig` 新增 `Options.WARPBase`：给了就渲染一条 `type: wireguard`
+出站（`warp-base`），出口的 `dialer-proxy` 直接指向它，**不再渲染 SOCKS 桥**。
+字段名与电脑版 `wgconf.go` 的 `mihomoPeer` 一一对应（`ip`/`ipv6` / `private-key` /
+`peers[].public-key` / `allowed-ips` / `persistent-keepalive`，awg 走
+`amnezia-wg-option`）——这份内核 v1.19.34 确实支持 `amnezia-wg-option`
+（`adapter/outbound/wireguard.go:86`），所以 awg 参数可以照搬。
+
+引擎侧新增 `warp.CurrentEgressBase()`，把账号（私钥 / 对端公钥 / 地址 / awg 参数）
+交给渲染层；端点是已经扫描验证过的那个。
+
+**回落**：拿不到账号参数时传 nil，BuildConfig 自动回到 SOCKS 桥 —— 那条路是通的，
+只是慢，不该因为这一项让整次连接失败。
+
+### 三、撤掉 0.2.103 的「udp 中继优先」
+
+那条排序是为「TCP-over-TCP 经桥」准备的。换成内核出站之后，openvpn 的 TCP 传输
+直接走 wireguard 隧道，那层嵌套 TCP 不存在了 —— 排序失去理由，只会挑到更差的节点
+（也是 0.2.103 体感更差的原因之一）。已回退到 0.2.99 的候选顺序。
+
+### 验证
+
+```
+go build ./...            通过
+go vet ./...              通过
+go test ./...             全绿
+```
+
+| 测试 | 它证明了什么 |
+|---|---|
+| `TestWARPBaseRendersKernelOutbound` | 渲染出 `type: wireguard` + `warp-base`，出口 `dialer-proxy: warp-base`，**并且内核真的能 Start 这份配置**（字段名写错是解析期失败） |
+| `TestWARPBaseAbsentFallsBackToBridge` | 没有账号参数时回落到 `socks5` + `dialer-proxy: warp-bridge` |
+
+---
+
 ## 0.2.103
 
 现场日志 `xhwarp-log-20261202-195723`（3343 行，WARP + OpenVPN / 赛风）与
