@@ -5,6 +5,85 @@
 
 ---
 
+## 0.2.103
+
+现场日志 `xhwarp-log-20261202-195723`（3343 行，WARP + OpenVPN / 赛风）与
+`xhwarp-log-20261202-193728`（62 行，WARP-in-WARP）。用户报：出口速度从
+100–200 Mbps 掉到几兆甚至 1 兆以下；wwarp 能连但很慢、中间一直报错。
+
+### 一、出口慢：TCP-over-TCP，不是 WARP 也不是 MTU
+
+先把「是不是我的改动把 WARP 搞慢了」这件事测掉 —— 在 PC 上用**同一份引擎代码**
+跑一条 WARP 上游并下载：
+
+```
+awg 已连接：出口 104.28.213.204 (CN)，本地 SOCKS 127.0.0.1:64868
+https://speed.cloudflare.com/__down?bytes=20000000 → 20000000 字节，1.87s，10462 KB/s (85.7 Mbps)
+```
+
+WARP 那条链路没变慢。再看手机日志里**同一节点**的两条路径：
+
+| 路径 | 读数 |
+|---|---|
+| 节点探测（我们的 OpenVPN 客户端 → WARP → 节点） | JP家宽02 实测 **≈22.5 MB/s** |
+| 出口（mihomo → SOCKS 桥 → WARP → 节点） | 出口实测速度 **≈329 KB/s** |
+
+同一节点、同一条 WARP 上游，差 **68 倍**。差别在 openvpn 的**传输层**：
+
+```
+[tunnel] WARP 前置候选：3 个 tcp + 0 个 udp（桥已支持 UDP ASSOCIATE）   ← 三次连接都是这样
+[tunnel] WARP 前置候选：0 个 tcp + 1 个 udp（桥已支持 UDP ASSOCIATE）   ← 0.2.98 那次（用户测到 100+ 兆）
+```
+
+- **tcp 传输**：应用 TCP 套在 openvpn 里，openvpn 又套在一条 TCP 上
+  （mihomo → SOCKS 桥 → WARP netstack → 节点）。两层 TCP 各自重传、互相等待，
+  吞吐塌到几百 KB/s。这是 TCP-over-TCP 的经典失效模式，不是节点慢。
+- **udp 传输**：只有应用那一层 TCP，丢包交给 openvpn 自己的可靠性层。
+
+桥从 0.2.98 起支持 UDP ASSOCIATE，udp 中继不再是禁区。修法：**候选排序把
+udp 提到前面**（同国范围内，不越过用户的地区选择），并记一行
+`中继顺序已调整：udp 传输优先`。
+
+> 顺带纠正一个口径：VPN Gate 的「自报速度」（日志里的 `自报 863577 KB/s`）
+> 是节点自己编的，不能当基准。要比就比我们自己的实测。
+
+### 二、wwarp 很慢、中间一直报错：验证预算对嵌套太紧
+
+```
+[tunnel] 8.6.112.168:2408 数据面不通（…https://1.0.0.1/cdn-cgi/trace: context deadline exceeded），换下一个
+… 连续 14 个端点都是这句，第 15 个才通过
+```
+
+MTU 已经是对的（接口 1200、引擎内层 1200）。问题是 fd 模式出口验证的**单端点
+上限 2.5 秒**：嵌套要多走一跳，RTT 是单层的两倍，2.5 秒里常常连 TLS 都握不完。
+现在嵌套（`outer != nil`）放宽到 5 秒。
+
+### 三、顺带修掉一个把我自己都骗了的日志 bug
+
+wwarp 日志里同一张网卡打了两行：
+
+```
+[vpn] 系统 VPN 已启用（tun fd=194, MTU=1200）   ← 真正 establish 时打的
+[vpn] 系统 VPN 已启用（tun fd=194, MTU=1280）   ← 建完之后又算了一遍
+```
+
+MTU 在两处各算一遍，0.2.101 只改了前者。排查时我一度以为「建了两次 tun、
+后一次把前一次覆盖了」，白绕一圈。现在抽成 `tunMtuFor(...)` 唯一入口。
+
+### 验证
+
+```
+go build ./...            通过
+go vet ./...              通过
+go test ./...             全绿
+XEHN_LIVE_WWARP=1 go test ./warp/ -run TestLiveWWarpNetstack   实网通过（11.56s）
+PC 端 WARP 吞吐实测        10462 KB/s（85.7 Mbps）
+```
+
+新增护栏：`TestUDPFirstOrder`（5 种排布，含 `tcp-client` 与空协议）。
+
+---
+
 ## 0.2.102
 
 0.2.101 把 wwarp 的内层 MTU 定在 1220（1280-60）。收尾复核时把封装账重算了一遍，

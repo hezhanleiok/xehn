@@ -787,12 +787,7 @@ class WarpVpnService : VpnService() {
                 EngineBridge.note("[vpn] 本地代理已开启：$socks（局域网共享入口）")
             }
             EngineBridge.note(
-                "[vpn] 系统 VPN 已启用（tun fd=$fd, MTU=" +
-                    when {
-                        psiphon -> PSIPHON_TUN_MTU
-                        proto.startsWith("masque") -> masqueTunMtu(s)
-                        else -> s.mtu
-                    } + "）"
+                "[vpn] 系统 VPN 已启用（tun fd=$fd, MTU=${tunMtuFor(proto, psiphon, s)}）"
             )
             EngineBridge.refresh(e)
         }
@@ -1803,6 +1798,38 @@ class WarpVpnService : VpnService() {
         establishTun(s, false, proto, forMihomo = true)
 
     /**
+     * 系统 tun 该用多大 MTU —— **唯一入口**（0.2.103）。
+     *
+     * 抽出来是因为以前有两处各算一遍：`establishTun` 里算一次真的用，
+     * 建完之后打日志时又算一次。0.2.101 给 wwarp 加了分支，只改了前者，
+     * 于是日志里同一张网卡先打 `MTU=1200` 再打 `MTU=1280` —— 排查时
+     * 一眼看去像「建了两次 tun、后一次把前一次覆盖了」，白白绕了一圈。
+     */
+    private fun tunMtuFor(
+        proto: String,
+        psiphon: Boolean,
+        s: AppSettings,
+        forMihomo: Boolean = false,
+    ): Int = when {
+        psiphon -> PSIPHON_TUN_MTU
+        forMihomo -> SUB_TUN_MTU
+        // MASQUE 的 tun MTU 必须比普通模式小：每个 IP 包会封装成一个 CONNECT-IP
+        // DATAGRAM（+ contextID + QUIC + UDP + IP 头），1280 的内层包在外层 v6
+        // 路径上直接超限被丢 —— 见 engine/warp/masque.go 的 masqueMaxTunMTU。
+        proto.startsWith("masque") -> masqueTunMtu(s)
+        // 订阅模式：tun MTU 必须与内核配置里的 tun.mtu 一致。
+        // subout.BuildConfig 对订阅模式固定写 1280（出站链路的封装余量按 1280
+        // 算），用户改「MTU」设置只影响普通 WARP 模式。两边不一致时内核按自己
+        // 的 MTU 切包、而接口按另一个值收 —— 超过那个值的包整包丢弃，
+        // 表现为「大请求（下载/上传）失败、小请求正常」。
+        s.isSubscription -> SUB_TUN_MTU
+        // WARP-in-WARP：内层还要再套一层，接口 MTU 必须减掉嵌套开销。
+        // 不减的话握手能过（包小）、数据全丢（包满）—— 见 WWARP_NESTED_OVERHEAD。
+        proto == "wwarp" -> (s.mtu - WWARP_NESTED_OVERHEAD).coerceAtLeast(576)
+        else -> s.mtu
+    }
+
+    /**
      * 建立系统 VPN 并返回 fd。
      *
      * [forMihomo] 为 true 时按「mihomo 原生出站的 tun 入站」建：MTU 与地址都取
@@ -1819,24 +1846,7 @@ class WarpVpnService : VpnService() {
         proto: String,
         forMihomo: Boolean = false,
     ): Int {
-        // MASQUE 的 tun MTU 必须比普通模式小：每个 IP 包会封装成一个 CONNECT-IP
-        // DATAGRAM（+ contextID + QUIC + UDP + IP 头），1280 的内层包在外层 v6
-        // 路径上直接超限被丢 —— 见 engine/warp/masque.go 的 masqueMaxTunMTU。
-        val mtu = when {
-            psiphon -> PSIPHON_TUN_MTU
-            forMihomo -> SUB_TUN_MTU
-            proto.startsWith("masque") -> masqueTunMtu(s)
-            // 订阅模式：tun MTU 必须与内核配置里的 tun.mtu 一致。
-            // subout.BuildConfig 对订阅模式固定写 1280（出站链路的封装余量按 1280
-            // 算），用户改「MTU」设置只影响普通 WARP 模式。两边不一致时内核按自己
-            // 的 MTU 切包、而接口按另一个值收 —— 超过那个值的包整包丢弃，
-            // 表现为「大请求（下载/上传）失败、小请求正常」。
-            s.isSubscription -> SUB_TUN_MTU
-            // WARP-in-WARP：内层还要再套一层，接口 MTU 必须减掉嵌套开销。
-            // 不减的话握手能过（包小）、数据全丢（包满）—— 见 WWARP_NESTED_OVERHEAD。
-            proto == "wwarp" -> (s.mtu - WWARP_NESTED_OVERHEAD).coerceAtLeast(576)
-            else -> s.mtu
-        }
+        val mtu = tunMtuFor(proto, psiphon, s, forMihomo)
 
         // 候选地址（2026-11-11 用户日志：masque / masque-x2 反复
         // `establish 异常: Cannot set address`，而 wg / awg 同一时刻正常）。

@@ -107,9 +107,18 @@ func lastSystemProbeErr() string {
 // 这里**不再试 DNS 档**：节点拦 DNS 不代表数据面死，但等 DNS 超时会把每个死端点
 // 拖到 8-10 秒 —— 真机日志里 awg 的 30s 预算只来得及试 3 个端点，只能一路回退
 // 到 masque（再注册 + 15s），这就是「更新节点要一分多钟」的直接原因。
+//
+// **嵌套隧道（wwarp）放宽到 5s**（0.2.103）：内层要多走一跳，RTT 是单层的两倍，
+// 2.5s 里常常连 TLS 都握不完。真机（xhwarp-log-20261202-193728）内层连续 14 个
+// 端点都是 `context deadline exceeded`、第 15 个才通过 —— 用户看到的就是
+// 「连得很慢，中间一直在报错」。
 func fetchExitViaSystem(ctx context.Context, timeout time.Duration) (string, bool) {
-	if timeout <= 0 || timeout > 2500*time.Millisecond {
-		timeout = 2500 * time.Millisecond
+	limit := 2500 * time.Millisecond
+	if outer != nil {
+		limit = 5 * time.Second
+	}
+	if timeout <= 0 || timeout > limit {
+		timeout = limit
 	}
 	deadline := time.Now().Add(timeout)
 	first := timeout / 2
