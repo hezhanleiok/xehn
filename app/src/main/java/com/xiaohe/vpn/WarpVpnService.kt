@@ -484,6 +484,21 @@ class WarpVpnService : VpnService() {
             ACTION_CONNECT -> {
                 startForegroundSafely(getString(R.string.notif_connecting))
                 startWatchdog()
+                // **复位「正在收尾」标记**（0.2.100）。
+                //
+                // shuttingDown 是一次性的：shutdown() 里置 true，之后**再也不会清**。
+                // 正常路径下服务会被 stopSelf() 销毁、下次是全新实例，所以看不出问题。
+                // 但 stopSelf() 不保证立刻销毁：如果紧接着又来一条
+                // startForegroundService（用户点完断开马上又点连接，或者系统把服务
+                // 重新拉起），Android 会**复用同一个实例** —— 此时 shuttingDown 仍是
+                // true，用户之后点断开时 shutdown() 在第一行就 return，
+                // 表现就是「点断开完全没反应」，连点几次之后只能杀进程。
+                // 真机反馈（2026-12-02）：「点击连接进行断开，没有任何反应，
+                // 多次点击之后软件就闪退，像卡死了一样」。
+                if (shuttingDown) {
+                    shuttingDown = false
+                    EngineBridge.note("[vpn] 上一次收尾未完成，已复位（本次重新连接）")
+                }
                 // 连点两次会进来两条 ACTION_CONNECT：先让上一轮失效，否则两个
                 // prepareAccounts/connect 协程会同时跑，抢同一个 tun / 状态机。
                 invalidateConnect()
@@ -502,6 +517,9 @@ class WarpVpnService : VpnService() {
             ACTION_SWITCH_PROTO -> {
                 // 热切换：服务不退出、通知不重建，只换引擎里那条隧道。
                 startForegroundSafely(getString(R.string.notif_connecting))
+                // 与 ACTION_CONNECT 同一件事：收尾标记必须复位，否则下一次
+                // 「点断开」会被 shutdown() 的第一行吃掉（见那边的说明）。
+                shuttingDown = false
                 switchProto(intent)
                 return START_NOT_STICKY
             }

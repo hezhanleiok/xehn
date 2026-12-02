@@ -465,7 +465,19 @@ object EngineBridge {
     fun refreshVPNGateNodes(context: Context): String = try {
         // 订阅模式下经订阅节点抓（不建 WARP）。
         val subMode = runCatching { SettingsStore.load(context).isSubscription }.getOrDefault(false)
-        engineOrCreate(context).refreshVPNGateNodes(subMode)
+        val msg = engineOrCreate(context).refreshVPNGateNodes(subMode)
+        // 刷新成功 = 上一轮的延迟/速度结论全部作废（0.2.100）。
+        //
+        // 这些记录按**节点 id** 存盘，而刷新出来的往往还是同一批节点（id 由
+        // ip:port 组成），不清的话旧的延迟/速度会被原样贴回列表 —— 用户看到的
+        // 是「刷新了，但每个国家还是上一轮的延迟」，排序也仍按旧数据。
+        // 真机反馈（2026-12-02）：两种模式、两种出口都复现。
+        if (msg.startsWith("已刷新")) {
+            val probes = runCatching { NodeProbeStore.clear(context, subMode) }.getOrDefault(0)
+            val speeds = runCatching { NodeSpeedStore.clear(context) }.getOrDefault(0)
+            note("[ui] 列表已更新：清空上一轮延迟 $probes 条、速度 $speeds 条（排序回到默认）")
+        }
+        msg
     } catch (t: Throwable) {
         "刷新失败：${t.message}"
     }
@@ -546,6 +558,18 @@ object EngineBridge {
     }
 
     /** 订阅模式可手选的节点列表（JSON 数组 [{"name":..,"subName":..,"bps":..}]）。 */
+    /**
+     * 订阅源变了（删除 / 编辑）：让引擎丢掉已解析的节点与延迟表（0.2.100）。
+     *
+     * 节点列表（[subNodeList]）读的是引擎里那份「最近一次 prepare 的产物」，
+     * 只改设置它不知道 —— 被删掉的订阅的节点会继续显示、还能被选中。
+     * 磁盘上的节点缓存不用动：它按订阅 URL 串的 sha1 存，源变了 key 就变了。
+     */
+    fun clearSubNodes(context: Context) {
+        runCatching { engineOrCreate(context).clearSubNodes() }
+            .onFailure { note("[ui] 清空订阅节点失败：${it.message}") }
+    }
+
     fun subNodeList(context: Context): String = runCatching {
         engineOrCreate(context).subNodeList()
     }.getOrDefault("[]")

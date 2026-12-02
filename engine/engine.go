@@ -821,6 +821,18 @@ func (e *Engine) RefreshVPNGateNodes(subMode bool) string {
 	return fmt.Sprintf("已刷新 %d 个节点", n)
 }
 
+// ClearSubNodes 丢掉已解析的订阅节点（删除 / 编辑订阅后由界面调用）。
+//
+// 见 warpBackend.ClearSubNodes 的说明：节点列表直接读引擎里那份 prepared，
+// 改了订阅源不通知引擎的话，被删掉的那条订阅的节点还会留在列表里。
+func (e *Engine) ClearSubNodes() {
+	if wb := e.warpBackendOf(); wb != nil {
+		if n := wb.ClearSubNodes(); n > 0 {
+			e.sess.logf("[subout] 订阅源已变更：清空已解析的 %d 个节点与其延迟记录", n)
+		}
+	}
+}
+
 // SetSocksListen 设置本地 SOCKS5 监听地址，形如 "127.0.0.1:1080"；"" 表示不开。
 //
 // 两种模式都要用：仅代理模式它是唯一入口；VPN 模式它是「本地代理 / 局域网共享」
@@ -1083,7 +1095,7 @@ func (e *Engine) MarkSubExitConnected(country string) {
 	e.refreshSubExitInfo()
 }
 
-// fetchExitMeta 只补出口的运营商 / 线路类型 / 边缘节点，不改 IP。
+// fetchExitMeta 补出口信息：运营商 / 线路类型 / 边缘节点，以及**缺失的 IP**。
 // proxyPort 为 0 时走系统栈（fd 模式下系统栈就是当前隧道）。
 //
 // 普通连接（WARP / Psiphon / OpenVPN）的自己已经有 ExitIP，但没人查过机房还是
@@ -1094,7 +1106,33 @@ func (e *Engine) fetchExitMeta(proxyPort int) {
 		e.sess.logf("[engine] 出口附加信息查询失败（不影响连接）：%v", err)
 		return
 	}
+	e.applyExitMeta(info)
+}
+
+// applyExitMeta 把一次出口查询的结果写进快照。
+//
+// **IP 也要补**（0.2.100）。WARP 模式 + 原生 OpenVPN 出口的 IP 是**异步**查的
+// （markNativeEgressReady 里另起 goroutine 经 mixed-port 查），连接返回那一刻
+// 还没有值，Engine.Connect 写进去的是空串。而这里以前只补 org/kind/colo，
+// 于是首页那行永远停在「获取中…」—— 即使运营商、机房、边缘节点都已经显示出来。
+//
+// 真机（xhwarp-log-20261202-161229）：
+//
+//	[engine] 已连接，出口  (JP)                        ← IP 是空的
+//	[engine] 出口信息：Open Computer Network · … · KIX  ← 元信息已经有了
+//
+// 界面判据是 `exitInfoState == "pending" || ip.isBlank()`，两条都命中，
+// 所以用户看到的是「出口 🇯🇵 获取中… 日本 JP」永远不消失。
+//
+// 只补**空**的：WARP-only 连接的 IP 以隧道自己的 /meta 探测为准，不能被覆盖。
+func (e *Engine) applyExitMeta(info subout.EgressInfo) {
 	if e.sess.snapshot().State != StateConnected {
+		return
+	}
+	if e.sess.snapshot().ExitIP == "" && info.IP != "" {
+		e.sess.setExitInfo(info.IP, info.Country, info.Org, info.Kind, info.Colo, "ok")
+		e.sess.logf("[engine] 出口 IP 已补全：%s (%s) · %s · %s",
+			info.IP, info.Country, info.Org, info.Kind)
 		return
 	}
 	e.sess.setExitMeta(info.Org, info.Kind, info.Colo)

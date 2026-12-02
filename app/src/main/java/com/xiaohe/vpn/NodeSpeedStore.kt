@@ -96,6 +96,35 @@ object NodeProbeStore {
         return out
     }
 
+    /**
+     * 清空**当前链路**的探测记录，返回清掉多少条（0.2.100）。
+     *
+     * 什么时候调：刷新节点列表成功之后。
+     *
+     * 为什么必须清：这些记录是**按节点 id** 存盘的，而刷新出来的还是同一批
+     * 节点（id 由 ip:port 组成，VPN Gate 的节点集合变化很慢）。于是刷新之后
+     * 旧的延迟/速度又被贴回列表上 —— 用户看到的是「刷新了，但每个国家还是
+     * 上一轮的延迟和速度」，排序也仍然按旧数据。
+     *
+     * 用户的预期是「刷新 = 重新来过」：延迟要清、排序回到默认。
+     * 真机反馈（2026-12-02）：两种模式、两种出口都复现。
+     */
+    fun clear(ctx: Context, subMode: Boolean): Int {
+        val prefix = if (subMode) "sub|" else "warp|"
+        val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        val ed = prefs.edit()
+        var n = 0
+        for (k in prefs.all.keys) {
+            // 老记录没有链路前缀，按 WARP 处理（与 snapshot 同一套规则）。
+            val key = if (k.startsWith("sub|") || k.startsWith("warp|")) k else "warp|$k"
+            if (!key.startsWith(prefix)) continue
+            ed.remove(k)
+            n++
+        }
+        if (n > 0) ed.apply()
+        return n
+    }
+
     /** 记一批探测结果（引擎返回什么就记什么）。 */
     fun rememberAll(ctx: Context, subMode: Boolean, results: List<Pair<String, Probe>>) {
         if (results.isEmpty()) return
@@ -209,6 +238,20 @@ object NodeSpeedStore {
         }
         ed.putString(id, "$bps|$now")
         ed.apply()
+    }
+
+    /**
+     * 清空「上一次连上它时的出口速度」记忆，返回清掉多少条（0.2.100）。
+     *
+     * 与 NodeProbeStore.clear 同时调用（刷新节点列表之后）：这份记忆参与
+     * **排序**（快/慢分档），不清的话刷新完仍然按旧速度排序，与「刷新 = 重新
+     * 来过」的预期相反。
+     */
+    fun clear(ctx: Context): Int {
+        val prefs = ctx.getSharedPreferences(FILE, Context.MODE_PRIVATE)
+        val n = prefs.all.size
+        if (n > 0) prefs.edit().clear().apply()
+        return n
     }
 
     /** 「≈1.2 MB/s」/「≈14 KB/s」，给日志用。 */

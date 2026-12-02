@@ -3103,6 +3103,29 @@ func (b *warpBackend) prepareSubNodes(
 	return nodes, summary, nil
 }
 
+// ClearSubNodes 丢掉已解析的订阅节点与它们的延迟结果（0.2.100）。
+//
+// 什么时候调：删除 / 编辑订阅之后。
+//
+// 为什么必须有：subPrepared 是「最近一次 prepareSubNodes 的产物」，而界面的
+// 节点列表直接读它（subNodeList）。删掉一条订阅只是改了设置里的 URL 列表，
+// 没有任何东西通知引擎 —— 于是节点列表里那些节点**照旧显示**，点进去还能选，
+// 选了之后连接才发现配置已经没了。真机反馈（2026-12-02）：「删除订阅，但节点
+// 并没有被同步删除」。
+//
+// 这里只清内存里的解析结果（subPrepared / subPreparedKey）和延迟表；
+// **不动磁盘上的节点缓存** —— 那是按「订阅 URL 串的 sha1」存的，源变了 key 就
+// 变了，天然不会命中旧数据；留着它反而能在重新添加同一份订阅时秒开。
+func (b *warpBackend) ClearSubNodes() int {
+	b.mu.Lock()
+	n := len(b.subPrepared)
+	b.subPrepared = nil
+	b.subPreparedKey = ""
+	b.subDelays = nil
+	b.mu.Unlock()
+	return n
+}
+
 // subNodeListJSON 把最近一次 prepareSubNodes 的节点列表编码给界面：
 // 按订阅分组显示需要 subId/subName/subGroup，延迟/速度来自测速缓存。
 func (b *warpBackend) subNodeListJSON() string {

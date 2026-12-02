@@ -425,6 +425,12 @@ fun ModeScreen(
                                             subActive = nextActive.firstOrNull() ?: "",
                                         )
                                     )
+                                    // 必须通知引擎（0.2.100）：节点列表读的是引擎里
+                                    // 那份「已解析节点」，只改设置它不知道 —— 被删掉
+                                    // 的订阅的节点会继续留在列表里，还能被选中，
+                                    // 直到下一次 prepareSubNodes 才发现配置没了。
+                                    EngineBridge.clearSubNodes(ctx)
+                                    reloadNodes()
                                     EngineBridge.note("[ui] 已删除订阅「${src.name}」")
                                 },
                             )

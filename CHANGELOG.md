@@ -5,6 +5,111 @@
 
 ---
 
+## 0.2.100
+
+现场日志 `xhwarp-log-20261202-161229`（2825 行，WARP + OpenVPN）与
+`xhwarp-log-20261202-165201`（4758 行，订阅模式）。用户一次报了六个问题。
+这一轮修掉三个能定位到根因的，另外三个的结论写在最后 —— 其中两个**没有日志**
+（wwarp 那次尝试不在任何一份日志里），不猜。
+
+### 1. 出口 IP 一直「获取中…」（已修 + 有测试）
+
+首页显示「出口 🇯🇵 获取中… 日本 JP」，而速度已经跑到 100 多兆。日志：
+
+```
+[engine] 已连接，出口  (JP)                        ← IP 是空的
+[engine] 出口信息：Open Computer Network · … · KIX  ← 元信息已经有了
+```
+
+WARP 模式 + 原生 OpenVPN 出口的 IP 是**异步**查的（`markNativeEgressReady`
+里另起 goroutine 经 mixed-port 查），连接返回那一刻还没有值；而随后的
+`fetchExitMeta` **只补 org/kind/colo，从来不补 IP**。界面判据是
+`exitInfoState == "pending" || ip.isBlank()`，两条都命中 → 永远转圈。
+
+修法：`fetchExitMeta` 拆出 `applyExitMeta`，**IP 为空时一并补上**；
+已有 IP（WARP-only 的 /meta 探测结果）不覆盖。
+
+### 2. 刷新节点列表后，上一轮的延迟/速度还在（已修）
+
+`NodeProbeStore` / `NodeSpeedStore` 是**按节点 id 存盘**的，而刷新出来的往往
+还是同一批节点（id 由 `ip:port` 组成），于是旧数据被原样贴回列表 ——
+「刷新了，但每个国家还是上一轮的延迟」，排序也仍按旧数据。
+
+修法：刷新成功（`已刷新 N 个节点`）后清空**当前链路**的探测记录与速度记忆，
+并打一行 `[ui] 列表已更新：清空上一轮延迟 N 条、速度 M 条（排序回到默认）`，
+下次日志能直接看到清了多少。
+
+### 3. 删除订阅后节点还在（已修 + 有测试）
+
+节点列表读的是引擎里那份「最近一次 `prepareSubNodes` 的产物」（`subPrepared`），
+而删订阅只改了设置里的 URL 列表 —— 没有任何东西通知引擎，于是旧节点一直留着，
+还能被选中，直到下一次 prepare 才发现配置没了。
+
+修法：新增 `Engine.ClearSubNodes()`（清 `subPrepared` / `subPreparedKey` /
+`subDelays`，**不动磁盘缓存** —— 它按订阅 URL 串的 sha1 存，源变了 key 就变了），
+删除订阅后立刻调用并重载列表。
+
+### 4. 点断开没反应、连点几次就闪退（机制已定位，已修）
+
+`shuttingDown` 是一次性标记：`shutdown()` 里置 true，**全工程没有任何地方复位**。
+
+正常路径下服务被 `stopSelf()` 销毁、下次是全新实例，所以看不出问题。但
+`stopSelf()` 不保证立刻销毁 —— 如果紧接着又来一条 `startForegroundService`
+（点完断开马上又点连接、或系统把服务重新拉起），Android 会**复用同一个实例**，
+此时 `shuttingDown` 仍是 true：用户之后点断开，`shutdown()` 在第一行就 `return`，
+表现就是「点断开完全没反应」，连点几次只能杀进程。
+
+修法：`ACTION_CONNECT` / `ACTION_SWITCH_PROTO` 进来时复位该标记，并记一行
+`[vpn] 上一次收尾未完成，已复位（本次重新连接）`。
+
+### 5. WARP-in-WARP 连不上 —— **没有日志，本轮不猜**
+
+两份日志里 `协议=` 只有 `awg`，`wwarp` 出现 0 次 —— 用户说的那次尝试没有落在
+任何一份日志里。代码层面检查过：`dialOuter` 建外层时已经把全局 `tunFD` 临时
+置 0（否则外层会去抢系统 tun、拿不到 netstack，内层的 `tunnelBind` 就没有落脚点），
+`outer` 全局在 `Session.Close` 与 `Apply` 里都会清 —— 这两处都是对的。
+
+**需要一份 wwarp 的尝试日志**（连一次、失败后导出）才能定位。
+
+### 6. 订阅模式出口慢 —— 量到了，慢在**前置**，不在出口
+
+同一份日志里两条链路的探测数据：
+
+| 链路 | OpenVPN 握手 | 探测到的速度 |
+|---|---|---|
+| WARP 模式（log A） | 1.4 – 3.4 s | 1 – 15 MB/s |
+| 订阅模式（log B） | 3.6 – 10.8 s | 200 – 600 KB/s |
+
+握手时间是纯 RTT 量级，差 3–10 倍；吞吐差一个数量级。出口（赛风 / OpenVPN）
+在两条链路里是同一个东西，所以瓶颈在前置那一跳：订阅模式的前置是一个
+CDN 上的 vless/ws 节点，WARP 模式的前置是直连 Cloudflare 的 AWG（~200ms）。
+赛风与 OpenVPN 的单流吞吐 ≈ 窗口/RTT，前置 RTT 涨 5 倍、吞吐就掉 5 倍。
+
+这一轮**没有改**这条链路的参数 —— 在没量出「前置本身能跑多少」之前动它，
+等于把 PC 上验证过的那套参数改成手机端的猜测。
+
+### 验证
+
+```
+go build ./...            通过
+go vet ./...              通过
+go test ./...             全绿
+```
+
+新增护栏（都能证伪）：
+
+- `TestApplyExitMetaFillsMissingIP` —— IP 为空时必须补上，否则界面永远「获取中」；
+- `TestApplyExitMetaKeepsExistingIP` —— 已有 IP（WARP-only 的 /meta 结果）不许被覆盖；
+- `TestApplyExitMetaIgnoresWhenNotConnected` —— 未连接时不写；
+- `TestClearSubNodesDropsPrepared` —— 清空后 `subNodeListJSON()` 必须是空数组；
+- `TestClearSubNodesOnEmptyIsHarmless` —— 空列表上幂等。
+
+Kotlin 侧没有测试框架（`app/src/test` 不存在），所以第 2、4 条靠编译 + 日志验证：
+下次日志里应出现 `[ui] 列表已更新：清空上一轮延迟 N 条…`，
+以及（如果触发过）`[vpn] 上一次收尾未完成，已复位`。
+
+---
+
 ## 0.2.99
 
 现场日志 `xhwarp-log-20261202-123307`（4640 行，WARP 模式 + OpenVPN 出口）。
