@@ -19,11 +19,13 @@ package warp
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 )
 
 // socksUDPAssociate 是 RFC 1928 的 CMD 值。
@@ -247,3 +249,163 @@ func socksReplyAddr(c net.Conn, addr *net.UDPAddr) error {
 	_, err := c.Write(append(out, pb[:]...))
 	return err
 }
+
+// dialUDPViaSOCKS5 通过支持 UDP ASSOCIATE 的本地 SOCKS5（mihomo socks-port / mixed-port）
+// 建立针对目标地址 targetAddr 的单目标 UDP 连接，供订阅模式下探测 UDP 传输的 OpenVPN 节点使用。
+func dialUDPViaSOCKS5(ctx context.Context, socksAddr, targetAddr string, timeout time.Duration) (net.Conn, error) {
+	if timeout <= 0 {
+		timeout = 15 * time.Second
+	}
+	dctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var d net.Dialer
+	ctrl, err := d.DialContext(dctx, "tcp", socksAddr)
+	if err != nil {
+		return nil, err
+	}
+	closeCtrl := true
+	defer func() {
+		if closeCtrl {
+			_ = ctrl.Close()
+		}
+	}()
+	_ = ctrl.SetDeadline(time.Now().Add(timeout))
+
+	if _, err := ctrl.Write([]byte{socksVersion, 1, socksNoAuth}); err != nil {
+		return nil, err
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(ctrl, greet[:]); err != nil {
+		return nil, err
+	}
+	if greet[0] != socksVersion || greet[1] != socksNoAuth {
+		return nil, fmt.Errorf("SOCKS5 认证协商失败: %v", greet)
+	}
+
+	req := []byte{socksVersion, socksUDPAssociate, 0, socksIPv4, 0, 0, 0, 0, 0, 0}
+	if _, err := ctrl.Write(req); err != nil {
+		return nil, err
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(ctrl, hdr[:]); err != nil {
+		return nil, err
+	}
+	if hdr[1] != socksOK {
+		return nil, fmt.Errorf("订阅前置节点未开启 UDP 转发（SOCKS5 UDP ASSOCIATE rep=%d）", hdr[1])
+	}
+
+	var bndHost string
+	switch hdr[3] {
+	case socksIPv4:
+		var b [4]byte
+		if _, err := io.ReadFull(ctrl, b[:]); err != nil {
+			return nil, err
+		}
+		bndHost = net.IP(b[:]).String()
+	case socksIPv6:
+		var b [16]byte
+		if _, err := io.ReadFull(ctrl, b[:]); err != nil {
+			return nil, err
+		}
+		bndHost = net.IP(b[:]).String()
+	case socksDomain:
+		var lb [1]byte
+		if _, err := io.ReadFull(ctrl, lb[:]); err != nil {
+			return nil, err
+		}
+		db := make([]byte, lb[0])
+		if _, err := io.ReadFull(ctrl, db); err != nil {
+			return nil, err
+		}
+		bndHost = string(db)
+	default:
+		return nil, fmt.Errorf("SOCKS5 UDP ASSOCIATE 未知地址类型: %d", hdr[3])
+	}
+	var portBuf [2]byte
+	if _, err := io.ReadFull(ctrl, portBuf[:]); err != nil {
+		return nil, err
+	}
+	bndPort := int(binary.BigEndian.Uint16(portBuf[:]))
+	if ip := net.ParseIP(bndHost); ip == nil || ip.IsUnspecified() {
+		if sh, _, serr := net.SplitHostPort(socksAddr); serr == nil && sh != "" {
+			bndHost = sh
+		} else {
+			bndHost = "127.0.0.1"
+		}
+	}
+	relayAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(bndHost, fmt.Sprint(bndPort)))
+	if err != nil {
+		return nil, err
+	}
+	udpConn, err := net.DialUDP("udp", nil, relayAddr)
+	if err != nil {
+		return nil, err
+	}
+	_ = ctrl.SetDeadline(time.Time{})
+
+	// 保活 TCP 控制连接：按 RFC 1928，控制连接读到 EOF 时关停 UDP。
+	go func() {
+		_, _ = io.Copy(io.Discard, ctrl)
+		_ = udpConn.Close()
+	}()
+	closeCtrl = false
+	return &socks5UDPClientConn{ctrl: ctrl, udp: udpConn, target: targetAddr}, nil
+}
+
+type socks5UDPClientConn struct {
+	ctrl   net.Conn
+	udp    *net.UDPConn
+	target string
+	once   sync.Once
+}
+
+func (c *socks5UDPClientConn) Read(p []byte) (int, error) {
+	buf := make([]byte, 64<<10)
+	for {
+		n, err := c.udp.Read(buf)
+		if err != nil {
+			return 0, err
+		}
+		_, payload, perr := parseSocksUDPDatagram(buf[:n])
+		if perr != nil {
+			continue
+		}
+		if len(payload) > len(p) {
+			return 0, errors.New("udp payload exceeds buffer")
+		}
+		copy(p, payload)
+		return len(payload), nil
+	}
+}
+
+func (c *socks5UDPClientConn) Write(p []byte) (int, error) {
+	pkt := buildSocksUDPDatagram(c.target, p)
+	if pkt == nil {
+		return 0, fmt.Errorf("无效的目标地址: %q", c.target)
+	}
+	if _, err := c.udp.Write(pkt); err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+func (c *socks5UDPClientConn) Close() error {
+	var err error
+	c.once.Do(func() {
+		uerr := c.udp.Close()
+		cerr := c.ctrl.Close()
+		if uerr != nil {
+			err = uerr
+		} else {
+			err = cerr
+		}
+	})
+	return err
+}
+
+func (c *socks5UDPClientConn) LocalAddr() net.Addr              { return c.udp.LocalAddr() }
+func (c *socks5UDPClientConn) RemoteAddr() net.Addr             { return c.udp.RemoteAddr() }
+func (c *socks5UDPClientConn) SetDeadline(t time.Time) error      { return c.udp.SetDeadline(t) }
+func (c *socks5UDPClientConn) SetReadDeadline(t time.Time) error  { return c.udp.SetReadDeadline(t) }
+func (c *socks5UDPClientConn) SetWriteDeadline(t time.Time) error { return c.udp.SetWriteDeadline(t) }

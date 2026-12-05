@@ -1,6 +1,7 @@
 package subout
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -343,7 +344,7 @@ func RankNodes(apiPort, mixedPort int, group string, names []string, timeout tim
 		alive = alive[:rankTop]
 	}
 
-	// 2) 逐个切组 + 真实下载
+	// 2) 逐个切组 + 真实下载（多流预热测量，避免单流被 TCP 慢启动窗口压低）
 	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
 	dl := &http.Client{
 		Timeout:   timeout,
@@ -355,7 +356,7 @@ func RankNodes(apiPort, mixedPort int, group string, names []string, timeout tim
 			out = append(out, RankResult{Name: a.name, Delay: a.delay})
 			continue
 		}
-		out = append(out, RankResult{Name: a.name, Delay: a.delay, Bps: downloadBps(dl)})
+		out = append(out, RankResult{Name: a.name, Delay: a.delay, Bps: downloadBpsExact(dl, 4)})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Bps > out[j].Bps })
 	ok := 0
@@ -822,7 +823,18 @@ func SaveRank(country string, ranked []RankResult) bool {
 //
 // 返回按带宽降序的结果；全都测不出速度时返回 nil，调用方保持原顺序。
 func PickByBandwidth(apiPort, mixedPort int, group string, names []string, maxProbe int) []RankResult {
-	if apiPort <= 0 || mixedPort <= 0 || len(names) == 0 {
+	return PickByBandwidthCtx(context.Background(), apiPort, mixedPort, false, group, names, maxProbe)
+}
+
+// PickByBandwidthSocks 与 PickByBandwidth 相同，但通过仅走前置组的 SOCKS 端口测速，
+// 避免请求经 mihomo mixed-port 落进未启动的出口（订阅+赛风/OpenVPN 冷启动选最快前置用）。
+func PickByBandwidthSocks(ctx context.Context, apiPort, socksPort int, group string, names []string, maxProbe int) []RankResult {
+	return PickByBandwidthCtx(ctx, apiPort, socksPort, true, group, names, maxProbe)
+}
+
+// PickByBandwidthCtx 在可取消 ctx 下从候选里挑出带宽最大的几个节点。
+func PickByBandwidthCtx(ctx context.Context, apiPort, port int, socks bool, group string, names []string, maxProbe int) []RankResult {
+	if apiPort <= 0 || port <= 0 || len(names) == 0 {
 		return nil
 	}
 	if maxProbe <= 0 {
@@ -831,7 +843,11 @@ func PickByBandwidth(apiPort, mixedPort int, group string, names []string, maxPr
 	if len(names) > maxProbe {
 		names = names[:maxProbe]
 	}
-	proxyURL, err := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", mixedPort))
+	scheme := "http"
+	if socks {
+		scheme = "socks5"
+	}
+	proxyURL, err := url.Parse(fmt.Sprintf("%s://127.0.0.1:%d", scheme, port))
 	if err != nil {
 		return nil
 	}
@@ -844,6 +860,9 @@ func PickByBandwidth(apiPort, mixedPort int, group string, names []string, maxPr
 	}
 	out := make([]RankResult, 0, len(names))
 	for _, name := range names {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
 		if err := SwitchGroup(apiPort, group, name); err != nil {
 			continue
 		}

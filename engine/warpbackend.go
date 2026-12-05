@@ -767,8 +767,11 @@ func isUnderlayFailure(err error) bool {
 		return false
 	}
 	s := err.Error()
-	// 外层拨号没通：节点状态完全未知。
-	if strings.Contains(s, "连接节点失败") {
+	// 外层拨号没通 / 前置能力未开启：节点状态完全未知，不能拉黑。
+	if strings.Contains(s, "连接节点失败") ||
+		strings.Contains(s, "未开启 UDP 转发") ||
+		strings.Contains(s, "UDP ASSOCIATE") ||
+		strings.Contains(s, "订阅模式下只支持 TCP 节点") {
 		return true
 	}
 	// 超时类：时间到了被我们掐掉，不是对端的结论。
@@ -1537,8 +1540,9 @@ func (b *warpBackend) SetTunFD(fd int) {
 func (b *warpBackend) CountersTrustworthy() bool {
 	b.mu.Lock()
 	sess := b.session
+	subOwned := b.subPorts != nil
 	b.mu.Unlock()
-	if sess == nil {
+	if subOwned || sess == nil {
 		return true
 	}
 	// 其它出口（OpenVPN 泵 / WARP netstack / 原生出站的 mihomo 读数）都自带计数，
@@ -2353,6 +2357,9 @@ func (b *warpBackend) StartSubMode(
 		// 取消/失败可能发生在 subout.Start 之后（验证阶段），内核已经跑起来了：
 		// 不在这里停掉，断开后的 mihomo 会继续对着已关闭的 tun fd 读写。
 		subout.Stop()
+		b.mu.Lock()
+		b.subPorts = nil
+		b.mu.Unlock()
 		// 走到这里说明内核**没有**接管这个 fd（接管成功后我们会把它置 0）：
 		// 不关就是一条没人读的 tun，系统 VPN 图标会一直挂着。
 		if subDup > 0 {
@@ -2367,7 +2374,9 @@ func (b *warpBackend) StartSubMode(
 	// （直连 socket 会被自己的 tun 抓走）—— 没缓存就用 prepared 节点（已按
 	// 上次测速排序），连接成功后交给后台 rankSubExit 补测写缓存。
 	nodes := prepared
+	cacheHit := false
 	if cached, ok := subout.LoadNodes(cacheKey); ok && len(cached.Nodes) >= 1 {
+		cacheHit = true
 		nodes = cached.Nodes
 		report(fmt.Sprintf(
 			"订阅模式：只用缓存的 %d 个已测节点（更新于 %s），跳过订阅与测速",
@@ -2403,8 +2412,13 @@ func (b *warpBackend) StartSubMode(
 		// 挑了前 3 个（全是被 `ip version error` 打死的），白白试了 55s 才失败。
 		// 那 5 个好节点的结论就在内存里（b.subDelays），不用白不用。
 		nodes = b.preferResponsive(nodes)
+		if selected == "" {
+			if ranked := subout.LoadRank("sub"); len(ranked) > 0 {
+				nodes = subout.SortByRank(nodes, ranked)
+			}
+		}
 		if n := subNames(nodes); len(n) > 0 {
-			report(fmt.Sprintf("订阅模式：优先用刚测出响应的节点（当前第一顺位：%s）", n[0]))
+			report(fmt.Sprintf("订阅模式：优先用历史测速/响应更佳的节点（当前第一顺位：%s）", n[0]))
 		}
 	}
 
@@ -2413,6 +2427,22 @@ func (b *warpBackend) StartSubMode(
 	apiPort := freeLoopbackPort()
 	if mixedPort == 0 || dnsPort == 0 || apiPort == 0 {
 		return fail(errors.New("分配本地端口失败"))
+	}
+	psiphonMihomo := egress == "psiphon"
+	nativeEgress := egress == "openvpn"
+	var underlaySocksPort, psiphonPort int
+	needColdRankPort := (nativeEgress || psiphonMihomo) && !cacheHit && selected == "" && len(nodes) > 1 && len(subout.LoadRank("sub")) == 0
+	if psiphonMihomo || nativeEgress {
+		underlaySocksPort = freeLoopbackPort()
+		if underlaySocksPort == 0 {
+			return fail(errors.New("分配前置专用端口失败"))
+		}
+	}
+	if psiphonMihomo {
+		psiphonPort = freeLoopbackPort()
+		if psiphonPort == 0 {
+			return fail(errors.New("分配赛风代理池本地端口失败"))
+		}
 	}
 	// 用户手选的节点（设置页节点列表）：必须真实存在于本轮节点里，
 	// 否则 mihomo 解析配置会直接失败。
@@ -2428,34 +2458,25 @@ func (b *warpBackend) StartSubMode(
 			report("订阅模式：手选节点已不在订阅里，改用自动选择")
 		}
 	}
-	// 出口（赛风 / OpenVPN）自己接管系统 tun：mihomo 退成「只有 mixed-port 的
-	// SOCKS 载体」，出口经它把流量送到订阅节点 —— 与电脑版 `dialer-proxy` /
-	// Psiphon UpstreamProxyURL 指向 SUB-BASE 完全同构。
+	initialFront := useSelect
+	if initialFront == "" {
+		if n := subNames(nodes); len(n) > 0 {
+			initialFront = n[0]
+		}
+	}
+	// 订阅模式下所有出口（纯节点 / 赛风 / OpenVPN）均由 mihomo 接管系统 tun，
+	// 统一执行 BypassCN、fake-ip DNS 与规则分流；赛风作为本地多隧道 SOCKS 池出站。
 	subTunFD := tunFD
-	// 0.2.92：OpenVPN 出口改用 mihomo 原生 `type: openvpn` 出站，**tun 归内核**。
-	//
-	// 老路径（warp/openvpn.go 的自研包泵）此时必须让出 tun：
-	//
-	//	老：系统 tun ← 我们的包泵 ← ovpn.Client ← 本地 SOCKS ← mihomo ← 节点
-	//	新：系统 tun ← mihomo(tun 入站) → openvpn 出站 ← dialer-proxy 组 ← 节点
-	//
-	// 新路径三处不同，都是原生出站自带的能力：
-	//   · 出口有自己的 ipStack（newIPStack(push.Prefixes, mtu)），服务端下发的
-	//     ifconfig 由内核自己在栈里实现 —— 不再需要「握手拿到地址后再要求
-	//     Kotlin 建 tun」，也不会出现「tun 上是 172.16.0.2、节点回程到 10.x」的死路。
-	//   · 保活（ping / ping-restart）是真执行的 ticker，不再依赖我们另写的看门狗。
-	//   · 物理读写失败时只清 client/tunDevice，**下一次 DialContext 自动重新握手**
-	//     —— tun 和系统 VPN 全程不动。老路径读侧一死就判整个会话失败，看门狗
-	//     要走「关 tun + 整条重连」，真机实测 30–70 秒。
-	nativeEgress := egress == "openvpn"
+	mihomoOwnsTun := egress == "" || nativeEgress || psiphonMihomo
 	if nativeEgress {
 		report("订阅模式：OpenVPN 出口走 mihomo 原生 openvpn 出站（tun 由内核接管，" +
 			"出口自带握手/保活/自动重连）")
+	} else if psiphonMihomo {
+		report(fmt.Sprintf("订阅模式：赛风出口走 mihomo tun + 多隧道 SOCKS 池（socks-port %d -> psiphon-exit %d）",
+			underlaySocksPort, psiphonPort))
 	}
-	if egress != "" && !nativeEgress {
+	if !mihomoOwnsTun {
 		subTunFD = 0
-		report("订阅模式：先起 mihomo 前置（只有 mixed-port，不接管 tun），再叠加 " +
-			map[string]string{"psiphon": "赛风", "openvpn": "OpenVPN"}[egress] + " 出口…")
 	} else if tunFD > 0 {
 		// 内核会在 Stop() 时 close 这个 fd；给它一份**裸 dup** 的副本，
 		// 原始 fd 仍归 Kotlin 的 ParcelFileDescriptor（见 tunfd_unix.go）。
@@ -2483,6 +2504,10 @@ func (b *warpBackend) StartSubMode(
 	// （依据见 subout 里 egressAltSuffix 的注释）。
 	var nativeSpec *subout.EgressSpec
 	var nativeCands *nativeEgressCandidates
+	if psiphonMihomo && tunFD <= 0 {
+		return fail(errors.New("订阅模式 + 赛风需要系统 tun fd（内核的 tun 入站），" +
+			"但这次没有拿到：请确认订阅模式已建立系统 VPN 后重连"))
+	}
 	if nativeEgress {
 		// **没有 tun 入站就没有原生出口**（0.2.93）。
 		//
@@ -2506,6 +2531,7 @@ func (b *warpBackend) StartSubMode(
 		if serr != nil {
 			return fail(serr)
 		}
+		withSubIPStack(cands.Spec)
 		nativeCands = cands
 		nativeSpec = cands.Spec
 		report(fmt.Sprintf("订阅模式：OpenVPN 出口候选 %d 个（首选 %s + %d 个备选中继）",
@@ -2522,6 +2548,18 @@ func (b *warpBackend) StartSubMode(
 		cnCIDRs, _ = b.loadCNRoutes()
 		cnDomains = warp.BuiltinCNDomains()
 	}
+	egressSpec := nativeSpec
+	if psiphonMihomo {
+		egressSpec = &subout.EgressSpec{
+			Direct: true,
+			Proxy: map[string]any{
+				"type":   "socks5",
+				"server": "127.0.0.1",
+				"port":   psiphonPort,
+				"udp":    false,
+			},
+		}
+	}
 	yamlText, err := subout.BuildConfig(subout.Options{
 		TUNFD:     subTunFD,
 		MTU:       1280,
@@ -2529,15 +2567,16 @@ func (b *warpBackend) StartSubMode(
 		DNSPort:   dnsPort,
 		APIPort:   apiPort,
 		// **直连模式**：BridgeAddr 留空，内核绑物理网卡直接拨节点（不经 WARP）。
-		Interface:  iface,
-		Proxies:    nodes,
-		Group:      "订阅出口",
-		Select:     useSelect,
-		Egress:     nativeSpec,
-		RulePolicy: rulePolicy,
-		RuleText:   ruleText,
-		CNCIDRs:    cnCIDRs,
-		CNDomains:  cnDomains,
+		Interface:         iface,
+		Proxies:           nodes,
+		Group:             "订阅出口",
+		Select:            useSelect,
+		Egress:            egressSpec,
+		RulePolicy:        rulePolicy,
+		RuleText:          ruleText,
+		CNCIDRs:           cnCIDRs,
+		CNDomains:         cnDomains,
+		UnderlaySocksPort: underlaySocksPort,
 	})
 	if err != nil {
 		return fail(err)
@@ -2558,12 +2597,19 @@ func (b *warpBackend) StartSubMode(
 	// 验证之后，原生路径就只能读到 nil。
 	b.mu.Lock()
 	b.subExit = nil
-	b.subPorts = &subPorts{api: apiPort, mixed: mixedPort, group: "订阅出口"}
+	b.subPorts = &subPorts{api: apiPort, mixed: mixedPort, group: "订阅出口", underlay: underlaySocksPort}
 	b.mu.Unlock()
 	// 等 REST API 真正就绪（比盲等 400ms 可靠：内核启动时间随节点数变化，
 	// 太早请求会 connection refused，整批测速/验证直接失败）。
 	if !waitController(apiPort, 5*time.Second) {
 		report("内核 REST API 5s 内未就绪（测速/验证可能失败）")
+	}
+	if needColdRankPort {
+		if picked := b.preselectFrontBeforeEgress(
+			upCtx, apiPort, underlaySocksPort, cacheKey, initialFront, nodes, report,
+		); picked != "" {
+			initialFront = picked
+		}
 	}
 
 	// **端到端验证**：只有真的能出网，才允许界面显示「已连接」。
@@ -2739,15 +2785,17 @@ func (b *warpBackend) StartSubMode(
 				return fail(errors.New("缺少官方 Psiphon client.config（需随包提供）"))
 			}
 			hs := 4 * time.Second
-			// 前置节点轮换：赛风失败多半是前置节点死了（真机日志里 OpenVPN 经
-			// 「优选域名-01」连续两次握手超时）。每次失败切到下一个订阅节点再叠加，
-			// 而不是拿同一个死前置把三次预算全烧完。
+			// 前置节点轮换：赛风失败多半是前置节点死了。每次失败切到下一个订阅节点再叠加，
+			// 注意带 Egress 时订阅节点在「订阅节点」组内，不在「订阅出口」组内。
 			triedFront := map[string]bool{}
+			if initialFront != "" {
+				triedFront[initialFront] = true
+			}
 			var sess *warp.Session
 			var perr error
 			for attempt := 0; attempt < 3; attempt++ {
 				if attempt > 0 {
-					name, ok := b.rotateSubFront(apiPort, nodes, triedFront)
+					name, ok := b.rotateSubFrontGroup(apiPort, subout.BaseGroupName, nodes, triedFront)
 					if !ok {
 						break
 					}
@@ -2758,17 +2806,18 @@ func (b *warpBackend) StartSubMode(
 					DNS:              dns,
 					EgressRegion:     region,
 					DataDir:          filepath.Join(b.workDir, "psiphon"),
-					TunFD:            tunFD, // 0 = 由 Kotlin 的 psiphonTunProvider 按 Psiphon 参数建 tun
-					// **订阅节点作前置**：Psiphon 的所有流量经 mihomo 的 mixed-port 出去。
-					UnderlaySocks:    fmt.Sprintf("127.0.0.1:%d", mixedPort),
+					TunFD:            0, // mihomo 已接管系统 tun，Psiphon 以多隧道 SOCKS5 池出站
+					SocksOnly:        true,
+					SocksPort:        psiphonPort,
+					TunnelPoolSize:   3,
+					SSHChannelWindow: 128,
+					// **订阅节点作前置**：经专用 socks-port（IN-PORT 直入「订阅节点」组），彻底与出口/分流隔离。
+					UnderlaySocks:    fmt.Sprintf("127.0.0.1:%d", underlaySocksPort),
 					UnderlayProto:    "subscription",
 					HandshakeTimeout: hs,
 					VerifyTimeout:    8 * time.Second,
 					Budget:           60 * time.Second,
-					// 订阅前置必须关 tactics（见 buildPsiphonConfigWithMode）：
-					// 不关的话协议族被裁成 INPROXY-WEBRTC-*，再被「不支持上游代理」
-					// 全部剔掉，1 分钟后报「没有建立隧道」—— 就是真机里
-					// 「选日本节点连接失败，换节点能连但很慢」的那一半原因。
+					// 订阅前置必须关 tactics（见 buildPsiphonConfigWithMode）
 					SuppressTactics: true,
 					Report:          func(s string) { report("[psiphon] " + s) },
 				})
@@ -2788,8 +2837,8 @@ func (b *warpBackend) StartSubMode(
 			b.mu.Unlock()
 			b.setSubEgressInfo(sess.ExitIP, sess.Country)
 			b.setSubEgressKind("psiphon")
-			report(fmt.Sprintf("订阅模式 + 赛风已启动（前置 %d 个订阅节点，出口 %s %s）",
-				len(nodes), sess.Country, sess.ExitIP))
+			report(fmt.Sprintf("订阅模式 + 赛风已启动（mihomo tun + 赛风 3 隧道 SOCKS 池，前置「%s」，出口 %s %s）",
+				initialFront, sess.Country, sess.ExitIP))
 		case "openvpn":
 			// 8s 握手预算：4s 在「前置 → VPN Gate」这条两跳链路上太短（真机日志里
 			// 两次尝试都在 4s 卡掉），而节点测速那条路用的是 12s。
@@ -3902,8 +3951,15 @@ func (b *warpBackend) subFrontSocks() string {
 	}
 	b.mu.Lock()
 	sp := b.subPorts
+	kind := b.subEgressKind
 	b.mu.Unlock()
-	if sp == nil || sp.mixed <= 0 {
+	if sp == nil {
+		return ""
+	}
+	if sp.underlay > 0 {
+		return fmt.Sprintf("127.0.0.1:%d", sp.underlay)
+	}
+	if kind != "" || sp.mixed <= 0 {
 		return ""
 	}
 	return fmt.Sprintf("127.0.0.1:%d", sp.mixed)
@@ -4152,14 +4208,21 @@ func (b *warpBackend) probeFrontInBackground(apiPort, mixedPort int, nodes []map
 // 还是同一个前置，再超时 —— 两次都白费，用户看到的就是「连不上」。
 // 换一个前置再试，成功率完全不一样。
 func (b *warpBackend) rotateSubFront(apiPort int, nodes []map[string]any, tried map[string]bool) (string, bool) {
+	return b.rotateSubFrontGroup(apiPort, "订阅出口", nodes, tried)
+}
+
+func (b *warpBackend) rotateSubFrontGroup(apiPort int, group string, nodes []map[string]any, tried map[string]bool) (string, bool) {
 	if apiPort <= 0 {
 		return "", false
+	}
+	if group == "" {
+		group = "订阅出口"
 	}
 	for _, name := range subNames(nodes) {
 		if name == "" || tried[name] {
 			continue
 		}
-		if err := subout.SwitchGroup(apiPort, "订阅出口", name); err != nil {
+		if err := subout.SwitchGroup(apiPort, group, name); err != nil {
 			continue
 		}
 		// 换前置同样要清理旧连接：出口（赛风/OpenVPN）的隧道是新建的，
@@ -4172,8 +4235,49 @@ func (b *warpBackend) rotateSubFront(apiPort int, nodes []map[string]any, tried 
 	return "", false
 }
 
+// preselectFrontBeforeEgress 在冷启动且未手动指定前置节点时，仅在出口启动前对前 3 个候选
+// 经专用 socks-port 测一遍真实带宽并选中最快节点，随后写入缓存；会话期间绝不再切换。
+func (b *warpBackend) preselectFrontBeforeEgress(
+	ctx context.Context, apiPort, underlaySocksPort int, cacheKey, fallback string,
+	nodes []map[string]any, report func(string),
+) string {
+	names := subNames(nodes)
+	if len(names) <= 1 || apiPort <= 0 || underlaySocksPort <= 0 {
+		return fallback
+	}
+	report("订阅前置：冷启动且无测速缓存，先预测前 3 个候选带宽…")
+	ranked := subout.PickByBandwidthSocks(ctx, apiPort, underlaySocksPort, subout.BaseGroupName, names, 3)
+	_ = subout.CloseAllConnections(apiPort)
+	if len(ranked) == 0 || ranked[0].Bps <= 0 {
+		if fallback != "" {
+			_ = subout.SwitchGroup(apiPort, subout.BaseGroupName, fallback)
+		}
+		report("订阅前置：候选测速无结果，保持默认顺位「" + fallback + "」")
+		return fallback
+	}
+	top := ranked[0]
+	if err := subout.SwitchGroup(apiPort, subout.BaseGroupName, top.Name); err != nil {
+		return fallback
+	}
+	_ = subout.CloseAllConnections(apiPort)
+	_ = subout.SaveRank("sub", ranked)
+	_ = saveSubNodeCache("sub", cacheKey, nodes, ranked)
+	report(fmt.Sprintf("订阅前置：预选最快「%s」≈%d KB/s（连接期间不再切换）", top.Name, top.Bps/1024))
+	return top.Name
+}
+
 // StopSubExit 关掉订阅出口（内核 + 上游 + 定时重测）。
 func (b *warpBackend) StopSubExit() {
+	b.mu.Lock()
+	var subSess *warp.Session
+	if b.subPorts != nil && b.session != nil {
+		subSess = b.session
+		b.session = nil
+	}
+	u := b.subExit
+	b.subExit = nil
+	b.subPorts = nil
+	b.mu.Unlock()
 	// 出口信息属于这一轮会话，断开就作废（否则下次纯节点模式会显示上一轮的
 	// OpenVPN 出口，看起来像「节点没换」）。
 	b.setSubEgressInfo("", "")
@@ -4187,11 +4291,6 @@ func (b *warpBackend) StopSubExit() {
 		c()
 	}
 	subout.Stop()
-	b.mu.Lock()
-	u := b.subExit
-	b.subExit = nil
-	b.subPorts = nil
-	b.mu.Unlock()
 	// 定时重测的循环：关掉它，避免换出口后还在往旧端口上切节点。
 	subRankMu.Lock()
 	if subRankStop != nil {
@@ -4199,6 +4298,9 @@ func (b *warpBackend) StopSubExit() {
 		subRankStop = nil
 	}
 	subRankMu.Unlock()
+	if subSess != nil {
+		subSess.Close()
+	}
 	if u != nil {
 		u.Close()
 	}
@@ -4461,13 +4563,13 @@ func (b *warpBackend) Close() error {
 	b.mu.Lock()
 	sess := b.session
 	b.session = nil
-	isNativeOVPN := b.subEgressKind == "openvpn" && b.subPorts != nil
-	if isNativeOVPN {
+	isSubExit := (b.subEgressKind == "openvpn" || b.subEgressKind == "psiphon") && b.subPorts != nil
+	if isSubExit {
 		b.subPorts = nil
 		b.subEgressKind = ""
 	}
 	b.mu.Unlock()
-	if isNativeOVPN {
+	if isSubExit {
 		subout.Stop()
 	}
 	if sess == nil {

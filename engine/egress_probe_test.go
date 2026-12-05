@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -83,5 +84,44 @@ func TestDataPlaneFailNeedsConfirmation(t *testing.T) {
 	}
 	if !strings.Contains(src, "dataPlaneFails >= dataPlaneConfirmTicks") {
 		t.Fatal("数据面回执没有经过 dataPlaneFails 计数就判死")
+	}
+}
+
+func TestProbeEgressHealthUsesLightCheckNotHeavyGeoIP(t *testing.T) {
+	data, err := os.ReadFile("engine.go")
+	if err != nil {
+		t.Fatalf("读不到 engine.go：%v", err)
+	}
+	src := string(data)
+	idx := strings.Index(src, "func (e *Engine) probeEgressHealth(")
+	if idx < 0 {
+		t.Fatal("找不到 probeEgressHealth")
+	}
+	end := strings.Index(src[idx:], "\nfunc ")
+	if end < 0 {
+		end = len(src) - idx
+	}
+	body := src[idx : idx+end]
+	if !strings.Contains(body, "subout.CheckProxyAlive(") {
+		t.Fatalf("probeEgressHealth 必须用轻量 CheckProxyAlive 探活，实际:\n%s", body)
+	}
+	if strings.Contains(body, "FetchEgressInfo(") {
+		t.Fatalf("probeEgressHealth 不该每周期请求三路 geo-IP FetchEgressInfo:\n%s", body)
+	}
+}
+
+func TestIsUnderlayFailureRecognizesUDPUnsupported(t *testing.T) {
+	if !isUnderlayFailure(errors.New("订阅前置节点未开启 UDP 转发（SOCKS5 UDP ASSOCIATE rep=5）")) {
+		t.Fatal("前置不支持 UDP 应判为 Upstream=true，不能把 UDP OpenVPN 节点拉黑 30 分钟")
+	}
+	if isUnderlayFailure(errors.New("OpenVPN 握手失败: AUTH_FAILED")) {
+		t.Fatal("明确的节点 AUTH_FAILED 不该误判成上游问题")
+	}
+}
+
+func TestSubFrontSocksAvoidsEgressLoop(t *testing.T) {
+	b := newWarpBackend(t.TempDir())
+	if got := b.subFrontSocks(); got != "" {
+		t.Fatalf("未启动内核时 subFrontSocks 应为空，got %q", got)
 	}
 }

@@ -155,3 +155,59 @@ func TestSubscriptionPathAlsoExcludesMeek(t *testing.T) {
 		t.Fatal("订阅前置必须同时 DisableTactics（有 UpstreamProxyURL）")
 	}
 }
+
+// TestSubscriptionPsiphonSocksOnlyPoolConfig 钉住「订阅模式 + 赛风走 mihomo tun」的 Psiphon 配置契约：
+// 1. 不传 PacketTunnelTunFileDescriptor（与 TunnelPoolSize=1 解绑）；
+// 2. TunnelPoolSize=3、SSHChannelWindowSize=128（4 MiB 通道窗口）、LocalSocksProxyPort 显式端口；
+// 3. psiphon-tunnel-core tc.LoadConfig 解析无报错；
+// 4. 保留 WARP packet tunnel 路径 TunnelPoolSize=1 不受影响。
+func TestSubscriptionPsiphonSocksOnlyPoolConfig(t *testing.T) {
+	raw, err := os.ReadFile("../../app/src/main/assets/psiphon/client.config")
+	if err != nil {
+		t.Skipf("no client.config fixture: %v", err)
+	}
+	subOut, err := buildPsiphonConfigWithSocks(
+		string(raw), 0, t.TempDir(), "socks5://127.0.0.1:18080", "1.1.1.1", "JP",
+		true, true,
+		psiphonSocksConfig{enabled: true, socksPort: 18081, poolSize: 3, chanWindow: 128},
+	)
+	if err != nil {
+		t.Fatalf("buildPsiphonConfigWithSocks: %v", err)
+	}
+	if _, err := tc.LoadConfig([]byte(subOut)); err != nil {
+		t.Fatalf("psiphon LoadConfig rejected SOCKS-pool config: %v\n%s", err, subOut)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(subOut), &parsed); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, has := parsed["PacketTunnelTunFileDescriptor"]; has {
+		t.Fatalf("SocksOnly 模式不应设置 PacketTunnelTunFileDescriptor: %v", parsed["PacketTunnelTunFileDescriptor"])
+	}
+	if got, _ := parsed["TunnelPoolSize"].(float64); got != 3 {
+		t.Fatalf("TunnelPoolSize = %v，want 3", parsed["TunnelPoolSize"])
+	}
+	if got, _ := parsed["SSHChannelWindowSize"].(float64); got != 128 {
+		t.Fatalf("SSHChannelWindowSize = %v，want 128", parsed["SSHChannelWindowSize"])
+	}
+	if got, _ := parsed["LocalSocksProxyPort"].(float64); got != 18081 {
+		t.Fatalf("LocalSocksProxyPort = %v，want 18081", parsed["LocalSocksProxyPort"])
+	}
+
+	// 验证 WARP / packet tunnel 旧契约完好无损。
+	warpOut, err := buildPsiphonConfigWithMode(string(raw), 42, t.TempDir(),
+		"socks5://127.0.0.1:39203", "1.1.1.1", "SG", true, false)
+	if err != nil {
+		t.Fatalf("buildPsiphonConfigWithMode(WARP): %v", err)
+	}
+	var warpParsed map[string]any
+	if err := json.Unmarshal([]byte(warpOut), &warpParsed); err != nil {
+		t.Fatalf("unmarshal warp: %v", err)
+	}
+	if got, _ := warpParsed["TunnelPoolSize"].(float64); got != 1 {
+		t.Fatalf("WARP packet tunnel TunnelPoolSize = %v，want 1", warpParsed["TunnelPoolSize"])
+	}
+	if got, _ := warpParsed["PacketTunnelTunFileDescriptor"].(float64); got != 42 {
+		t.Fatalf("WARP PacketTunnelTunFileDescriptor = %v，want 42", warpParsed["PacketTunnelTunFileDescriptor"])
+	}
+}

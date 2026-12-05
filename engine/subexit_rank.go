@@ -19,9 +19,10 @@ import (
 
 // subPorts 是一次订阅出口会话的本地端口，测速与重测都靠它。
 type subPorts struct {
-	api   int
-	mixed int
-	group string
+	api      int
+	mixed    int
+	group    string
+	underlay int
 }
 
 // subRankMu 保护下面的运行标记：定时重测是最多一个，换出口/断开时不要叠加。

@@ -728,6 +728,7 @@ object EngineBridge {
         val ok: Boolean,
         val error: String,
         val bps: Long = 0,
+        val upstream: Boolean = false,
     )
 
     /**
@@ -769,6 +770,7 @@ object EngineBridge {
                         ok = r.optBoolean("ok", false),
                         error = r.optString("error"),
                         bps = r.optLong("bps", 0),
+                        upstream = r.optBoolean("upstream", false),
                     )
                 )
             }
@@ -777,10 +779,12 @@ object EngineBridge {
             return emptyList()
         }
         val now = System.currentTimeMillis()
+        // 外层/前置链路未就绪（如订阅前置未开 UDP）属于环境未判定，不能记成节点死亡并拉黑 30 分钟。
+        val toPersist = out.filter { it.ok || !it.upstream }
         NodeProbeStore.rememberAll(
             context,
             subMode,
-            out.map { it.id to NodeProbeStore.Probe(it.ms, it.ok, it.bps, now) },
+            toPersist.map { it.id to NodeProbeStore.Probe(it.ms, it.ok, it.bps, now) },
         )
         val ok = out.count { it.ok }
         // 「能握手」和「测到速度」分开报：用户要的是「速度 · 延迟」，

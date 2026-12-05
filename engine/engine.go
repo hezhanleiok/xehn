@@ -394,11 +394,7 @@ func (e *Engine) probeEgressHealth(timeout time.Duration) (string, bool) {
 	if port <= 0 {
 		return "", false
 	}
-	info, err := subout.FetchEgressInfo(port, timeout)
-	if err != nil || info.IP == "" {
-		return "", false
-	}
-	return info.IP, true
+	return subout.CheckProxyAlive(port, timeout)
 }
 
 // countersTrustworthy 报告「当前出口的字节计数器是否可信」。
@@ -1472,7 +1468,7 @@ func (e *Engine) dataCounters() (uint64, uint64) {
 		//
 		// 原生出口的判据用 nativeEgress 就够了：它同时要求 kind == "openvpn"
 		// 和「内核在跑」，临时内核（kind 为空）不会命中。
-		if nativeEgress || (e.sess.snapshot().Egress == "sub" && kind == "") {
+		if nativeEgress || (kind == "psiphon" && wb.subExitMixedPort() > 0) || (e.sess.snapshot().Egress == "sub" && kind == "") {
 			if tx, rx := wb.SubExitTraffic(); tx > 0 || rx > 0 {
 				return tx, rx
 			}
@@ -1552,7 +1548,7 @@ func (e *Engine) startStats() {
 		// 时，经 OpenVPN 出口的一条**冷启动 HTTPS**在 6s 内根本走不完 TLS，
 		// 于是健康出口被连续判超时。探测慢一点没有代价（每 8s 一次、3 次才判死），
 		// 误杀一条正常出口的代价却是整条隧道重连。
-		egressProbeEvery     = 8 * time.Second
+		egressProbeEvery     = 15 * time.Second
 		egressProbeTimeout   = 10 * time.Second
 		egressProbeFailLimit = 3
 		// tun 上一直有数据在流时，连续失败要持续这么久才判死（0.2.108）。

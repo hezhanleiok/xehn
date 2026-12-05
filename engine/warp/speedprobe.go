@@ -70,6 +70,18 @@ func speedProbeViaTO(
 	warmup, window time.Duration,
 	connectTO time.Duration,
 ) (int64, string) {
+	reqPath := fmt.Sprintf("/__down?bytes=%d", speedProbeBytes)
+	return speedProbePathViaTO(ctx, open, tlsHost, reqPath, streams, warmup, window, connectTO)
+}
+
+func speedProbePathViaTO(
+	ctx context.Context,
+	open speedProbeDialer,
+	tlsHost, reqPath string,
+	streams int,
+	warmup, window time.Duration,
+	connectTO time.Duration,
+) (int64, string) {
 	if open == nil {
 		return 0, "没有拨号函数"
 	}
@@ -129,9 +141,9 @@ func speedProbeViaTO(
 	}
 
 	reqLine := fmt.Sprintf(
-		"GET /__down?bytes=%d HTTP/1.1\r\nHost: %s\r\nUser-Agent: xehn-speed/1\r\n"+
+		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: xehn-speed/1\r\n"+
 			"Accept: */*\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-		speedProbeBytes, tlsHost)
+		reqPath, tlsHost)
 
 	for i := 0; i < streams; i++ {
 		wg.Add(1)

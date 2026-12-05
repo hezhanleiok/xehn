@@ -78,6 +78,9 @@ type Options struct {
 	RuleText   string
 	CNCIDRs    []string
 	CNDomains  []string
+	// UnderlaySocksPort > 0 时额外开一个只走订阅前置组的 socks-port（给赛风子进程用），
+	// 并通过 IN-PORT 规则把它的流量直接钉进订阅节点组，彻底与出口组/分流规则隔离。
+	UnderlaySocksPort int
 }
 
 // bridgeName 是本地 SOCKS5 桥在配置里的名字。
@@ -181,6 +184,9 @@ func baseProxyName(o Options) string {
 // mihomoOpenVPNName="OpenVPN Exit" / mihomoOpenVPNGroup="OPENVPN" 两个名字。
 const openvpnEgressName = "openvpn-exit"
 
+// psiphonEgressName 是赛风本地 SOCKS5 出站在 mihomo 配置里的名字。
+const psiphonEgressName = "psiphon-exit"
+
 // baseGroupName 是「订阅节点」策略组，原生出站的 dialer-proxy 指向它。
 //
 // **指向组而不是某一个节点**，这是有意的：组的选中项可以由 controller API
@@ -192,6 +198,7 @@ const baseGroupName = "订阅节点"
 // controller API 换前置、测试要断言解析结果），重复写字符串迟早会不一致。
 const (
 	OpenVPNEgressName = openvpnEgressName
+	PsiphonEgressName = psiphonEgressName
 	BaseGroupName     = baseGroupName
 )
 
@@ -376,6 +383,17 @@ func BuildConfig(o Options) (string, error) {
 	if len(names) == 0 && o.Egress == nil {
 		return "", fmt.Errorf("订阅里没有合法节点")
 	}
+	if o.Select != "" {
+		for i, n := range names {
+			if n == o.Select {
+				if i > 0 {
+					copy(names[1:i+1], names[0:i])
+					names[0] = o.Select
+				}
+				break
+			}
+		}
+	}
 	// 有出口且没有节点：**合法场景**（WARP 模式 + OpenVPN 原生出口）。
 	//
 	// 那时前置不是订阅节点，而是 warp-bridge（WARP netstack）；出口自己直接
@@ -432,8 +450,12 @@ func BuildConfig(o Options) (string, error) {
 			}
 			return exit
 		}
-		proxies = append(proxies, build(openvpnEgressName, o.Egress.Proxy))
-		egressName = openvpnEgressName
+		egressExitName := openvpnEgressName
+		if strings.EqualFold(fmt.Sprint(o.Egress.Proxy["type"]), "socks5") {
+			egressExitName = psiphonEgressName
+		}
+		proxies = append(proxies, build(egressExitName, o.Egress.Proxy))
+		egressName = egressExitName
 		for i, src := range rawAlts {
 			if src == nil {
 				continue
@@ -510,6 +532,9 @@ func BuildConfig(o Options) (string, error) {
 	// 控制器：测速要切 select 组（PUT /proxies/{组}），只有 select 支持。
 	if o.APIPort > 0 {
 		cfg["external-controller"] = fmt.Sprintf("127.0.0.1:%d", o.APIPort)
+	}
+	if o.UnderlaySocksPort > 0 {
+		cfg["socks-port"] = o.UnderlaySocksPort
 	}
 	// tun 只在给了 fd 时才配（真机）；桌面上做链路自测时只用 mixed-port，
 	// 这样「WARP → SOCKS 桥 → mihomo → 节点」这段能脱离 Android 单独验证。
@@ -739,10 +764,22 @@ func portOf(addr string) int {
 func buildClashRules(o Options, group string) []string {
 	policy := strings.ToLower(strings.TrimSpace(o.RulePolicy))
 	// 测速用临时内核且没传规则时保持单条 MATCH，最轻量。
-	if o.TUNFD <= 0 && policy == "" && strings.TrimSpace(o.RuleText) == "" {
+	if o.TUNFD <= 0 && o.UnderlaySocksPort <= 0 && policy == "" && strings.TrimSpace(o.RuleText) == "" {
 		return []string{"MATCH," + group}
 	}
 	var out []string
+	// 0. 给本地下级引擎（赛风 SOCKS 池 / 节点测速）专用的 socks-port 必须先于任何自定义规则、
+	//    BypassCN 和出口策略直接送进订阅前置组，同时按端口与入站名（兼容 UDP ASSOCIATE）匹配。
+	if o.UnderlaySocksPort > 0 {
+		underlayTarget := group
+		if o.Egress != nil && len(o.Proxies) > 0 {
+			underlayTarget = baseGroupName
+		}
+		out = append(out,
+			fmt.Sprintf("IN-PORT,%d,%s", o.UnderlaySocksPort, underlayTarget),
+			"IN-NAME,DEFAULT-SOCKS,"+underlayTarget,
+		)
+	}
 	// 1. 用户自定义规则最优先，按编写顺序逐条匹配。
 	for _, raw := range strings.Split(o.RuleText, "\n") {
 		line := strings.TrimSpace(raw)
@@ -818,6 +855,9 @@ func buildClashRules(o Options, group string) []string {
 				out = append(out, "IP-CIDR,"+p.Masked().String()+",DIRECT,no-resolve")
 			}
 		}
+		if o.TUNFD > 0 && !outboundSupportsUDP(o) {
+			out = append(out, "NETWORK,UDP,REJECT")
+		}
 		out = append(out, "MATCH,"+group)
 	case "blacklist":
 		out = append(out,
@@ -828,7 +868,49 @@ func buildClashRules(o Options, group string) []string {
 			"MATCH,DIRECT",
 		)
 	default:
+		if o.TUNFD > 0 && !outboundSupportsUDP(o) {
+			out = append(out, "NETWORK,UDP,REJECT")
+		}
 		out = append(out, "MATCH,"+group)
 	}
 	return out
+}
+
+// outboundSupportsUDP 判断当前主出口（或纯订阅模式选定节点）是否具备 UDP 转发能力。
+// 返回 false 时在 MATCH 前加 NETWORK,UDP,REJECT，让 QUIC 快速回落 TCP，防止走丢 UDP/回落直连。
+func outboundSupportsUDP(o Options) bool {
+	if o.Egress != nil && o.Egress.Proxy != nil {
+		if v, ok := o.Egress.Proxy["udp"].(bool); ok {
+			return v
+		}
+		return !strings.EqualFold(fmt.Sprint(o.Egress.Proxy["type"]), "socks5")
+	}
+	if len(o.Proxies) == 0 {
+		return true
+	}
+	selected := o.Proxies[0]
+	if o.Select != "" {
+		for _, p := range o.Proxies {
+			if fmt.Sprint(p["name"]) == o.Select {
+				selected = p
+				break
+			}
+		}
+	}
+	return proxySupportsUDP(selected)
+}
+
+func proxySupportsUDP(p map[string]any) bool {
+	if p == nil {
+		return true
+	}
+	if v, ok := p["udp"].(bool); ok {
+		return v
+	}
+	switch strings.ToLower(strings.TrimSpace(fmt.Sprint(p["type"]))) {
+	case "wireguard", "hysteria", "hysteria2", "tuic", "openvpn":
+		return true
+	default:
+		return false
+	}
 }

@@ -1352,7 +1352,7 @@ func ProbeOpenVPNSpeedViaSOCKS(
 			_ = client.Close()
 		}
 	}()
-	bps, stage := measureThroughOpenVPN(client, push, budget)
+	bps, stage := measureThroughOpenVPNOpts(client, push, budget, true)
 	closed = true
 	return probeResultForSpeed(elapsed, bps, stage)
 }
@@ -1398,8 +1398,7 @@ func probeOpenVPNHandshakeViaSOCKS(
 	return probeOpenVPNHandshakeWith(ctx, configText, timeout, "经订阅节点",
 		func(dctx context.Context, proto, addr string, t time.Duration) (net.Conn, error) {
 			if NormalizeOpenVPNProto(proto) != ovpn.ProtoTCP {
-				// SOCKS5 只做 TCP CONNECT，UDP 节点经它没法拨（与连接路径同一条限制）。
-				return nil, errors.New("订阅模式下只支持 TCP 节点")
+				return dialUDPViaSOCKS5(dctx, socksAddr, addr, t)
 			}
 			return dialViaSOCKS(dctx, socksAddr, addr, t)
 		})
@@ -1465,6 +1464,10 @@ var probeSpeedSlots = make(chan struct{}, 4)
 // measureThroughOpenVPN 用 gVisor netstack 当 tun，把 OpenVPN 的包泵接上去，
 // 然后做一次真实下载（多流并发，和 speedtest 同口径）。0 = 测不出来。
 func measureThroughOpenVPN(client *ovpn.Client, push *ovpn.PushReply, budget time.Duration) (int64, string) {
+	return measureThroughOpenVPNOpts(client, push, budget, false)
+}
+
+func measureThroughOpenVPNOpts(client *ovpn.Client, push *ovpn.PushReply, budget time.Duration, multiURL bool) (int64, string) {
 	if budget <= 0 {
 		budget = 10 * time.Second
 	}
@@ -1509,14 +1512,9 @@ func measureThroughOpenVPN(client *ovpn.Client, push *ovpn.PushReply, budget tim
 		forceClose()
 	}()
 
-	bps, note := probeDownloadBps(stack, 7500*time.Millisecond)
+	bps, note := measureThroughOpenVPNSpeed(stack, multiURL)
 	if bps > 0 {
 		return bps, ""
-	}
-	if bps2, note2 := probeDownloadBpsSlow(stack, 6500*time.Millisecond); bps2 > 0 {
-		return bps2, ""
-	} else if note2 != "" {
-		note = note2
 	}
 	// 最后再验证一次轻量数据通路：只有在真实转发数据时才返回正值，否则判不可用。
 	vctx, vcancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
@@ -1525,6 +1523,37 @@ func measureThroughOpenVPN(client *ovpn.Client, push *ovpn.PushReply, budget tim
 		return tinyBps, ""
 	}
 	return 0, note
+}
+
+func measureThroughOpenVPNSpeed(stack *ipStack, multiURL bool) (int64, string) {
+	bps, note := probeDownloadBps(stack, 7500*time.Millisecond)
+	if bps > 0 {
+		return bps, ""
+	}
+	if multiURL && shouldFallbackSpeedSource(note) {
+		if fbBps, fbNote := probeDownloadBpsFallback(stack, 8*time.Second); fbBps > 0 {
+			return fbBps, ""
+		} else if fbNote != "" {
+			note = fbNote
+		}
+	}
+	if bps2, note2 := probeDownloadBpsSlow(stack, 6500*time.Millisecond); bps2 > 0 {
+		return bps2, ""
+	} else if note2 != "" {
+		note = note2
+	}
+	if multiURL {
+		if fbBps, fbNote := probeDownloadBpsFallback(stack, 8*time.Second); fbBps > 0 {
+			return fbBps, ""
+		} else if fbNote != "" {
+			note = fbNote
+		}
+	}
+	return 0, note
+}
+
+func shouldFallbackSpeedSource(note string) bool {
+	return strings.Contains(note, "429") || strings.Contains(note, "HTTP ") || strings.Contains(note, "首字节")
 }
 
 // probeSpeedHost 是探测用的测速端点主机名（正式出口测速另有 speedURL）。
@@ -1649,6 +1678,55 @@ func probeDownloadBpsSlow(stack *ipStack, budget time.Duration) (int64, string) 
 	}
 	return speedProbeViaTO(ctx, open, probeSpeedHost, 1,
 		500*time.Millisecond, 1200*time.Millisecond, 5*time.Second)
+}
+
+type subSpeedSource struct {
+	host string
+	path string
+}
+
+var subOpenVPNSpeedFallbackURLs = []subSpeedSource{
+	{host: "proof.ovh.net", path: "/files/10Mb.dat"},
+	{host: "cachefly.cachefly.net", path: "/10mb.test"},
+}
+
+// probeDownloadBpsFallback 在主测速源被 HTTP 429 限流/不通时切到备用下载源（仅订阅测速路径）。
+func probeDownloadBpsFallback(stack *ipStack, budget time.Duration) (int64, string) {
+	if stack == nil || stack.tnet == nil {
+		return 0, "测速网络栈未就绪"
+	}
+	if budget <= 0 {
+		budget = 8 * time.Second
+	}
+	var lastNote string
+	for _, src := range subOpenVPNSpeedFallbackURLs {
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
+		hostIP := ""
+		lctx, lcancel := context.WithTimeout(ctx, 2*time.Second)
+		if ips, err := net.DefaultResolver.LookupIP(lctx, "ip4", src.host); err == nil && len(ips) > 0 {
+			hostIP = ips[0].String()
+		} else if tips, terr := stack.tnet.LookupContextHost(lctx, src.host); terr == nil {
+			hostIP = preferV4(tips)
+		}
+		lcancel()
+		open := func(dctx context.Context) (net.Conn, error) {
+			addr := net.JoinHostPort(src.host, "443")
+			if hostIP != "" {
+				addr = net.JoinHostPort(hostIP, "443")
+			}
+			return stack.tnet.DialContext(dctx, "tcp", addr)
+		}
+		bps, note := speedProbePathViaTO(ctx, open, src.host, src.path, speedProbeStreams,
+			600*time.Millisecond, 1500*time.Millisecond, 4500*time.Millisecond)
+		cancel()
+		if bps > 0 {
+			return bps, ""
+		}
+		if note != "" {
+			lastNote = src.host + ": " + note
+		}
+	}
+	return 0, lastNote
 }
 
 // diagUnderlaySpeed 量一次「WARP 上游自身」的下载吞吐（每个进程只量一次）。

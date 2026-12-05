@@ -638,16 +638,25 @@ class WarpVpnService : VpnService() {
             EngineBridge.note("[vpn] 代理模式：监听 ${s.proxyListenAddr()}，不建立系统 VPN")
             EngineBridge.refresh(e)
         } else if (s.isSubscription && psiphon) {
-            // 2) 订阅模式 + 赛风：tun 由 Psiphon 自己建（用它自己的 MTU 参数），
-            //    mihomo 退成只有 mixed-port 的 SOCKS 载体 —— 与电脑版
-            //    「节点作前置、出口挂在节点之上」同构。
-            e.setTunFD(0)
-            e.setVPNState(false)
+            // 2) 订阅模式 + 赛风：mihomo 接管系统 tun（BypassCN / fake-ip / 去 QUIC / 多节点管理），
+            //    Psiphon 作为本地多隧道 SOCKS5 池（TunnelPoolSize=3, SSHChannelWindowSize=128）挂在出口，
+            //    与电脑版同一结构。
+            val fd = establishTunForMihomo(s, proto)
+            if (fd < 0) {
+                EngineBridge.note("[vpn] 系统 VPN 建立失败（未授权或被系统拒绝），已中止连接")
+                e.setVPNState(false)
+                EngineBridge.refresh(e)
+                stopForegroundCompat()
+                stopSelf()
+                return
+            }
+            e.setTunFD(fd.toLong())
+            e.setVPNState(true)
             e.setTimeout(s.timeoutSec.toLong())
             e.setSocksListen("")
-            EngineBridge.installTunProvider(this, psiphonTunProvider)
+            EngineBridge.installTunProvider(this, null)
             EngineBridge.note(
-                "[vpn] 订阅模式 + 赛风：先起节点前置，出口就绪后再建系统 VPN"
+                "[vpn] 订阅模式 + 赛风：mihomo 接管 tun（fd=$fd），赛风多隧道 SOCKS 池出站"
             )
             EngineBridge.refresh(e)
         } else if (s.isSubscription && openvpn) {
@@ -883,7 +892,7 @@ class WarpVpnService : VpnService() {
                             //
                             // 原生出站带自己的 ipStack（newIPStack(push.Prefixes)），
                             // 不需要系统 tun 上有服务器下发的地址，所以这里直接给 fd 即可。
-                            val subTun = if (subEgress == "psiphon") 0L else tunFd.toLong()
+                            val subTun = tunFd.toLong()
                             val pickNode = if (s.subNodeAuto) "" else s.subSelectedNode
                             // **OpenVPN 出口必须先选节点**（2026-11-28 真机根因）。
                             //
@@ -1855,8 +1864,8 @@ class WarpVpnService : VpnService() {
         s: AppSettings,
         forMihomo: Boolean = false,
     ): Int = when {
-        psiphon -> PSIPHON_TUN_MTU
         forMihomo -> SUB_TUN_MTU
+        psiphon -> PSIPHON_TUN_MTU
         // MASQUE 的 tun MTU 必须比普通模式小：每个 IP 包会封装成一个 CONNECT-IP
         // DATAGRAM（+ contextID + QUIC + UDP + IP 头），1280 的内层包在外层 v6
         // 路径上直接超限被丢 —— 见 engine/warp/masque.go 的 masqueMaxTunMTU。
@@ -2008,9 +2017,9 @@ class WarpVpnService : VpnService() {
      * 所以这里可能还没数据 —— 那就按全局处理并写一行日志，不装作生效了。
      */
     private fun applyRoutePolicy(b: Builder, s: AppSettings) {
-        // 订阅模式直连（非叠加 Psiphon/OpenVPN）由内嵌 mihomo 在数据面统一执行域名与 CIDR 规则；
-        // 系统 VPN 必须把流量导进 tun，避免域名规则或 bypass-cn 自定义覆盖被内核绕过。
-        if (s.isSubscription && !s.psiphon && !s.openvpn) {
+        // 订阅模式下所有出口均由内嵌 mihomo 接管系统 tun 并执行 BypassCN / 自定义规则；
+        // 系统 VPN 必须把流量全部导进 tun，避免域名规则或 CN 分流绕过内核。
+        if (s.isSubscription) {
             b.addRoute("0.0.0.0", 0)
             EngineBridge.note("[vpn] 分流=${s.rulePolicy}：由订阅内核统一按域名与网段执行")
             return

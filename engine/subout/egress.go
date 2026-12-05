@@ -51,6 +51,40 @@ type ipInfoEgress struct {
 	City    string `json:"city"`
 }
 
+// CheckProxyAlive 经订阅内核本地 mixed-port 发一次极轻量的 204 探活请求，
+// 替代每 8 秒三路并发 geo-IP 查询（防止高频外部 API 风暴/429 限流）。
+func CheckProxyAlive(proxyPort int, timeout time.Duration) (string, bool) {
+	if proxyPort <= 0 {
+		return "", false
+	}
+	if timeout <= 0 {
+		timeout = 8 * time.Second
+	}
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", proxyPort))
+	cli := &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			Proxy:             http.ProxyURL(proxyURL),
+			DisableKeepAlives: true,
+		},
+	}
+	for _, u := range []string{
+		"http://cp.cloudflare.com/generate_204",
+		"http://www.gstatic.com/generate_204",
+	} {
+		resp, err := cli.Get(u)
+		if err != nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
+			return "ok", true
+		}
+	}
+	return "", false
+}
+
 // FetchEgressInfo queries the real exit.
 //
 // proxyPort > 0 routes every request through the subscription kernel's

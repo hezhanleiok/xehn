@@ -168,3 +168,33 @@ func TestNativeOpenVPNProxySupportsCertWithoutUsername(t *testing.T) {
 		t.Fatalf("missing expected cert/key/ca/proto fields in %+v", out)
 	}
 }
+
+func TestWithSubIPStackAppliesMIPSAndBBRWithoutTouchingWARP(t *testing.T) {
+	primary := testVPNGateConfig()
+	alt := testVPNGateConfig()
+	alt.RemoteHost = "160.16.99.2"
+	spec, err := nativeOpenVPNEgressWithAlts(primary, []warp.OpenVPNConfig{alt}, false, 1280)
+	if err != nil {
+		t.Fatalf("nativeOpenVPNEgressWithAlts: %v", err)
+	}
+	if _, has := spec.Proxy["ip-stack"]; has {
+		t.Fatalf("默认/WARP 路径不应注入 ip-stack，实际 %v", spec.Proxy["ip-stack"])
+	}
+	withSubIPStack(spec)
+	checkStack := func(label string, p map[string]any) {
+		t.Helper()
+		st, ok := p["ip-stack"].(map[string]any)
+		if !ok {
+			t.Fatalf("%s 缺少 ip-stack map: %+v", label, p["ip-stack"])
+		}
+		if st["mode"] != "mips" || st["congestion-controller"] != "bbr" {
+			t.Fatalf("%s ip-stack 异常 = %+v，want mode=mips bbr", label, st)
+		}
+	}
+	checkStack("primary", spec.Proxy)
+	alts, _ := spec.Proxy["__alts"].([]map[string]any)
+	if len(alts) != 1 {
+		t.Fatalf("备选数 = %d，want 1", len(alts))
+	}
+	checkStack("alt[0]", alts[0])
+}

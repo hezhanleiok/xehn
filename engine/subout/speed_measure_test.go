@@ -1,8 +1,12 @@
 package subout
 
 import (
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -112,5 +116,64 @@ func TestSpeedURLsPreferWorkingSource(t *testing.T) {
 	}
 	if speedURLs[0] != "https://proof.ovh.net/files/10Mb.dat" {
 		t.Fatalf("第一位测速源是 %q，实测唯一可用的是 proof.ovh.net", speedURLs[0])
+	}
+}
+
+// RankNodes 必须走多流测量（downloadBpsExact 4 流），而不是被 TCP 慢启动窗口锁死的单流。
+//
+// 2026-12-05 订阅模式日志显示纯订阅节点单流 17-370 KB/s 被误当成满速排序：
+// 同一台每流限速 ~640 KB/s 的源，RankNodes 测得带宽必须显著高于单流基线（>= 2x）。
+func TestRankNodesUsesMultiStreamMeasurement(t *testing.T) {
+	srv := rateLimitedServer(t, 64<<20, 16<<10, 25*time.Millisecond)
+	one := downloadBpsMultiOne(srv.Client(), srv.URL, 1)
+	if one <= 0 {
+		t.Fatalf("单流基线失败: %d", one)
+	}
+
+	orig := speedURLs
+	speedURLs = []string{srv.URL}
+	t.Cleanup(func() { speedURLs = orig })
+
+	ctrl := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/delay") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"delay":42}`))
+			return
+		}
+		if r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/proxies/") {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ctrl.Close()
+
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp, err := http.Get(srv.URL)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	defer proxy.Close()
+
+	cu, _ := url.Parse(ctrl.URL)
+	pu, _ := url.Parse(proxy.URL)
+	var apiPort, mixedPort int
+	_, _ = fmt.Sscanf(cu.Port(), "%d", &apiPort)
+	_, _ = fmt.Sscanf(pu.Port(), "%d", &mixedPort)
+
+	ranked, _ := RankNodes(apiPort, mixedPort, "订阅出口", []string{"HK-1"}, 6*time.Second)
+	if len(ranked) != 1 || ranked[0].Bps <= 0 {
+		t.Fatalf("RankNodes 结果异常: %+v", ranked)
+	}
+	t.Logf("单流=%d KB/s，RankNodes 多流=%d KB/s (%.1fx)",
+		one/1024, ranked[0].Bps/1024, float64(ranked[0].Bps)/float64(one))
+	if ranked[0].Bps < one*2 {
+		t.Fatalf("RankNodes 测得 %d KB/s < 单流 %d KB/s 的 2 倍，说明多流未生效",
+			ranked[0].Bps/1024, one/1024)
 	}
 }

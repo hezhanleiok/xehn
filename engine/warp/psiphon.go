@@ -133,6 +133,14 @@ type PsiphonOptions struct {
 	// WARP 前置时保持 false：那条路上 tactics 是能正常用的，关掉反而丢参数。
 	SuppressTactics bool
 
+	// SocksOnly = true 时不接管系统 tun fd（PacketTunnelTunFileDescriptor=0），
+	// 只在 LocalSocksProxyPort 暴露多隧道并发 SOCKS5 代理池给上层内核使用
+	// （仅用于订阅模式 + 赛风，WARP 模式仍走 packet tunnel 保持不变）。
+	SocksOnly        bool
+	SocksPort        int
+	TunnelPoolSize   int
+	SSHChannelWindow int
+
 	// ---- 上游（基础协议隧道）----
 	UnderlayProto    string // wg | awg | masque | masque-h2 | wwarp，默认 awg
 	UnderlayEndpoint string // 可选：钉死 ip:port
@@ -709,9 +717,24 @@ func buildPsiphonConfigTactics(
 	return buildPsiphonConfigWithMode(baseJSON, tunFD, dataDir, upstream, dns, region, false, suppressTactics)
 }
 
+type psiphonSocksConfig struct {
+	enabled    bool
+	socksPort  int
+	poolSize   int
+	chanWindow int
+}
+
 func buildPsiphonConfigWithMode(
 	baseJSON string, tunFD int, dataDir, upstream, dns, region string,
 	preferFastProtocols, suppressTactics bool,
+) (string, error) {
+	return buildPsiphonConfigWithSocks(baseJSON, tunFD, dataDir, upstream, dns, region,
+		preferFastProtocols, suppressTactics, psiphonSocksConfig{})
+}
+
+func buildPsiphonConfigWithSocks(
+	baseJSON string, tunFD int, dataDir, upstream, dns, region string,
+	preferFastProtocols, suppressTactics bool, socks psiphonSocksConfig,
 ) (string, error) {
 	if baseJSON == "" {
 		return "", fmt.Errorf("缺少官方 client.config（SponsorId / 服务器列表 URL / 签名公钥都在里面）")
@@ -721,13 +744,29 @@ func buildPsiphonConfigWithMode(
 		return "", fmt.Errorf("解析 client.config: %w", err)
 	}
 
-	// 数据面：packet tunnel 直接吃 VpnService 的 tun fd。TunnelPoolSize 必须为 1。
-	cfg["PacketTunnelTunFileDescriptor"] = tunFD
-	cfg["TunnelPoolSize"] = 1
+	if socks.enabled {
+		// mihomo 接管系统 tun：Psiphon 以本地 SOCKS5 池跑多隧道并发 + 大 SSH 流控窗口。
+		delete(cfg, "PacketTunnelTunFileDescriptor")
+		pool := socks.poolSize
+		if pool <= 0 {
+			pool = 3
+		}
+		cfg["TunnelPoolSize"] = pool
+		cfg["LocalSocksProxyPort"] = socks.socksPort
+		win := socks.chanWindow
+		if win <= 0 {
+			win = 128
+		}
+		cfg["SSHChannelWindowSize"] = win
+	} else {
+		// 数据面：packet tunnel 直接吃 VpnService 的 tun fd。TunnelPoolSize 必须为 1。
+		cfg["PacketTunnelTunFileDescriptor"] = tunFD
+		cfg["TunnelPoolSize"] = 1
 
-	// 本地 SOCKS 端口交给系统选，端口从 ListeningSocksProxyPort notice 读回来；
+		// 本地 SOCKS 端口交给系统选，端口从 ListeningSocksProxyPort notice 读回来；
+		cfg["LocalSocksProxyPort"] = 0
+	}
 	// HTTP 代理关掉，没有消费者，少一个监听少一份出错面。
-	cfg["LocalSocksProxyPort"] = 0
 	cfg["LocalHttpProxyPort"] = 0
 	cfg["DisableLocalHTTPProxy"] = true
 
@@ -901,7 +940,7 @@ func startPsiphon(ctx context.Context, o PsiphonOptions, underlaySocks string, r
 }
 
 func startPsiphonWithMode(ctx context.Context, o PsiphonOptions, underlaySocks string, readyTimeout time.Duration, preferFastProtocols bool) (*psiphonExit, error) {
-	if o.TunFD <= 0 && !o.RegionsOnly {
+	if o.TunFD <= 0 && !o.RegionsOnly && !o.SocksOnly {
 		// 上游已经通了，现在才接管流量。
 		if psiphonTunProvider == nil {
 			return nil, fmt.Errorf("Psiphon 需要系统 tun fd，但 Android 侧没有安装建 tun 回调（当前 fd=%d）", o.TunFD)
@@ -927,7 +966,16 @@ func startPsiphonWithMode(ctx context.Context, o PsiphonOptions, underlaySocks s
 	if underlaySocks != "" {
 		upstream = "socks5://" + underlaySocks
 	}
-	cfgJSON, err := buildPsiphonConfigWithMode(o.ClientConfigJSON, o.TunFD, o.DataDir, upstream, o.DNS, o.EgressRegion, preferFastProtocols, o.SuppressTactics)
+	cfgJSON, err := buildPsiphonConfigWithSocks(
+		o.ClientConfigJSON, o.TunFD, o.DataDir, upstream, o.DNS, o.EgressRegion,
+		preferFastProtocols, o.SuppressTactics,
+		psiphonSocksConfig{
+			enabled:    o.SocksOnly,
+			socksPort:  o.SocksPort,
+			poolSize:   o.TunnelPoolSize,
+			chanWindow: o.SSHChannelWindow,
+		},
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -937,8 +985,8 @@ func startPsiphonWithMode(ctx context.Context, o PsiphonOptions, underlaySocks s
 
 	ex := newPsiphonExit(o.EgressRegion)
 	// 把 tun fd 交给 Psiphon = 走 packet tunnel，数据面还要单独等一条 SSH 通道。
-	// fd 为 0（RegionsOnly）时不存在这条通道，waitDataPlane 直接放行。
-	ex.packetTunnel = o.TunFD > 0 && !o.RegionsOnly
+	// fd 为 0（RegionsOnly）或 SocksOnly（mihomo 管 tun）时不存在这条通道，waitDataPlane 直接放行。
+	ex.packetTunnel = o.TunFD > 0 && !o.RegionsOnly && !o.SocksOnly
 	provider := &psiphonProvider{ex: ex, dns: o.DNS, report: o.report}
 
 	// **数据面重试**（2026-11-28 真机根因的兜底）。

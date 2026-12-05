@@ -247,3 +247,26 @@ func nativeOpenVPNEgressWithAlts(
 	}
 	return spec, nil
 }
+
+// withSubIPStack 只为「订阅模式 + OpenVPN 原生出站」启用 mihomo mips + BBR 协议栈，
+// 降低丢包/高延迟前置于跨境OpenVPN链路上的吞吐劣化；WARP 模式保持不动。
+func withSubIPStack(spec *subout.EgressSpec) {
+	if spec == nil || spec.Proxy == nil {
+		return
+	}
+	setStack := func(p map[string]any) {
+		if p == nil {
+			return
+		}
+		p["ip-stack"] = map[string]any{
+			"mode":                  "mips",
+			"congestion-controller": "bbr",
+		}
+	}
+	setStack(spec.Proxy)
+	if alts, ok := spec.Proxy["__alts"].([]map[string]any); ok {
+		for _, alt := range alts {
+			setStack(alt)
+		}
+	}
+}

@@ -1,14 +1,20 @@
 package warp
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	tc "github.com/Psiphon-Labs/psiphon-tunnel-core/psiphon"
 	ovpn "github.com/xhwarp/android-engine/third_party/mihomo/openvpn"
@@ -269,5 +275,147 @@ func TestProbeResultForSpeedDoesNotFailZeroBpsAfterHandshake(t *testing.T) {
 	dur, bps, stage, err = probeResultForSpeed(500, 256000, "")
 	if err != nil || dur != 500 || bps != 256000 || stage != "" {
 		t.Fatalf("positive speed result broken: dur=%v bps=%d stage=%q err=%v", dur, bps, stage, err)
+	}
+}
+
+func TestDialUDPViaSOCKS5RoundTripAndRejectsUnsupported(t *testing.T) {
+	udpLn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("ListenUDP: %v", err)
+	}
+	defer udpLn.Close()
+	udpPort := udpLn.LocalAddr().(*net.UDPAddr).Port
+
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, rerr := udpLn.ReadFromUDP(buf)
+			if rerr != nil {
+				return
+			}
+			target, payload, perr := parseSocksUDPDatagram(buf[:n])
+			if perr != nil {
+				continue
+			}
+			echo := append([]byte(target+"|"), payload...)
+			if pkt := buildSocksUDPDatagram(target, echo); pkt != nil {
+				_, _ = udpLn.WriteToUDP(pkt, from)
+			}
+		}
+	}()
+
+	serveMockSocks := func(rejectRep byte) net.Listener {
+		ln, lerr := net.Listen("tcp", "127.0.0.1:0")
+		if lerr != nil {
+			t.Fatalf("Listen: %v", lerr)
+		}
+		go func() {
+			for {
+				c, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					var greet [3]byte
+					if _, rerr := io.ReadFull(conn, greet[:]); rerr != nil {
+						return
+					}
+					_, _ = conn.Write([]byte{socksVersion, socksNoAuth})
+					var req [10]byte
+					if _, rerr := io.ReadFull(conn, req[:]); rerr != nil {
+						return
+					}
+					if rejectRep != socksOK {
+						_, _ = conn.Write([]byte{socksVersion, rejectRep, 0, socksIPv4, 0, 0, 0, 0, 0, 0})
+						return
+					}
+					if req[1] != socksUDPAssociate {
+						_, _ = conn.Write([]byte{socksVersion, socksBadCmd, 0, socksIPv4, 0, 0, 0, 0, 0, 0})
+						return
+					}
+					var pb [2]byte
+					binary.BigEndian.PutUint16(pb[:], uint16(udpPort))
+					_, _ = conn.Write([]byte{socksVersion, socksOK, 0, socksIPv4, 127, 0, 0, 1, pb[0], pb[1]})
+					_, _ = io.Copy(io.Discard, conn)
+				}(c)
+			}
+		}()
+		return ln
+	}
+
+	okLn := serveMockSocks(socksOK)
+	defer okLn.Close()
+	c, err := dialUDPViaSOCKS5(context.Background(), okLn.Addr().String(), "198.51.100.9:1194", 3*time.Second)
+	if err != nil {
+		t.Fatalf("dialUDPViaSOCKS5 failed: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write([]byte("openvpn-ping")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	got := make([]byte, 256)
+	n, err := c.Read(got)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	want := []byte("198.51.100.9:1194|openvpn-ping")
+	if !bytes.Equal(got[:n], want) {
+		t.Fatalf("UDP roundtrip got %q, want %q", got[:n], want)
+	}
+
+	rejLn := serveMockSocks(socksRefused)
+	defer rejLn.Close()
+	_, err = dialUDPViaSOCKS5(context.Background(), rejLn.Addr().String(), "198.51.100.9:1194", 3*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "未开启 UDP 转发") {
+		t.Fatalf("UDP 被拒绝时应返回明确错误，got: %v", err)
+	}
+}
+
+func TestSpeedProbeFallbackOnHTTP429(t *testing.T) {
+	if !shouldFallbackSpeedSource("没有收到数据（状态: HTTP 429）") {
+		t.Fatal("HTTP 429 必须触发备用测速源回退")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/__down") {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		if r.URL.Path == "/files/10Mb.dat" {
+			w.WriteHeader(http.StatusOK)
+			chunk := make([]byte, 32<<10)
+			for i := 0; i < 64; i++ {
+				if _, werr := w.Write(chunk); werr != nil {
+					return
+				}
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				time.Sleep(30 * time.Millisecond)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	// 验证 primary path 返回 HTTP 429，备用 path 成功测出速率（明文空 tlsHost 测试通路）。
+	openPlain := func(dctx context.Context) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(dctx, "tcp", srv.Listener.Addr().String())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	bps429, note429 := speedProbePathViaTO(ctx, openPlain, "", fmt.Sprintf("/__down?bytes=%d", 1<<20),
+		2, 200*time.Millisecond, 600*time.Millisecond, 2*time.Second)
+	if bps429 != 0 || !shouldFallbackSpeedSource(note429) {
+		t.Fatalf("主源 429 探测异常: bps=%d note=%q", bps429, note429)
+	}
+	bpsOK, noteOK := speedProbePathViaTO(ctx, openPlain, "", "/files/10Mb.dat",
+		2, 200*time.Millisecond, 800*time.Millisecond, 2*time.Second)
+	if bpsOK <= 0 {
+		t.Fatalf("备用测速路径应返回正带宽，got bps=%d note=%q", bpsOK, noteOK)
 	}
 }
