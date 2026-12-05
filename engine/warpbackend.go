@@ -2903,10 +2903,10 @@ func (b *warpBackend) SubExitDelay() (int64, bool) {
 	if ports == nil || ports.api <= 0 || ports.group == "" {
 		return 0, false
 	}
-	u := fmt.Sprintf("http://127.0.0.1:%d/proxies/%s/delay?timeout=3000&url=%s",
+	u := fmt.Sprintf("http://127.0.0.1:%d/proxies/%s/delay?timeout=5000&url=%s",
 		ports.api, url.PathEscape(ports.group),
-		url.QueryEscape("http://www.gstatic.com/generate_204"))
-	cli := &http.Client{Timeout: 4 * time.Second}
+		url.QueryEscape(subout.DelayProbeURL))
+	cli := &http.Client{Timeout: 6 * time.Second}
 	resp, err := cli.Get(u)
 	if err != nil {
 		return 0, false
@@ -4457,10 +4457,19 @@ func (b *warpBackend) releaseLeftoverTunFD() (int, bool) {
 }
 
 func (b *warpBackend) Close() error {
+	warp.SetOpenVPNLocalAddr("")
 	b.mu.Lock()
 	sess := b.session
 	b.session = nil
+	isNativeOVPN := b.subEgressKind == "openvpn" && b.subPorts != nil
+	if isNativeOVPN {
+		b.subPorts = nil
+		b.subEgressKind = ""
+	}
 	b.mu.Unlock()
+	if isNativeOVPN {
+		subout.Stop()
+	}
 	if sess == nil {
 		// 没有会话 = 上一次连接是失败的：失败路径已经尽力关过 fd，这里是第二道
 		// 保险（例如用户在「连接失败」状态下直接点断开）。已经被设备接管时

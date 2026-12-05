@@ -130,18 +130,18 @@ func renderWARPBase(b *WARPBase) (map[string]any, error) {
 		allowed = append(allowed, "::/0")
 	}
 	peer := map[string]any{
-		"server":               host,
-		"port":                 port,
-		"public-key":           b.PeerPublicKey,
-		"allowed-ips":          allowed,
-		"persistent-keepalive": 25,
+		"server":      host,
+		"port":        port,
+		"public-key":  b.PeerPublicKey,
+		"allowed-ips": allowed,
 	}
 	p := map[string]any{
-		"name":        warpBaseName,
-		"type":        "wireguard",
-		"private-key": b.PrivateKey,
-		"udp":         true,
-		"peers":       []map[string]any{peer},
+		"name":                 warpBaseName,
+		"type":                 "wireguard",
+		"private-key":          b.PrivateKey,
+		"persistent-keepalive": 25,
+		"udp":                  true,
+		"peers":                []map[string]any{peer},
 	}
 	if strings.TrimSpace(b.Address4) != "" {
 		p["ip"] = b.Address4

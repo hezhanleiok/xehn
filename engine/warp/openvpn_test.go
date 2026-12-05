@@ -224,3 +224,50 @@ func TestUpstreamProxyDisablesTactics(t *testing.T) {
 		t.Fatal("WARP 前置不应关闭 tactics（那条路上 tactics 正常，关掉会丢参数）")
 	}
 }
+
+func TestNormalizeOpenVPNProtoAndParseClientVariants(t *testing.T) {
+	cases := map[string]string{
+		"tcp":         ovpn.ProtoTCP,
+		"tcp-client":  ovpn.ProtoTCP,
+		"TCP4-CLIENT": ovpn.ProtoTCP,
+		"tcp6":        ovpn.ProtoTCP,
+		"udp":         ovpn.ProtoUDP,
+		"udp4":        ovpn.ProtoUDP,
+		"udp6":        ovpn.ProtoUDP,
+		"":            ovpn.ProtoUDP,
+	}
+	for in, want := range cases {
+		if got := NormalizeOpenVPNProto(in); got != want {
+			t.Fatalf("NormalizeOpenVPNProto(%q) = %q, want %q", in, got, want)
+		}
+		raw := strings.Replace(sampleVPNGateConfig, "proto tcp", "proto "+in, 1)
+		if in == "" {
+			raw = strings.Replace(sampleVPNGateConfig, "proto tcp\n", "", 1)
+		}
+		cfg, err := ParseOpenVPNConfig(raw)
+		if err != nil {
+			t.Fatalf("ParseOpenVPNConfig(%q) err: %v", in, err)
+		}
+		if cfg.Proto != want {
+			t.Fatalf("ParseOpenVPNConfig(%q).Proto = %q, want %q", in, cfg.Proto, want)
+		}
+	}
+}
+
+func TestProbeResultForSpeedDoesNotFailZeroBpsAfterHandshake(t *testing.T) {
+	dur, bps, stage, err := probeResultForSpeed(1234, 0, "首字节超时")
+	if err != nil {
+		t.Fatalf("握手成功但测不出速度不应返回 error（会误拉黑节点），got %v", err)
+	}
+	if dur != 1234 || bps != 0 || stage != "首字节超时" {
+		t.Fatalf("unexpected probeResultForSpeed: dur=%v bps=%d stage=%q", dur, bps, stage)
+	}
+	dur, bps, stage, err = probeResultForSpeed(500, 0, "")
+	if err != nil || dur != 500 || bps != 0 || stage == "" {
+		t.Fatalf("empty stage fallback broken: dur=%v bps=%d stage=%q err=%v", dur, bps, stage, err)
+	}
+	dur, bps, stage, err = probeResultForSpeed(500, 256000, "")
+	if err != nil || dur != 500 || bps != 256000 || stage != "" {
+		t.Fatalf("positive speed result broken: dur=%v bps=%d stage=%q err=%v", dur, bps, stage, err)
+	}
+}

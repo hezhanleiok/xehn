@@ -1378,10 +1378,12 @@ func (e *Engine) SetVPNState(up bool) {
 func (e *Engine) SetProtector(p Protector) {
 	if p == nil {
 		warp.SetProtector(nil)
+		subout.SetSocketHook(nil)
 		return
 	}
 	warp.SetProtector(protectorFunc(func(fd int) bool { return p.Protect(fd) }))
-	e.sess.logf("[engine] socket protector 已安装")
+	subout.SetSocketHook(warp.ProtectControl)
+	e.sess.logf("[engine] socket protector 已安装（含 mihomo 内核出站保护）")
 }
 
 // protectorFunc adapts the bound interface to the package-internal one without

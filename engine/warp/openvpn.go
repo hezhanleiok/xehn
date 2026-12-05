@@ -96,6 +96,22 @@ type OpenVPNConfig struct {
 	PingRestart  int
 }
 
+// NormalizeOpenVPNProto 把 OpenVPN 的 proto 字段归一成 "tcp" / "udp"。
+//
+// VPN Gate 与 RiseupVPN 的配置普遍写 tcp-client / udp4 / tcp6-client，而
+// mihomo 的 transport/openvpn 只认精确的 "tcp" / "udp"（见 ovpn.ProtoTCP /
+// ovpn.ProtoUDP）。之前只有原生出站那条路做了归一化，节点探测与包泵没有对齐，
+// 导致 tcp-client 节点在 0.0s 报「不支持的 OpenVPN 传输协议 "tcp-client"」。
+func NormalizeOpenVPNProto(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "tcp", "tcp-client", "tcp4", "tcp4-client", "tcp6", "tcp6-client":
+		return ovpn.ProtoTCP
+	case "udp", "udp4", "udp6", "":
+		return ovpn.ProtoUDP
+	}
+	return strings.ToLower(strings.TrimSpace(p))
+}
+
 // ParseOpenVPNConfig 解析 .ovpn 文本。
 //
 // 只认 VPN Gate 实际会用到的指令；未知指令一律忽略（OpenVPN 配置里大量
@@ -172,7 +188,7 @@ func ParseOpenVPNConfig(text string) (OpenVPNConfig, error) {
 				}
 			}
 		case "proto":
-			c.Proto = strings.ToLower(arg(1))
+			c.Proto = NormalizeOpenVPNProto(arg(1))
 		case "cipher":
 			c.Cipher = arg(1)
 		case "auth":
@@ -216,7 +232,7 @@ func (c OpenVPNConfig) clientConfig() (*ovpn.ClientConfig, error) {
 	cfg := &ovpn.ClientConfig{
 		RemoteHost:   c.RemoteHost,
 		RemotePort:   uint16(c.RemotePort),
-		Proto:        c.Proto,
+		Proto:        NormalizeOpenVPNProto(c.Proto),
 		Dev:          c.Dev,
 		Cipher:       c.Cipher,
 		Auth:         c.Auth,
@@ -1311,13 +1327,7 @@ func ProbeOpenVPNSpeed(
 	}()
 	bps, stage := measureThroughOpenVPN(client, push, budget)
 	closed = true
-	if bps <= 0 {
-		if stage == "" {
-			stage = "握手成功但未转发流量"
-		}
-		return elapsed, 0, stage, errors.New(stage)
-	}
-	return elapsed, bps, stage, nil
+	return probeResultForSpeed(elapsed, bps, stage)
 }
 
 // ProbeOpenVPNSpeedViaSOCKS 与 ProbeOpenVPNSpeed 相同，但外层连接走本地 SOCKS5。
@@ -1344,11 +1354,18 @@ func ProbeOpenVPNSpeedViaSOCKS(
 	}()
 	bps, stage := measureThroughOpenVPN(client, push, budget)
 	closed = true
+	return probeResultForSpeed(elapsed, bps, stage)
+}
+
+// probeResultForSpeed 统一整理「握手成功 + 下载测速」的返回口径：
+// bps <= 0 时保留 stage 作为诊断原因，err 返回 nil，避免把已通过握手的
+// 可用节点误判成失败并拉黑（与 TestOpenVPNNodes 的 p.Note 分支对齐）。
+func probeResultForSpeed(elapsed time.Duration, bps int64, stage string) (time.Duration, int64, string, error) {
 	if bps <= 0 {
 		if stage == "" {
-			stage = "握手成功但未转发流量"
+			stage = "测速端点不可达或节点较慢"
 		}
-		return elapsed, 0, stage, errors.New(stage)
+		return elapsed, 0, stage, nil
 	}
 	return elapsed, bps, stage, nil
 }
@@ -1380,7 +1397,7 @@ func probeOpenVPNHandshakeViaSOCKS(
 	}
 	return probeOpenVPNHandshakeWith(ctx, configText, timeout, "经订阅节点",
 		func(dctx context.Context, proto, addr string, t time.Duration) (net.Conn, error) {
-			if proto != ovpn.ProtoTCP {
+			if NormalizeOpenVPNProto(proto) != ovpn.ProtoTCP {
 				// SOCKS5 只做 TCP CONNECT，UDP 节点经它没法拨（与连接路径同一条限制）。
 				return nil, errors.New("订阅模式下只支持 TCP 节点")
 			}
@@ -1410,7 +1427,7 @@ func probeOpenVPNHandshakeWith(
 		return nil, nil, 0, fmt.Errorf("%s 连接节点失败: %w", via, err)
 	}
 	packetIO := ovpn.NewDatagramPacketIO(conn)
-	if cfgText.Proto == ovpn.ProtoTCP {
+	if NormalizeOpenVPNProto(cfgText.Proto) == ovpn.ProtoTCP {
 		tuneCarrierConn(conn)
 		packetIO = ovpn.NewTCPPacketIO(conn)
 	}
@@ -1492,11 +1509,11 @@ func measureThroughOpenVPN(client *ovpn.Client, push *ovpn.PushReply, budget tim
 		forceClose()
 	}()
 
-	bps, note := probeDownloadBps(stack, 8500*time.Millisecond)
+	bps, note := probeDownloadBps(stack, 7500*time.Millisecond)
 	if bps > 0 {
 		return bps, ""
 	}
-	if bps2, note2 := probeDownloadBpsSlow(stack, 7500*time.Millisecond); bps2 > 0 {
+	if bps2, note2 := probeDownloadBpsSlow(stack, 6500*time.Millisecond); bps2 > 0 {
 		return bps2, ""
 	} else if note2 != "" {
 		note = note2
@@ -1516,29 +1533,68 @@ func measureThroughOpenVPN(client *ovpn.Client, push *ovpn.PushReply, budget tim
 // 1 MiB 在 17 Mbps 的线路上 0.5 秒就读完，样本必然落在慢启动段里。
 const probeSpeedHost = "speed.cloudflare.com"
 
-// probeSpeedIP 缓存测速端点的 IPv4 解析结果。
+// probeSpeedFallbackIPv4 是经过线上加密 DNS 验证的 speed.cloudflare.com 任播 IPv4 兜底，
+// 仅在隧道内 DNS 超时且尚未缓存到可信解析结果时使用（TLS 仍严格校验证书与 SNI）。
+const probeSpeedFallbackIPv4 = "162.159.140.220"
+
+// probeSpeedIP 缓存经可信隧道 DNS 解析到的测速端点 IPv4。
+// 只允许从隧道内（或直连未建黑洞 tun 时已验证）的结果写入，避免国内宿主 DNS 污染
+// 永久锁死整个进程的测速探测。
 var probeSpeedIP atomic.Value
 
-// lookupProbeSpeedIP 用**主机** DNS 解析测速端点。
-//
-// 为什么不用隧道里的解析：探测阶段系统 VPN 还没建立，主机 DNS 一定可用；而经节点
-// 的 DNS 经常不通（VPN Gate 节点普遍不转发 UDP 53）。那会让测速「6 秒一个字节都
-// 收不到」，表现就是握手成功、速度永远显示「未测」—— 真机里澳大利亚节点就是这样。
+func seedProbeSpeedIP(raw string) string {
+	ip := net.ParseIP(strings.TrimSpace(raw))
+	if ip == nil {
+		return ""
+	}
+	v4 := ip.To4()
+	if v4 == nil || v4.IsLoopback() || v4.IsPrivate() || v4.IsUnspecified() {
+		return ""
+	}
+	s := v4.String()
+	probeSpeedIP.Store(s)
+	return s
+}
+
+func resolveProbeSpeedIP(ctx context.Context, st *ipStack) string {
+	if v, ok := probeSpeedIP.Load().(string); ok && v != "" {
+		return v
+	}
+	if st != nil && st.tnet != nil {
+		rctx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+		ips, err := st.tnet.LookupContextHost(rctx, probeSpeedHost)
+		cancel()
+		if err == nil {
+			for _, candidate := range ips {
+				if s := seedProbeSpeedIP(candidate); s != "" {
+					return s
+				}
+			}
+		}
+	}
+	return probeSpeedFallbackIPv4
+}
+
+// lookupProbeSpeedIP 返回测速端点 IPv4（不把未验证的宿主污染地址持久化）。
+// 当系统 tunFD 已开启但宿主路由可能尚无对端或受污染时，优先使用隧道内解析缓存，
+// 宿主解析失败时回退至任播地址。
 func lookupProbeSpeedIP() string {
 	if v, ok := probeSpeedIP.Load().(string); ok && v != "" {
 		return v
 	}
-	ips, err := net.LookupIP(probeSpeedHost)
-	if err != nil {
-		return ""
-	}
-	for _, ip := range ips {
-		if v4 := ip.To4(); v4 != nil {
-			probeSpeedIP.Store(v4.String())
-			return v4.String()
+	if tunFD <= 0 {
+		lctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		ips, err := net.DefaultResolver.LookupIP(lctx, "ip4", probeSpeedHost)
+		cancel()
+		if err == nil {
+			for _, ip := range ips {
+				if v4 := ip.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsPrivate() && !v4.IsUnspecified() {
+					return v4.String()
+				}
+			}
 		}
 	}
-	return ""
+	return probeSpeedFallbackIPv4
 }
 
 // probeDownloadBps 经 netstack 用**多流并发**下载一段并算出稳态字节/秒。
@@ -1674,7 +1730,7 @@ func handshakeOpenVPNConn(
 	handshakeTimeout time.Duration,
 ) (*ovpn.Client, *ovpn.PushReply, error) {
 	packetIO := ovpn.NewDatagramPacketIO(conn)
-	if cfg.Proto == ovpn.ProtoTCP {
+	if NormalizeOpenVPNProto(cfg.Proto) == ovpn.ProtoTCP {
 		tuneCarrierConn(conn)
 		packetIO = ovpn.NewTCPPacketIO(conn)
 	}
@@ -1752,7 +1808,7 @@ func dialOpenVPNUpstream(
 	if socksAddr := strings.TrimSpace(o.UnderlaySocks); socksAddr != "" {
 		// 订阅模式：载荷是「经订阅节点的 SOCKS5」，不建 WARP 上游。
 		// 与电脑版 `dialer-proxy: <订阅节点>` 等价（数据先经节点再拨 VPN Gate）。
-		if cfg.Proto != ovpn.ProtoTCP {
+		if NormalizeOpenVPNProto(cfg.Proto) != ovpn.ProtoTCP {
 			return nil, nil, nil, errors.New("订阅模式下 OpenVPN 出口只支持 TCP 节点（UDP 需要 netstack 前置，暂不支持）")
 		}
 		under = &Session{}
@@ -1800,7 +1856,7 @@ func dialThroughStack(ctx context.Context, stack *ipStack, proto, addr string, t
 	dialCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	switch proto {
+	switch NormalizeOpenVPNProto(proto) {
 	case ovpn.ProtoTCP:
 		conn, err := stack.tnet.DialContext(dialCtx, "tcp", addr)
 		if err != nil {

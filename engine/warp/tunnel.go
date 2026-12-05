@@ -189,10 +189,11 @@ func newWGTunnel(awg bool) (*wgTunnel, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Not conn.NewDefaultBind(): its BatchSize is 128 on Linux, so wireguard-go
-	// holds a batch of MaxMessageSize buffers per receive routine per tunnel -
-	// measured as 96% of the live heap, and the whole reason the memory limit
-	// costs CPU. A scan pushes a trickle of packets, so the batch buys nothing.
+	// Not conn.NewDefaultBind(): its BatchSize is 128 on Linux, so each receive
+	// routine would pre-allocate 128 MaxMessageSize buffers during multi-tunnel scans.
+	// deviceBind uses a balanced BatchSize=16 (recvmmsg/sendmmsg on Android/Linux)
+	// plus SO_BINDTODEVICE + VpnService.protect, cutting syscall overhead in bursts
+	// without inflating heap memory.
 	// 默认直连主机：socket 绑到系统接口（SO_BINDTODEVICE + protect）。内层
 	// 隧道（outer != nil）则把 UDP 包送进外层隧道的 netstack，而不是主机栈。
 	var bind conn.Bind = conn.Bind(newDeviceBind(scanInterface))
@@ -299,12 +300,17 @@ func tunnelConnect(ctx context.Context, t tunnel, ip netip.Addr, timeout time.Du
 // 用 4 流而不是 1 流：单流受窗口/拥塞控制影响极大（真机 1 流 16 KB/s、4 流
 // 763 KB/s），单流数字会把好端点误判成坏端点。
 func measureUnderlayBps(ctx context.Context, tn tunnel, streams int, timeout time.Duration) int64 {
+	bps, _ := measureUnderlayBpsReason(ctx, tn, streams, timeout)
+	return bps
+}
+
+func measureUnderlayBpsReason(ctx context.Context, tn tunnel, streams int, timeout time.Duration) (int64, string) {
 	if tn == nil {
-		return 0
+		return 0, "隧道未建立"
 	}
 	st := tn.stack()
 	if st == nil || st.tnet == nil {
-		return 0
+		return 0, "测速网络栈未就绪"
 	}
 	if streams <= 0 {
 		streams = 4
@@ -312,19 +318,16 @@ func measureUnderlayBps(ctx context.Context, tn tunnel, streams int, timeout tim
 	if timeout <= 0 {
 		timeout = 6 * time.Second
 	}
-	ip := lookupProbeSpeedIP()
+	ip := resolveProbeSpeedIP(ctx, st)
 	open := func(dctx context.Context) (net.Conn, error) {
-		addr := net.JoinHostPort(probeSpeedHost, "443")
-		if ip != "" {
-			addr = net.JoinHostPort(ip, "443")
-		}
+		addr := net.JoinHostPort(ip, "443")
 		return st.tnet.DialContext(dctx, "tcp", addr)
 	}
 	dctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	bps, _ := speedProbeVia(dctx, open, probeSpeedHost, streams,
+	bps, why := speedProbeVia(dctx, open, probeSpeedHost, streams,
 		500*time.Millisecond, 1200*time.Millisecond)
-	return bps
+	return bps, why
 }
 
 func probeEndpoint(ctx context.Context, t tunnel, endpoint string, timeout time.Duration, pings int, wantMeta bool) (tr metaResult, rtt time.Duration, loss float32, torn, ok bool) {

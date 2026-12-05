@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 )
 
 func warpBaseFixture() *WARPBase {
@@ -85,6 +87,24 @@ func TestWARPBaseRendersKernelOutbound(t *testing.T) {
 	}
 	if strings.Contains(yamlText, "dialer-proxy: warp-bridge") {
 		t.Fatalf("出口仍然指向了 SOCKS 桥：\n%s", yamlText)
+	}
+	// persistent-keepalive 必须在 wireguard 出站顶层，而不是塞进 peers[] 里（否则 mihomo WireGuardOption 读不到）。
+	var parsed struct {
+		Proxies []map[string]any `yaml:"proxies"`
+	}
+	if err := yaml.Unmarshal([]byte(yamlText), &parsed); err != nil || len(parsed.Proxies) == 0 {
+		t.Fatalf("yaml unmarshal failed: %v", err)
+	}
+	wb := parsed.Proxies[0]
+	if ka, _ := wb["persistent-keepalive"].(int); ka != 25 {
+		t.Fatalf("顶层 persistent-keepalive = %v，期望 25", wb["persistent-keepalive"])
+	}
+	if peers, ok := wb["peers"].([]any); ok && len(peers) > 0 {
+		if p0, ok := peers[0].(map[string]any); ok {
+			if _, dup := p0["persistent-keepalive"]; dup {
+				t.Fatalf("persistent-keepalive 不应放在 peers[0] 里：%v", p0)
+			}
+		}
 	}
 
 	// 4) 内核真的能解析这份配置（字段名/类型错都会在这里失败）。

@@ -85,25 +85,34 @@ func TestApplyExitMetaIgnoresWhenNotConnected(t *testing.T) {
 	}
 }
 
-// TestKernelWARPBaseStaysOff 守「暂时不要把 WARP 渲染成内核出站」（0.2.105）。
-//
-// 0.2.104 试过一次，真机日志证明它连不上：三个中继全部
-// 「出口在 32s 内没能开始转发: Timeout」，而 [WG](warp-base) 明明已经 up。
-// 最可能的原因写在调用点：同一把账号密钥同时跑两条 WARP 会话（本引擎 netstack
-// 一条、mihomo 一条），Cloudflare 按 key 绑会话，第二条起不来。
-//
-// 在「让 netstack 彻底让位」这件事做完、并且有可复现验证之前，这条必须保持关。
-func TestKernelWARPBaseStaysOff(t *testing.T) {
-	b, err := os.ReadFile("egress_native_warp_openvpn.go")
+// TestKernelWARPBaseHandoffGuards 守住 WARP 前置移交 mihomo 原生 wireguard 出站的
+// 三条前置前提，防止退回 0.2.104 真机超时的现场：
+//  1. 必须在起内核前 baseSess.Close() 让位（绝不同一私钥并存两条会话）；
+//  2. SetProtector 必须接入 subout.SetSocketHook(warp.ProtectControl)（进程留在隧道内时
+//     mihomo 自建的 wireguard UDP socket 也必须 VpnService.protect，否则自环进 tun）；
+//  3. 启动内核前同步写入 198.18.0.1 让 HostStackProbeInTunnel 识别正确地址。
+func TestKernelWARPBaseHandoffGuards(t *testing.T) {
+	egressBytes, err := os.ReadFile("egress_native_warp_openvpn.go")
 	if err != nil {
-		t.Fatalf("读源码失败: %v", err)
+		t.Fatalf("读 egress_native_warp_openvpn.go 失败: %v", err)
 	}
-	src := string(b)
-	if !strings.Contains(src, "var warpBase *subout.WARPBase // 保持 nil") {
-		t.Fatal("warpBase 不再是显式 nil：内核出站又被接回去了？" +
-			"接之前先解决「同一把 key 两条会话」的问题，并拿出可复现的验证")
+	egressSrc := string(egressBytes)
+	idxClose := strings.Index(egressSrc, "baseSess.Close()")
+	idxKernel := strings.Index(egressSrc, "b.startNativeWARPOpenVPNKernel(")
+	if idxClose < 0 || idxKernel < 0 || idxClose > idxKernel {
+		t.Fatalf("WARPBase 交接必须在 startNativeWARPOpenVPNKernel 之前调用 baseSess.Close()（close=%d, kernel=%d）",
+			idxClose, idxKernel)
 	}
-	if strings.Contains(src, "warp.CurrentEgressBase()") {
-		t.Fatal("又把账号交给内核出站了：0.2.104 的失败就是这一步")
+	if !strings.Contains(egressSrc, `warp.SetOpenVPNLocalAddr("198.18.0.1")`) {
+		t.Fatal("WARP + OpenVPN 启动前必须 SetOpenVPNLocalAddr(\"198.18.0.1\")")
+	}
+
+	engBytes, err := os.ReadFile("engine.go")
+	if err != nil {
+		t.Fatalf("读 engine.go 失败: %v", err)
+	}
+	engSrc := string(engBytes)
+	if !strings.Contains(engSrc, "subout.SetSocketHook(warp.ProtectControl)") {
+		t.Fatal("SetProtector 必须同步安装 subout.SetSocketHook(warp.ProtectControl)，否则内核 WireGuard 出站会被系统 tun 抓回去")
 	}
 }

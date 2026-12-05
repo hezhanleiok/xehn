@@ -17,11 +17,24 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"syscall"
 
+	"github.com/metacubex/mihomo/component/dialer"
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/log"
 )
+
+// SetSocketHook 注册（或传入 nil 清空）mihomo 内核底层创建非回环出站 socket 的保护钩子
+// （在 Android 上接入 VpnService.protect），使内置 wireguard 等出站在进程不被排除出 VPN 时
+// 也能安全绕开系统 tun，不再「自己抓自己」。
+func SetSocketHook(fn func(network, address string, c syscall.RawConn) error) {
+	if fn == nil {
+		dialer.DefaultSocketHook = nil
+		return
+	}
+	dialer.DefaultSocketHook = dialer.SocketControl(fn)
+}
 
 var (
 	mu      sync.Mutex

@@ -91,26 +91,41 @@ func scanUnderlaySpeeds(ctx context.Context, awg bool, cands []netip.Addr, port,
 
 	deadline := time.Now().Add(budget)
 	var best endpointPick
-	tried := 0
+	measured := 0
+	// 握手超时的候选不占满「实测测速名额」，但限制总握手轮数不超过 tries*2（或 6 个）
+	// 且严格受 15s budget 封顶，避免前 3 个刚好碰到坏 IP 就放弃整轮择优。
+	attempts := 0
+	maxAttempts := tries * 2
+	if maxAttempts < 6 {
+		maxAttempts = 6
+	}
 	for _, ip := range cands {
-		if tried >= tries || ctx.Err() != nil || time.Now().After(deadline) {
+		if measured >= tries || attempts >= maxAttempts || ctx.Err() != nil || time.Now().After(deadline) {
 			break
 		}
 		endpoint := net.JoinHostPort(ip.String(), strconv.Itoa(port))
 		if bps, ok := known[endpoint]; ok && bps > 0 {
 			// 已经有实测值，不必重复测。
-			tried++
+			attempts++
+			measured++
 			if bps > best.Bps {
 				best = endpointPick{Endpoint: endpoint, Bps: bps}
 			}
 			continue
 		}
-		tried++
-		bps := measureOneEndpoint(ctx, awg, endpoint)
+		attempts++
+		bps, why := measureOneEndpoint(ctx, awg, endpoint)
 		if bps > 0 {
+			measured++
+			if known != nil && bps > known[endpoint] {
+				known[endpoint] = bps
+			}
 			report(fmt.Sprintf("上游择优：%s 实测 ≈%d KB/s", endpoint, bps/1024))
 		} else {
-			report(fmt.Sprintf("上游择优：%s 测不出速度（跳过）", endpoint))
+			if why == "" {
+				why = "未拿到下载字节"
+			}
+			report(fmt.Sprintf("上游择优：%s 测不出速度（%s，跳过）", endpoint, why))
 		}
 		prevBest := best.Bps
 		if bps > best.Bps {
@@ -128,19 +143,19 @@ func scanUnderlaySpeeds(ctx context.Context, awg bool, cands []netip.Addr, port,
 }
 
 // measureOneEndpoint 起一条临时 netstack 会话量这个端点的吞吐。
-// 调用方必须已经持有 underlay 门并把 tunFD 置 0。
-func measureOneEndpoint(ctx context.Context, awg bool, endpoint string) int64 {
+// 调用方必须已经持有 underlay 门并把 tunFD 置 0，且不能已有同私钥的活跃隧道。
+func measureOneEndpoint(ctx context.Context, awg bool, endpoint string) (int64, string) {
 	tn, err := newWGTunnel(awg)
 	if err != nil {
-		return 0
+		return 0, fmt.Sprintf("建测速隧道失败: %v", err)
 	}
 	defer tn.Close()
 	// 2s 够 Cloudflare 边缘（真机成功握手多在 0.3–1.2s）；给 3s 会让一台
 	// 全部候选都超时的机器多花几十秒。
 	if !tn.handshake(ctx, endpoint, 2*time.Second) {
-		return 0
+		return 0, "握手 2s 超时"
 	}
-	return measureUnderlayBps(ctx, tn, 4, probeEndpointBudget)
+	return measureUnderlayBpsReason(ctx, tn, 4, probeEndpointBudget)
 }
 
 // spreadBySubnet 保留首元素（缓存里排最前的端点），其余按「第一次出现的

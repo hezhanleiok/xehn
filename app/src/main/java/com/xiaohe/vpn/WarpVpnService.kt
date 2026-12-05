@@ -1188,7 +1188,14 @@ class WarpVpnService : VpnService() {
                 for (n in ranked) {
                     if (size >= 3) break
                     if (n.id == first.id) continue
-                    if (n.country != first.country) continue
+                    // 统一按 ISO 国家码（cc）匹配同国备选，避免 RiseupVPN 等源把城市/区域名
+                    // 填进 country 导致整组备选被误过滤掉。
+                    val same = if (first.cc.isNotBlank()) {
+                        n.cc.equals(first.cc, ignoreCase = true)
+                    } else {
+                        n.country == first.country
+                    }
+                    if (!same) continue
                     add(n)
                 }
             }

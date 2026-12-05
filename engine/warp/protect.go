@@ -2,15 +2,35 @@ package warp
 
 import (
 	"net"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
-// protectControlFn 适配 net.ListenConfig.Control 的签名，让每个新 socket
-// 在创建那一刻就被排除出系统 VPN（安卓）。
-func protectControlFn(_, _ string, c syscall.RawConn) error {
+func shouldProtectAddress(address string) bool {
+	if address != "" {
+		if host, _, err := net.SplitHostPort(address); err == nil {
+			if ip := net.ParseIP(strings.TrimSpace(host)); ip != nil && ip.IsLoopback() {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ProtectControl 适配 net.ListenConfig.Control / mihomo DefaultSocketHook 签名，
+// 让所有非回环 socket 在创建那一刻就被 VpnService.protect 排除出系统 VPN。
+// 回环地址（127.0.0.1 / ::1）跳过 protect，确保本地代理与内核 API 不受影响。
+func ProtectControl(_, address string, c syscall.RawConn) error {
+	if !shouldProtectAddress(address) {
+		return nil
+	}
 	return protectControl(c)
+}
+
+func protectControlFn(network, address string, c syscall.RawConn) error {
+	return ProtectControl(network, address, c)
 }
 
 // socketProtector keeps one socket out of the VPN.

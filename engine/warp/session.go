@@ -266,6 +266,48 @@ func stackDialedAlive(tn tunnel) bool {
 func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error) {
 	// 上次成功的端点优先试（IP 与端口都提前），见 Options.Prefer。
 	o.Ports = preferPortFirst(o.Ports, o.Prefer)
+	cands, err := candidates(o)
+	if err != nil {
+		return nil, err
+	}
+	o.report(fmt.Sprintf("候选端点 %d 个 × 端口 %v（%s），预算 %s", len(cands), o.Ports, o.Proto, o.Budget))
+	deadline := time.Now().Add(o.Budget)
+
+	// fd 模式（系统 VPN / 纯 WARP）的上游择优 —— 见 endpoint_speed.go。
+	//
+	// **必须在 newTunnel(run) 建立 fd 隧道之前完成**：如果先建 fd 隧道，同一个
+	// WARP 账号私钥同时存在两条活跃 WireGuard 设备，会互相竞争对端会话并把刚建好
+	// 的状态踢乱。
+	var pick endpointPick
+	if o.MinSpeedBps > 0 && tunFD > 0 && o.Endpoint == "" && len(o.Ports) > 0 && len(cands) > 0 {
+		budget := 15 * time.Second
+		if left := time.Until(deadline); left < budget {
+			budget = left
+		}
+		if budget > 5*time.Second {
+			if o.KnownBps == nil {
+				o.KnownBps = make(map[string]int64, 4)
+			}
+			pick = scanUnderlaySpeeds(ctx, run.isAWG(), cands, o.Ports[0],
+				o.SpeedTries, budget, o.KnownBps, o.report)
+			if pick.Bps > 0 {
+				o.KnownBps[pick.Endpoint] = pick.Bps
+				if a, pok := parseEndpointIP(pick.Endpoint); pok {
+					a = a.Unmap()
+					head := make([]netip.Addr, 0, len(cands))
+					head = append(head, a)
+					for _, ip := range cands {
+						if ip != a {
+							head = append(head, ip)
+						}
+					}
+					cands = head
+					o.report(fmt.Sprintf("本轮从最快的 %s（≈%d KB/s）开始", pick.Endpoint, pick.Bps/1024))
+				}
+			}
+		}
+	}
+
 	tn, err := newTunnel(run)
 	if err != nil {
 		return nil, fmt.Errorf("初始化 %s 隧道失败: %w", o.Proto, err)
@@ -278,15 +320,9 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 		}
 	}()
 
-	cands, err := candidates(o)
-	if err != nil {
-		return nil, err
-	}
-	o.report(fmt.Sprintf("候选端点 %d 个 × 端口 %v（%s），预算 %s", len(cands), o.Ports, o.Proto, o.Budget))
 	// 端口在外层、端点在内存：先在同一个端口上把候选试一遍，再换端口。
 	// 这样「端口被墙」的网络能在第一轮就排掉端口，而不用为每个端点把
 	// 四个端口都等一遍。
-	deadline := time.Now().Add(o.Budget)
 	attempts := 0
 	var lastErr error
 
@@ -316,48 +352,6 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 	addProven(o.Prefer)
 	for _, p := range o.PreferList {
 		addProven(p)
-	}
-
-	// fd 模式（系统 VPN / 纯 WARP）的上游择优 —— 见 endpoint_speed.go。
-	//
-	// 只有「没有进程内 stack」时才需要它：有 stack 的话，下面每一轮本来就在用
-	// measureUnderlayBps 比速度。fd 模式比不了，所以在这之前先用临时 netstack
-	// 会话量几个候选，把最快的排到最前。
-	//
-	// 必须在端口/端点循环之前跑完：它要临时把 tunFD 置 0，不能和 fd 隧道
-	// 同时握手（同一个 WARP 账号两条会话同时握手会把刚建好的那条踢掉）。
-	var pick endpointPick
-	if o.MinSpeedBps > 0 && tunFD > 0 && o.Endpoint == "" && len(o.Ports) > 0 && len(cands) > 0 {
-		// 15s 够量 3–4 个候选（含握手）：2s 上限握手 + 2–3s 四流采样。
-		// 别给更长：连接时长是用户能直接感觉到的，而池子里的赢家通常在前
-		// 几个（缓存排前 + 相对提前停），扩大预算的边际收益很低。
-		budget := 15 * time.Second
-		if left := time.Until(deadline); left < budget {
-			budget = left
-		}
-		if budget > 5*time.Second {
-			pick = scanUnderlaySpeeds(ctx, run.isAWG(), cands, o.Ports[0],
-				o.SpeedTries, budget, o.KnownBps, o.report)
-			if pick.Bps > 0 {
-				if o.KnownBps == nil {
-					o.KnownBps = make(map[string]int64, 1)
-				}
-				o.KnownBps[pick.Endpoint] = pick.Bps
-				if a, pok := parseEndpointIP(pick.Endpoint); pok {
-					// 把它排到最前，循环里第一个就试它。
-					a = a.Unmap()
-					head := make([]netip.Addr, 0, len(cands))
-					head = append(head, a)
-					for _, ip := range cands {
-						if ip != a {
-							head = append(head, ip)
-						}
-					}
-					cands = head
-					o.report(fmt.Sprintf("本轮从最快的 %s（≈%d KB/s）开始", pick.Endpoint, pick.Bps/1024))
-				}
-			}
-		}
 	}
 
 	// accept 把一条已通过验证的隧道封装成 Session（出口信息、本地 SOCKS 都在这里）。
@@ -971,6 +965,16 @@ func (s *Session) ListenUserSocks(ctx context.Context, addr string, report func(
 		report(fmt.Sprintf("本地 SOCKS5 已监听 %s（经 WARP + 出口）", s.userLn.Addr().String()))
 	}
 	return true
+}
+
+// NewHandoffSession 创建一条交接给外部内核（如 mihomo WARPBase）后的轻量级会话句柄。
+// 它不再持有底层 wireguard netstack（tn=nil），因此不会占用同私钥的第二条会话，
+// 同时保留 Endpoint 记录以及经系统 tun 的用户 SOCKS5 共享入口能力。
+func NewHandoffSession(proto, endpoint string) *Session {
+	return &Session{
+		UnderlayProto: proto,
+		Endpoint:      endpoint,
+	}
 }
 
 // Close 拆掉隧道与本地监听。

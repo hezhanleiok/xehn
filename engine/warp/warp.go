@@ -199,3 +199,48 @@ func parseProto(p string) (protoRun, error) {
 	}
 	return protoRun{}, fmt.Errorf("invalid -proto %q: use wg, awg, masque, masque-h2 or masque-x2", p)
 }
+
+// WARPBaseParams 保存移交给内核原生 WireGuard/AmneziaWG 出站所需的全套参数。
+type WARPBaseParams struct {
+	PrivateKey    string
+	PeerPublicKey string
+	Address4      string
+	Address6      string
+	Endpoint      string
+	MTU           int
+	Jc, Jmin, Jmax int
+	I1             string
+}
+
+// BuildWARPBaseParams 根据当前加载的 WARP 账号与混淆参数构造内核出站配置。
+// 仅对 wg / awg 有效；masque / masque-h2 / wwarp 等不支持 mihomo wireguard 出站的协议返回 false。
+func BuildWARPBaseParams(proto, endpoint string, mtu int) (WARPBaseParams, bool) {
+	if endpoint == "" || warpPrivateKey == "" || warpPublicKey == "" {
+		return WARPBaseParams{}, false
+	}
+	if proto == "" {
+		proto = protoAWG
+	}
+	run, err := parseProto(proto)
+	if err != nil || run.isMASQUE() {
+		return WARPBaseParams{}, false
+	}
+	if mtu < mtuMin || mtu > mtuMax {
+		mtu = tunnelMTU
+	}
+	p := WARPBaseParams{
+		PrivateKey:    warpPrivateKey,
+		PeerPublicKey: warpPublicKey,
+		Address4:      warpAddress,
+		Address6:      warpAddressV6,
+		Endpoint:      endpoint,
+		MTU:           mtu,
+	}
+	if run.isAWG() {
+		p.Jc = awgJc
+		p.Jmin = awgJmin
+		p.Jmax = awgJmax
+		p.I1 = awgI1
+	}
+	return p, true
+}
