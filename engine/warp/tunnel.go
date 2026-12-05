@@ -23,6 +23,13 @@ import (
 type ipStack struct {
 	tnet   *netstack.Net
 	client *http.Client
+	// lastDialed 记录最近一次出口验证里「TCP 有没有真的建起来」。
+	// 上层（probe.go）拿它判断要不要用并发流量再复判一次，见
+	// egressProbeReasonStrict 里 0.2.108 的那段说明。
+	lastDialed atomic.Bool
+	// lastLiteralErr 记录最近一次 fetchLiteral 里的真实底层错误（超时/TLS/EOF 等），
+	// 让上层不再只看到笼统的「HTTPS 没有任何响应」。
+	lastLiteralErr atomic.Value // string
 }
 
 // 外层 gVisor TCP 的收/发缓冲上限。
@@ -136,6 +143,17 @@ func tunnelMTUFor(nested bool, tunMTU int) int {
 		mtu -= nestedOverhead
 	}
 	return mtu
+}
+
+// FrontMTUFor 返回「用户选定的前置协议」这条隧道给对方留出的 IP MTU。
+//
+// 出口（OpenVPN 的 tun-mtu）必须按它算，不能用常量：wwarp 是唯一会吃掉封装
+// 开销的前置（内层 1280 → 1200），其余协议本身就是最外层。
+//
+// 这是引擎里唯一需要导出 MTU 的地方 —— egress_native_openvpn*.go 在渲染出口时
+// 要把这个值减掉 OpenVPN 自己的封装预算。
+func FrontMTUFor(proto string, tunMTU int) int {
+	return tunnelMTUFor(proto == protoWWARP, tunMTU)
 }
 
 func newWGTunnel(awg bool) (*wgTunnel, error) {
@@ -394,6 +412,7 @@ func (s *ipStack) fetchReasonOpt(ctx context.Context, timeout time.Duration, str
 	litCtx, litCancel := context.WithTimeout(ctx, lit)
 	body, dialed, ok := s.fetchLiteral(litCtx, lit)
 	litCancel()
+	s.lastDialed.Store(dialed)
 	if ok {
 		return body, "", true
 	}
@@ -414,9 +433,15 @@ func (s *ipStack) fetchReasonOpt(ctx context.Context, timeout time.Duration, str
 	// 只通 TCP 就放行会让它后面每一步都失败（见 Options.RequireEgress）。
 	if dialed {
 		if strict {
+			if errMsg, _ := s.lastLiteralErr.Load().(string); errMsg != "" {
+				return "", fmt.Sprintf("隧道内 TCP 能连，但 HTTPS 无响应（%s）（数据面不可用）", errMsg), false
+			}
 			return "", "隧道内 TCP 能连，但 HTTPS 没有任何响应（数据面不可用）", false
 		}
 		return "", "隧道内 TCP 已连通，但 HTTPS 没在预算内跑完（这一跳偏慢），判为可用", true
+	}
+	if errMsg, _ := s.lastLiteralErr.Load().(string); errMsg != "" {
+		return "", fmt.Sprintf("隧道内请求失败（%s）（数据面不通）", errMsg), false
 	}
 	return "", "隧道内请求失败（数据面不通）", false
 }
@@ -447,29 +472,54 @@ func (s *ipStack) fetchLiteral(ctx context.Context, timeout time.Duration) (body
 	if len(traceIPURLs) == 0 {
 		return "", false, false
 	}
+	s.lastLiteralErr.Store("")
 	type res struct {
 		body string
 		ok   bool
+		err  string
 	}
 	ch := make(chan res, len(traceIPURLs))
 	for _, u := range traceIPURLs {
 		url := u
 		go func() {
-			b, good := fetchMeta(ctx, client, url)
-			if good {
-				if ip, _ := parseExitIPCountry(b); ip == "" {
-					good = false
-				}
+			b, err := fetchMetaErr(ctx, client, url)
+			if err != nil {
+				ch <- res{err: fmt.Sprintf("%s: %s", url, shortLiteralErr(err))}
+				return
 			}
-			ch <- res{b, good}
+			if ip, _ := parseExitIPCountry(b); ip == "" {
+				ch <- res{err: fmt.Sprintf("%s: 响应里没有 ip", url)}
+				return
+			}
+			ch <- res{body: b, ok: true}
 		}()
 	}
+	var lastErr string
 	for range traceIPURLs {
-		if r := <-ch; r.ok {
+		r := <-ch
+		if r.ok {
+			s.lastLiteralErr.Store("")
 			return r.body, true, true
 		}
+		if r.err != "" {
+			lastErr = r.err
+		}
+	}
+	if lastErr != "" {
+		s.lastLiteralErr.Store(lastErr)
 	}
 	return "", dialedFlag.Load(), false
+}
+
+func shortLiteralErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	if len(msg) > 96 {
+		return msg[:96] + "…"
+	}
+	return msg
 }
 
 // fetchHTTPSFallback queries domain-based metadata/trace endpoints inside the

@@ -1,0 +1,3 @@
+D:\soft\gopath\bin\gomobile.exe: go install golang.org/x/mobile/cmd/gobind@latest failed: exit status 1
+go: golang.org/x/mobile/cmd/gobind@latest: module golang.org/x/mobile/cmd/gobind: Get "https://proxy.golang.org/golang.org/x/mobile/cmd/gobind/@v/list": dial tcp [2607:f8b0:400e:c00::8d]:443: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.
+

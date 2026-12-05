@@ -34,7 +34,7 @@ func twoRelayEgress(t *testing.T) (*subout.EgressSpec, *nativeEgressCandidates) 
 	if alt.RemoteHost == primary.RemoteHost {
 		t.Fatal("备选没有被替换成另一个服务器，样例有问题")
 	}
-	spec, err := nativeOpenVPNEgressWithAlts(primary, []warp.OpenVPNConfig{alt}, false)
+	spec, err := nativeOpenVPNEgressWithAlts(primary, []warp.OpenVPNConfig{alt}, false, 0)
 	if err != nil {
 		t.Fatalf("渲染出口+备选失败: %v", err)
 	}

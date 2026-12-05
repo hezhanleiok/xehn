@@ -987,11 +987,22 @@ class WarpVpnService : VpnService() {
         //    现在改成「发起 → 等结果 → 按结果决定」，顺便把「节点通了但太慢」
         //    也当成一种可轮换的结果（见 connectLoop）。
         connectJob?.cancel()
-        connectJob = scope.launch {
+        // **必须显式给 IO**（0.2.106 卡顿修复）。
+        //
+        // scope 是 `SupervisorJob() + Dispatchers.Main.immediate`，以前这里没写
+        // dispatcher，于是整条连接流水线都跑在主线程上：
+        //   · `EngineBridge.vpnGateNodes()` 读盘 + 解析 98 个节点的 JSON；
+        //   · 每 200ms 一次 `EngineBridge.refresh()`（JNI + JSON）；
+        //   · 换中继/预热时一连串 JNI 调用。
+        // 与此同时 Go 侧正在扫端点、握 OpenVPN，几个核都吃满 —— 主线程连一帧
+        // 都画不完，系统判定输入超时：
+        //   ANR「Waited 5001ms for FocusEvent(hasFocus=true)」，native 栈是
+        //   ViewRootImpl.draw → ThreadedRenderer.draw → DrawFrameTask::drawFrame
+        //   （等渲染线程返回）。UI 状态走 StateFlow，换成 IO 不影响任何界面更新。
+        connectJob = scope.launch(Dispatchers.IO) {
             // 必须在协程里接住所有异常：gomobile 的 Java 代理在状态机拒绝时抛
             // `go.Universe$proxyerror: session: 状态 connecting 不能转到 connecting`，
-            // 这是 RuntimeException —— scope 跑在 Main.immediate 上，漏出去就是
-            // main 线程未捕获异常，进程直接崩（真机日志里有一整条这种闪退）。
+            // 这是 RuntimeException，漏出去会带走整个进程（真机日志里有一整条）。
             try {
                 connectLoop(e, s, proto, endpointExtra, psiphon, openvpn, generation)
             } catch (c: kotlinx.coroutines.CancellationException) {
@@ -1461,6 +1472,31 @@ class WarpVpnService : VpnService() {
         // 否则用户看到的「JP家宽03」和实际连的节点会对不上）。
         fun sortedOf(pool: List<VpnGateNode>): List<VpnGateNode> = pool.sortedWith(vpnGateNodeOrder)
 
+        // **udp 传输的节点排前面**（0.2.106）。
+        //
+        // openvpn 走 tcp 传输时是 TCP-over-TCP：应用 TCP 套在 openvpn 里，openvpn
+        // 又套在一条 TCP 上（mihomo → SOCKS 桥 → WARP netstack → 节点）。两层 TCP
+        // 各自重传、互相等待，真机同一批节点实测：
+        //
+        //	节点探测（我们的客户端 → WARP → 节点）  JP家宽02 ≈22.5 MB/s
+        //	出口（mihomo → SOCKS 桥 → WARP → 节点）  ≈164–268 KB/s（全 tcp 中继）
+        //
+        // 以前只在「已经选出的 3 个候选」内部重排（引擎侧 udpFirstOrder），而
+        // 24 个候选全是 tcp 时那次重排等于没做 —— 真机日志连续三次都是
+        // 「3 个 tcp + 0 个 udp」。所以必须在**挑候选这一步**就把 udp 提上来。
+        //
+        // 只重排、不越界：池子仍然是「同一个国家 / 用户钉的节点」，只是把 udp
+        // 的提到同组前面。
+        fun udpFirst(pool: List<VpnGateNode>): List<VpnGateNode> {
+            val (udp, tcp) = pool.partition { !it.proto.startsWith("tcp", ignoreCase = true) }
+            if (udp.isEmpty() || tcp.isEmpty()) return pool
+            EngineBridge.note(
+                "[vpn] 中继排序：udp 传输优先（tcp 传输是 TCP-over-TCP，" +
+                    "实测吞吐只有几十分之一）"
+            )
+            return udp + tcp
+        }
+
         // 1) 钉死节点：用户点名了，就**只**试它。失败就报错 —— 绝不偷偷换国家。
         //    2026-11-01 用户指定美国却被连到韩国，就是这里原来会把「境外」补在后面。
         if (s.openvpnNodeId.isNotEmpty()) {
@@ -1498,6 +1534,7 @@ class WarpVpnService : VpnService() {
                         usable(it)
                 }
                 .let(::sortedOf)
+                .let(::udpFirst)
                 .take(OPENVPN_CANDIDATE_CAP - 1)
             if (sameCountry.isNotEmpty()) {
                 EngineBridge.note(
@@ -1528,7 +1565,7 @@ class WarpVpnService : VpnService() {
                 )
                 return emptyList()
             }
-            return sortedOf(inCountry).take(OPENVPN_CANDIDATE_CAP)
+            return udpFirst(sortedOf(inCountry)).take(OPENVPN_CANDIDATE_CAP)
         }
 
         // 3) 完全自动：所有国家一起排。
@@ -1537,7 +1574,7 @@ class WarpVpnService : VpnService() {
             EngineBridge.note("[vpn] 所有节点都刚测出「握手失败」，建议刷新节点列表或重新测延迟")
             return emptyList()
         }
-        return sortedOf(usableAll).take(OPENVPN_CANDIDATE_CAP)
+        return udpFirst(sortedOf(usableAll)).take(OPENVPN_CANDIDATE_CAP)
     }
 
     /**

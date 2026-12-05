@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	urlpkg "net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -67,6 +68,8 @@ type Options struct {
 	// Skip 是本次不要试的端点（ip 或 ip:port）。Psiphon 叠加失败后「换一个端点
 	// 重试」用它跳过刚刚被掐断的那个 —— 同一个端点再试，大概率还是一样。
 	Skip string
+	// SkipList 是多轮重试时累计跳过的端点集合（ip 或 ip:port）。
+	SkipList []string
 	// 端点地址族偏好：false = v4 优先（默认），true = v6 优先。MASQUE 的
 	// 候选列表与 WG 的端点池都按它排序；与 Config.IPv6 语义一致。
 	IPv6 bool
@@ -106,6 +109,11 @@ type Options struct {
 	MinSpeedBps int64
 	// SpeedTries 是最多测几个端点的速度（默认 2）。
 	SpeedTries int
+	// KnownBps 是持久缓存里的「端点（ip:port）→ 实测吞吐」。
+	//
+	// fd 模式（系统 VPN）没有进程内 netstack，本隧道量不出速度，只能靠
+	// scanUnderlaySpeeds 的预扫描和上一轮写进缓存的结果。见 endpoint_speed.go。
+	KnownBps map[string]int64
 	// 整次拨号的时间预算。手机网络里端点成功率不高（这个网络实测约 20%），
 	// 如果不设上限，一个被墙的网络可以让界面转十几分钟。到点就老实报失败。
 	Budget time.Duration
@@ -222,12 +230,14 @@ func Dial(ctx context.Context, o Options) (*Session, error) {
 	// 所以它在协议分派这一层就分开走，WG 那条路一行都不用动。
 	if isMasqueProto(o.Proto) {
 		s, err := dialMasque(ctx, o)
-		if err == nil || o.Proto != protoMASQUEH2 {
+		// 0.2.107：用户选了 h2 就当 h2 用。以前这里会静默改成 h3 —— 那等于
+		// 用户选的协议不是最终前置，与「选哪个就用哪个」冲突。对照实验可开
+		// XEHN_ALLOW_PROTO_FALLBACK=1 恢复旧行为。
+		if err == nil || o.Proto != protoMASQUEH2 || !protoFallbackAllowed() {
 			return s, err
 		}
 		// HTTP/2 这条传输在部分网络/边缘上根本建不起 CONNECT-IP 流（TCP 被拦、
-		// 边缘不认这个 authority）。这种情况下让用户「点 h2 就连不上」没有意义 ——
-		// 明确写一条日志，再用 HTTP/3 试一轮。用户要的是能上网，不是协议执念。
+		// 边缘不认这个 authority）。对照实验时明确写一条日志，再用 HTTP/3 试一轮。
 		o.report(fmt.Sprintf("MASQUE(HTTP/2) 没建起来（%v）；改用 HTTP/3 再试一轮…", err))
 		o.Proto = protoMASQUE
 		if o.Budget <= 0 || o.Budget > 30*time.Second {
@@ -240,6 +250,13 @@ func Dial(ctx context.Context, o Options) (*Session, error) {
 		return nil, err
 	}
 	return dialWGTunnel(ctx, o, run)
+}
+
+// stackDialedAlive 报告最近一次出口验证里 TCP 有没有真的双向通（SYN-ACK 回来）。
+// fd 模式（系统 VPN）没有进程内 stack，一律 false —— 那条路不做这种放行。
+func stackDialedAlive(tn tunnel) bool {
+	st := tn.stack()
+	return st != nil && st.lastDialed.Load()
 }
 
 // dialWGTunnel 建立并验证一条 WG/AWG 隧道。它会依次尝试候选端点，第一个
@@ -273,12 +290,83 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 	attempts := 0
 	var lastErr error
 
+	// 「历史已证明能跑数据」的端点：Prefer（上次成功）＋ PreferList（复用缓存）。
+	//
+	// 它们不该被本次的严格验证一票否决（0.2.109，真机 2026-12-03 21:30）：
+	//
+	//	[vpngate] 8.6.112.229:2408 握手成功，验证出口…
+	//	[vpngate] 8.6.112.229:2408 数据面不通（隧道内 TCP 能连，但 HTTPS 没有任何
+	//	          响应（数据面不可用）），换下一个
+	//	… 8.6.112.90 / .154 / .35 / .66 / .236 / 8.34.70.101 全部同样的下场
+	//
+	// 而同一份日志里 8.6.112.47 / .98 / .172 刚刚在连接路径上被验证可用。判据
+	// 本身没错（要求「隧道内真的跑完一个 HTTPS」），错在**用它去否决已经证明
+	// 过的端点**：这条网络上单条冷启动 TCP 常常十几秒才回第一个字节
+	// （见 tunnel.go 414–422），6s 的窗口对它太短，于是「刚验证过可用」的端点
+	// 在下一分钟就被判死 —— 用户看到的就是「刷新节点一直失败，可直连秒连」。
+	//
+	// 所以：放宽的只是「历史证明过」的端点，且只在 TCP 已经双向通（SYN-ACK 回来
+	// = 数据面活着）时放行；没证明过的端点仍旧严格判死。
+	proven := make(map[string]bool, len(o.PreferList)+1)
+	addProven := func(s string) {
+		if s = strings.TrimSpace(s); s != "" {
+			proven[s] = true
+		}
+	}
+	addProven(o.Prefer)
+	for _, p := range o.PreferList {
+		addProven(p)
+	}
+
+	// fd 模式（系统 VPN / 纯 WARP）的上游择优 —— 见 endpoint_speed.go。
+	//
+	// 只有「没有进程内 stack」时才需要它：有 stack 的话，下面每一轮本来就在用
+	// measureUnderlayBps 比速度。fd 模式比不了，所以在这之前先用临时 netstack
+	// 会话量几个候选，把最快的排到最前。
+	//
+	// 必须在端口/端点循环之前跑完：它要临时把 tunFD 置 0，不能和 fd 隧道
+	// 同时握手（同一个 WARP 账号两条会话同时握手会把刚建好的那条踢掉）。
+	var pick endpointPick
+	if o.MinSpeedBps > 0 && tunFD > 0 && o.Endpoint == "" && len(o.Ports) > 0 && len(cands) > 0 {
+		// 15s 够量 3–4 个候选（含握手）：2s 上限握手 + 2–3s 四流采样。
+		// 别给更长：连接时长是用户能直接感觉到的，而池子里的赢家通常在前
+		// 几个（缓存排前 + 相对提前停），扩大预算的边际收益很低。
+		budget := 15 * time.Second
+		if left := time.Until(deadline); left < budget {
+			budget = left
+		}
+		if budget > 5*time.Second {
+			pick = scanUnderlaySpeeds(ctx, run.isAWG(), cands, o.Ports[0],
+				o.SpeedTries, budget, o.KnownBps, o.report)
+			if pick.Bps > 0 {
+				if o.KnownBps == nil {
+					o.KnownBps = make(map[string]int64, 1)
+				}
+				o.KnownBps[pick.Endpoint] = pick.Bps
+				if a, pok := parseEndpointIP(pick.Endpoint); pok {
+					// 把它排到最前，循环里第一个就试它。
+					a = a.Unmap()
+					head := make([]netip.Addr, 0, len(cands))
+					head = append(head, a)
+					for _, ip := range cands {
+						if ip != a {
+							head = append(head, ip)
+						}
+					}
+					cands = head
+					o.report(fmt.Sprintf("本轮从最快的 %s（≈%d KB/s）开始", pick.Endpoint, pick.Bps/1024))
+				}
+			}
+		}
+	}
+
 	// accept 把一条已通过验证的隧道封装成 Session（出口信息、本地 SOCKS 都在这里）。
 	accept := func(endpoint, body, why string, start time.Time) (*Session, error) {
 		s := &Session{
-			tn:       tn,
-			Endpoint: endpoint,
-			RTT:      time.Since(start),
+			tn:            tn,
+			UnderlayProto: o.Proto,
+			Endpoint:      endpoint,
+			RTT:           time.Since(start),
 		}
 		s.applyMeta(body)
 		if s.ExitIP == "" && s.Country == "" {
@@ -302,6 +390,36 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 				// 否则调用方会拿到一条「隧道通了、但没人能用」的会话。
 				return nil, fmt.Errorf("本地 SOCKS 端口 %s 起不来，而它这次是必需的（后续流程要连它）", o.SocksListen)
 			}
+		}
+		// 【0.2.110】fd 模式连上之后，用「用户真实在走的那条路」（宿主栈经系统 tun）
+		// 给这个端点打分，写回持久缓存。
+		//
+		// 为什么必须在**连上之后**量：fd 模式下这个进程里没有 netstack，连接前的
+		// 预扫描只能临时起一条 netstack 会话，量的是「我们这一侧」的转发能力，和
+		// 用户浏览器走的路差 8 倍（0.2.108 真机两份口径：上游 9615 KB/s vs 用户
+		// 实测 4 Mbps）。参数一致、代码一致，21:30 抽到 8.35.211.62 是 15646 KB/s、
+		// 23:10 抽到 8.6.112.80 只有 610 KB/s —— 池子里既有 125 Mbps 也有 5 Mbps，
+		// 「之前几百兆、现在几十兆」只是抽奖结果不同，不是哪段转发退化了。
+		//
+		// 打分之后 rememberVerified 取历史最大值（只升不降），下一轮 loadVerifiedBps
+		// 按速度降序把它排到候选最前，于是「用过一次好端点」= 以后都能命中它。
+		if o.OnVerified != nil && tn.stack() == nil && endpoint != "" &&
+			(o.Proto == "" || o.Proto == protoWG || o.Proto == protoAWG) {
+			go func() {
+				select {
+				case <-time.After(3 * time.Second):
+				case <-ctx.Done():
+					return
+				}
+				// ctx 是这次连接的上下文，连上之后可能已经被取消，测速自己用新的
+				// 背景上下文（12s 上限），失败返回 0 不影响已建立的隧道。
+				bps := measureSystemTunnelBps(context.Background(), speedProbeStreams)
+				if bps <= 0 {
+					return
+				}
+				o.OnVerified(endpoint, bps)
+				o.report(fmt.Sprintf("当前端点真实速度 ≈%d KB/s（已记入优选池，下次直接连最快的）", bps/1024))
+			}()
 		}
 		return s, nil
 	}
@@ -333,7 +451,7 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			}
 			o.report(fmt.Sprintf("%s 握手成功，验证出口…", endpoint))
 			start := time.Now()
-			body, why, passed := egressProbeReasonStrict(ctx, tn, o.VerifyTimeout, o.RequireEgress)
+			body, why, passed := verifyCandidateEgress(ctx, tn, endpoint, o, proven)
 			if !passed {
 				// 握手成功但过不了数据 —— 这正是「连上了却打不开网页」的那类
 				// 半死端点，继续换下一个，绝不报成功。
@@ -345,11 +463,20 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 			// （同一条网络，见 measureUnderlayBps 的注释）。只取「第一个能过验证
 			// 的」等于抽奖 —— 赛风/OpenVPN 的上游速度全看运气。
 			//
-			// 只在 netstack 模式下测：fd 模式（系统 VPN）的隧道没有进程内 stack，
-			// 量不出来 —— 那种情况必须放行，不能把 0 当成「太慢」。
+			// 只在 netstack 模式下自己测；fd 模式（系统 VPN）的隧道没有进程内
+			// stack，量不出来 —— 那种情况用预扫描/持久缓存里的实测值（KnownBps），
+			// 两者都没有就放行，不能把 0 当成「太慢」。
 			var verifiedBps int64
-			if o.MinSpeedBps > 0 && speedTried < speedTries && tn.stack() != nil {
-				bps := measureUnderlayBps(ctx, tn, 4, 6*time.Second)
+			bps := int64(0)
+			haveBps := false
+			if o.MinSpeedBps > 0 && speedTried < speedTries {
+				if tn.stack() != nil {
+					bps, haveBps = measureUnderlayBps(ctx, tn, 4, 6*time.Second), true
+				} else if kb, ok := o.KnownBps[endpoint]; ok {
+					bps, haveBps = kb, true
+				}
+			}
+			if haveBps {
 				speedTried++
 				verifiedBps = bps
 				// **低于地板时要复测一次再判**（0.2.96）。
@@ -362,7 +489,8 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 				//
 				// 复测取两次里**大的**：我们要判断的是「它能不能跑起来」，
 				// 而不是「它的平均表现」。一次跑到地板以上就说明链路支持这个速度。
-				if bps > 0 && bps < o.MinSpeedBps {
+				// fd 模式复测不了（预扫描已经比过一批），只有进程内 stack 才复测。
+				if bps > 0 && bps < o.MinSpeedBps && tn.stack() != nil {
 					if bps2 := measureUnderlayBps(ctx, tn, 4, 6*time.Second); bps2 > bps {
 						o.report(fmt.Sprintf("%s 复测 ≈%d KB/s（首次 ≈%d KB/s）",
 							endpoint, bps2/1024, bps/1024))
@@ -372,7 +500,7 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 				}
 				// bps == 0 = 测不出来（测速端点不可达等），不是「太慢」：
 				// 没有证据就不能否决一个已经通过出口验证的端点。
-				if bps > 0 && bps < o.MinSpeedBps {
+				if bps > 0 && bps < o.MinSpeedBps && endpoint != pick.Endpoint {
 					if bps > bestBps {
 						bestBps, bestEndpoint = bps, endpoint
 					}
@@ -386,7 +514,12 @@ func dialWGTunnel(ctx context.Context, o Options, run protoRun) (*Session, error
 					}
 					continue
 				}
-				if bps > 0 {
+				if bps > 0 && bps < o.MinSpeedBps {
+					// 预扫描已经比过 SpeedTries 个端点，它就是最快的那个：
+					// 再往后扫只会更慢（fd 模式每比一个 ~4s），直接用它。
+					o.report(fmt.Sprintf("%s 上游实测 ≈%d KB/s（低于 %d KB/s 地板，但已是本轮最快），用它",
+						endpoint, bps/1024, o.MinSpeedBps/1024))
+				} else if bps > 0 {
 					o.report(fmt.Sprintf("%s 上游实测 ≈%d KB/s，达标", endpoint, bps/1024))
 				} else {
 					o.report(fmt.Sprintf("%s 上游吞吐测不出来，按可用处理", endpoint))
@@ -489,15 +622,29 @@ func candidates(o Options) ([]netip.Addr, error) {
 	}
 	// 重试时排除刚死掉的端点。池子里只剩它一个时（钉死端点）就老实报空，
 	// 不要退回「再试同一个」——那正是要避免的等待。
+	skipSet := make(map[netip.Addr]bool, 1+len(o.SkipList))
+	var singleSkip netip.Addr
 	if skip, ok := parseEndpointIP(o.Skip); ok {
+		skipSet[skip] = true
+		singleSkip = skip
+	}
+	for _, s := range o.SkipList {
+		if skip, ok := parseEndpointIP(s); ok {
+			skipSet[skip] = true
+		}
+	}
+	if len(skipSet) > 0 {
 		kept := make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
-			if ip != skip {
+			if !skipSet[ip] {
 				kept = append(kept, ip)
 			}
 		}
 		if len(kept) == 0 {
-			return nil, fmt.Errorf("候选端点已全部排除（刚失败的是 %s）", skip)
+			if singleSkip.IsValid() && len(skipSet) == 1 {
+				return nil, fmt.Errorf("候选端点已全部排除（刚失败的是 %s）", singleSkip)
+			}
+			return nil, errors.New("候选端点已全部排除")
 		}
 		ips = kept
 	}
@@ -505,6 +652,25 @@ func candidates(o Options) ([]netip.Addr, error) {
 }
 
 // parseEndpointIP 从 "ip:port"（或裸 ip）里取出地址。
+var (
+	egressProbeStrictFn = egressProbeReasonStrict
+	stackDialedAliveFn  = stackDialedAlive
+)
+
+// verifyCandidateEgress evaluates egress readiness for a dialed candidate tunnel.
+// When o.RequireEgress is true, cached "proven" status must never override a failed
+// HTTPS probe — otherwise a cached dead endpoint bypasses scanning and stalls real requests.
+func verifyCandidateEgress(ctx context.Context, tn tunnel, endpoint string, o Options, proven map[string]bool) (string, string, bool) {
+	body, why, passed := egressProbeStrictFn(ctx, tn, o.VerifyTimeout, o.RequireEgress)
+	if !passed && !o.RequireEgress && proven[endpoint] && stackDialedAliveFn(tn) {
+		o.report(fmt.Sprintf("%s 本次严格验证没跑完（%s），但它在验证缓存里、且 TCP 已双向通，"+
+			"按可用处理（出口信息交给后面的真实请求）", endpoint, why))
+		why = "冷启动较慢，本次没取到出口信息"
+		passed = true
+	}
+	return body, why, passed
+}
+
 func parseEndpointIP(endpoint string) (netip.Addr, bool) {
 	if endpoint == "" {
 		return netip.Addr{}, false

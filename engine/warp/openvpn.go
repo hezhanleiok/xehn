@@ -1084,7 +1084,25 @@ func isFastProto(p string) bool {
 // masque 只保留在回退位，不能因为「上次它成功了」就长期占坑。
 //
 // 返回的列表**永远包含四个协议**且无重复：任何一个都可能是唯一能过的那条路。
+//
+// **0.2.107 起默认只返回用户选定的那一个**（见 proto_strict.go）。用户明确要求
+// 「选哪个协议，出口就必须用哪个协议做前置」，所以这里的「多协议排序」只在
+// XEHN_ALLOW_PROTO_FALLBACK=1 的对照实验里生效。
 func orderUnderlayProtos(pref, hint string, fastFailed bool) []string {
+	if !protoFallbackAllowed() {
+		return onlyProto(pref)
+	}
+	return buildUnderlayProtoOrder(pref, hint, fastFailed)
+}
+
+// orderFetchProtos 专为「刷新节点列表」这类引导抓取使用：不改变用户正式连接时的
+// orderUnderlayProtos 严格单协议约束，但允许目录抓取在 awg 数据面不可用时自动尝试
+// wg → masque → masque-h2，避免把整个节点列表刷新卡死在单一传输上。
+func orderFetchProtos(pref, hint string, fastFailed bool) []string {
+	return buildUnderlayProtoOrder(pref, hint, fastFailed)
+}
+
+func buildUnderlayProtoOrder(pref, hint string, fastFailed bool) []string {
 	if pref == "" {
 		pref = protoAWG
 	}
@@ -1692,7 +1710,9 @@ func dialOpenVPNUpstreamWithFallback(
 	skipProto string,
 ) (under *Session, client *ovpn.Client, push *ovpn.PushReply, err error) {
 	fbOpts := o
-	if skipProto != "" && fbOpts.UnderlayProto == skipProto {
+	// 换协议只在对照实验里允许（见 proto_strict.go）：用户选的协议失败时
+	// 悄悄改成 hint/masque，等于把「前置协议」这个用户选择作废。
+	if protoFallbackAllowed() && skipProto != "" && fbOpts.UnderlayProto == skipProto {
 		// Force trying alternate protocols when preferred failed.
 		if hint := rememberUnderlayHint(); hint != "" && hint != skipProto {
 			fbOpts.UnderlayProto = hint

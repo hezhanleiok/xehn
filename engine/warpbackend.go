@@ -31,9 +31,10 @@ import (
 type warpBackend struct {
 	workDir string
 
-	mu      sync.Mutex
-	session *warp.Session
-	tunFD   int
+	mu             sync.Mutex
+	session        *warp.Session
+	psiphonSocksFn func() string
+	tunFD          int
 	// 单端点握手超时，来自设置里的「连接超时（秒）」。
 	handshake time.Duration
 	// 账号在第一次连接时解析并缓存；后续连接（换端点、重连）不再走注册。
@@ -244,7 +245,11 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 		handshake = defaultHandshakeTimeout
 	}
 
-	var underlaySocks string
+	var (
+		underlaySocks   string
+		activeSocks     string
+		activeSystemVPN bool
+	)
 	carrierAPI := 0
 	if subMode {
 		socks, api, stop, err := b.startSubCarrier(ctx, report)
@@ -254,28 +259,56 @@ func (b *warpBackend) RefreshVPNGateNodes(ctx context.Context, subMode bool, rep
 		defer stop()
 		underlaySocks, carrierAPI = socks, api
 	} else {
-		// 抓取要起一条临时 WARP 隧道，而隧道需要账号。用户可能在「从没连过」的
-		// 状态下第一次打开节点选择器 —— 这时账号还没注册，直接 Dial 只会得到
-		// 一个看不懂的握手失败。
+		activeSocks = b.SocksAddr()
+		b.mu.Lock()
+		hasSess := b.session != nil
+		curFD := b.tunFD
+		b.mu.Unlock()
+		if hasSess && activeSocks == "" && curFD > 0 && warp.HostInSystemTunnel() {
+			activeSystemVPN = true
+		}
+		// 只有当前没有可直接复用的活跃隧道时，才去准备临时 WARP 账号；
+		// 不过即使活跃隧道抓取失败回退到临时 WARP，也依然需要先备好账号，所以
+		// 非订阅模式下缓存账号存在就直接加载（无网络消耗）。
 		raw, err := warp.LoadOrRegisterAccount(ctx, b.accountPath(), accountJSON, report)
-		if err != nil {
+		if err != nil && activeSocks == "" && !activeSystemVPN {
 			return 0, err
 		}
-		b.mu.Lock()
-		b.accountJSON = raw
-		b.mu.Unlock()
+		if err == nil {
+			b.mu.Lock()
+			b.accountJSON = raw
+			b.mu.Unlock()
+		}
 	}
+
+	// 读取本地已有节点缓存与近期失败记录，让本轮抓取能跨源/跨时间片去重合并并剔除坏点。
+	var existingNodes []warp.VPNGateNode
+	var existingAt int64
+	if prev := warp.LoadVPNGateCache(b.vpnGatePath()); prev != nil {
+		existingNodes = prev.Nodes
+		existingAt = prev.FetchedAt
+	}
+	excludeIDs := b.recentFailedOpenVPNIDs()
 
 	fetch := func() ([]warp.VPNGateNode, error) {
 		return warp.FetchVPNGate(ctx, warp.VPNGateFetchOptions{
 			UnderlayProto:    "awg",
-			UnderlayPrefer:   b.preferEndpoint("awg"),
+			UnderlayPrefer:     b.preferEndpoint("awg"),
 			UnderlayPreferList: b.loadVerified("awg", 8),
 			UnderlayOnVerified: func(endpoint string, bps int64) {
 				b.rememberVerified("awg", endpoint, bps)
 			},
-			UnderlaySocks:    underlaySocks,
-			HandshakeTimeout: handshake,
+			UnderlayOnDead: func(endpoint string) {
+				b.forgetEndpointIf("awg", endpoint)
+				b.forgetVerifiedEndpoint("awg", endpoint)
+			},
+			UnderlaySocks:     underlaySocks,
+			UseActiveSocks:    activeSocks,
+			UseActiveVPN:      activeSystemVPN,
+			ExistingNodes:     existingNodes,
+			ExistingFetchedAt: existingAt,
+			ExcludeIDs:        excludeIDs,
+			HandshakeTimeout:  handshake,
 			// 40s：vpngate.net 经 WARP 到日本再回源，实测经常 20s 以上；
 			// 20s 会在「其实能拉到」的情况下报超时。
 			Timeout: 40 * time.Second,
@@ -643,6 +676,25 @@ func (b *warpBackend) clearOpenVPNFailure(id string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.ovpnFailed, id)
+}
+
+func (b *warpBackend) recentFailedOpenVPNIDs() map[string]bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.ovpnFailed) == 0 {
+		return nil
+	}
+	now := time.Now()
+	out := make(map[string]bool, len(b.ovpnFailed))
+	for id, at := range b.ovpnFailed {
+		if now.Sub(at) < openvpnFailTTL {
+			out[id] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // freshOpenVPNIDs 过滤掉 openvpnFailTTL 内失败过的节点。
@@ -1097,6 +1149,22 @@ func (b *warpBackend) rememberEndpoint(proto, endpoint string) {
 //
 // 自动重连时用它：那个端点刚刚被判定死掉，还留着它只会让下一轮**先试同一个**
 // —— 用户看到的就是「一直卡在同一个断点上，不会自动换点」。
+// forgetEndpointIf 在 lastGood[proto] 刚好指向 endpoint 时清除该单条缓存。
+func (b *warpBackend) forgetEndpointIf(proto, endpoint string) {
+	if proto == "" || endpoint == "" {
+		return
+	}
+	b.mu.Lock()
+	if b.lastGood == nil {
+		b.lastGood = loadEndpointCache(b.lastGoodPath())
+	}
+	match := b.lastGood[proto] == endpoint
+	b.mu.Unlock()
+	if match {
+		b.forgetEndpoint(proto)
+	}
+}
+
 func (b *warpBackend) forgetEndpoint(proto string) {
 	if proto == "" {
 		return
@@ -1251,6 +1319,53 @@ func (b *warpBackend) loadVerified(proto string, limit int) []string {
 	return out
 }
 
+// loadVerifiedBps 与 loadVerified 读同一份缓存，但要的是「端点 → 实测吞吐」。
+//
+// 给 fd 模式（系统 VPN）的上游择优用：那种会话没有进程内 netstack，本进程
+// 量不出速度，只能靠预扫描（warp.scanUnderlaySpeeds）和这里的历史数字。
+// 只返回测出过速度的记录（bps > 0）—— bps=0 是「那次没测」，不是「很慢」。
+func (b *warpBackend) loadVerifiedBps(proto string, limit int) map[string]int64 {
+	b.mu.Lock()
+	if b.verified == nil {
+		b.verified = loadVerifiedPool(b.verifiedPoolPath())
+	}
+	list := append([]verifiedEndpoint(nil), b.verified...)
+	b.mu.Unlock()
+
+	now := time.Now().Unix()
+	out := make(map[string]int64, limit)
+	for _, v := range list {
+		if v.Proto != proto || v.Addr == "" || v.Bps <= 0 {
+			continue
+		}
+		if now-v.At > int64(verifiedPoolTTL/time.Second) {
+			continue
+		}
+		if old, ok := out[v.Addr]; ok && old >= v.Bps {
+			continue
+		}
+		out[v.Addr] = v.Bps
+	}
+	if limit > 0 && len(out) > limit {
+		// 只留最快的 limit 条：预扫描按这个顺序试。
+		type kv struct {
+			addr string
+			bps  int64
+		}
+		all := make([]kv, 0, len(out))
+		for a, s := range out {
+			all = append(all, kv{a, s})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].bps > all[j].bps })
+		trimmed := make(map[string]int64, limit)
+		for i := 0; i < limit && i < len(all); i++ {
+			trimmed[all[i].addr] = all[i].bps
+		}
+		return trimmed
+	}
+	return out
+}
+
 // rememberVerified 把一个「实测能过数据」的端点记进池子并落盘。
 func (b *warpBackend) rememberVerified(proto, endpoint string, bps int64) {
 	if proto == "" || endpoint == "" {
@@ -1326,15 +1441,38 @@ func (b *warpBackend) trimVerifiedLocked(now int64) {
 
 // forgetVerified 把某协议的端点池整体清掉（端点集体失效时用）。
 func (b *warpBackend) forgetVerified(proto string) {
+	b.pruneVerified(func(v verifiedEndpoint) bool {
+		return v.Proto == proto
+	})
+}
+
+// forgetVerifiedEndpoint 从端点池里精准移除单个失效端点，保留同协议的其它可用候选。
+func (b *warpBackend) forgetVerifiedEndpoint(proto, endpoint string) {
+	if proto == "" || endpoint == "" {
+		return
+	}
+	b.pruneVerified(func(v verifiedEndpoint) bool {
+		return v.Proto == proto && v.Addr == endpoint
+	})
+}
+
+func (b *warpBackend) pruneVerified(drop func(verifiedEndpoint) bool) {
 	b.mu.Lock()
 	if b.verified == nil {
 		b.verified = loadVerifiedPool(b.verifiedPoolPath())
 	}
 	kept := make([]verifiedEndpoint, 0, len(b.verified))
+	changed := false
 	for _, v := range b.verified {
-		if v.Proto != proto {
-			kept = append(kept, v)
+		if drop(v) {
+			changed = true
+			continue
 		}
+		kept = append(kept, v)
+	}
+	if !changed {
+		b.mu.Unlock()
+		return
 	}
 	b.verified = kept
 	snapshot := append([]verifiedEndpoint(nil), b.verified...)
@@ -2362,7 +2500,9 @@ func (b *warpBackend) StartSubMode(
 		nodeIDs := append([]string(nil), b.openvpnIDs...)
 		b.mu.Unlock()
 		nodeIDs = b.freshOpenVPNIDs(nodeIDs, report)
-		cands, serr := b.buildNativeOpenVPNEgress(nodeIDs, report)
+		// 订阅模式的前置是订阅节点本身（不叠加 WARP），系统 tun 的 MTU 由
+		// Kotlin 的 SUB_TUN_MTU（1280）决定，所以出口 MTU 按 1280 算。
+		cands, serr := b.buildNativeOpenVPNEgress(nodeIDs, warp.FrontMTUFor("", 1280), report)
 		if serr != nil {
 			return fail(serr)
 		}
@@ -3795,6 +3935,21 @@ func (b *warpBackend) SubEgressKind() string {
 	return b.subEgressKind
 }
 
+// psiphonSocksAddr 返回当前 Psiphon 出口的本地 SOCKS5 地址（非赛风或未就绪则空串）。
+func (b *warpBackend) psiphonSocksAddr() string {
+	b.mu.Lock()
+	fn := b.psiphonSocksFn
+	sess := b.session
+	b.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	if sess == nil {
+		return ""
+	}
+	return sess.PsiphonSocks()
+}
+
 // NativeEgressActive 报告当前订阅会话的 OpenVPN 出口是否是 mihomo 原生出站
 // （0.2.92 起）。
 //
@@ -4193,15 +4348,55 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 		Proto:    req.Proto,
 		Endpoint: req.Endpoint,
 		Prefer:   b.preferEndpoint(req.Proto),
-		IPv6:     req.IPv6,
-		Sample:   2, // 14 个 /24 × 2 = 28 个候选
+		// **0.2.109：普通 WARP 连接也必须写验证缓存。**
+		//
+		// 真机 2026-12-03 21:30 的日志把这条链断在哪写得清清楚楚：
+		//
+		//	21:xx [tunnel] 8.6.112.47:2408 握手成功，验证出口… → 已连接   ← 本条路径
+		//	21:xx [vpngate] 候选端点 28 个 × 端口 [2408 500 1701 4500]，预算 30s
+		//	21:xx [vpngate] 8.6.112.229:2408 数据面不通（…），换下一个
+		//	21:xx [vpngate] 8.6.112.90:2408  数据面不通（…），换下一个
+		//	21:xx [vpngate] awg 上游失败：在 30s 内没有找到可用端点
+		//
+		// 刷新节点时 `loadVerified("awg", 8)` 是空的（日志里连「端点复用缓存」
+		// 那一行都没有），于是 28 个候选按原始顺序从 229、90 这种没试过的端点
+		// 开始，6s 一个、30s 只够试 4 个 —— 而刚刚验证可用的 47/98/172 完全
+		// 没进候选。
+		//
+		// 原因就是这个 Dial 调用：全项目只有 OpenVPN / Psiphon / vpngate 三条
+		// 路径传了 OnVerified，**用户最常用的普通 WARP 连接一条都没记**。
+		PreferList: b.loadVerified(req.Proto, 8),
+		OnVerified: func(endpoint string, bps int64) {
+			b.rememberVerified(req.Proto, endpoint, bps)
+		},
+		// **0.2.110：fd 模式的上游择优。**
+		//
+		// 真机 2026-12-03 同一晚的两个数字：21:30 端点 8.35.211.62 实测
+		// ≈15646 KB/s（125 Mbps），23:10 端点 8.6.112.80 实测 ≈610 KB/s
+		// （5 Mbps），而 23:10 的诊断行「系统隧道 4 流 ≈568 KB/s」说明用户
+		// 真实路径就是 5 Mbps —— 25 倍差距，全看这次抽到哪个端点。
+		//
+		// 原因：fd 模式（系统 VPN）的 TCP 由内核终止，进程内没有 netstack，
+		// 下面那段速度地板整段跳过（session.go 要求 tn.stack() != nil），
+		// 于是取「第一个握手成功」的。KnownBps 让上一轮量到的速度能复用，
+		// SpeedTries=2 让本次能真比两个端点。
+		KnownBps: b.loadVerifiedBps(req.Proto, 8),
+		IPv6:   req.IPv6,
+		Sample: 2, // 14 个 /24 × 2 = 28 个候选
 		// 单次尝试短一点，才能在被墙的端口上快速换下一个；具体值来自设置。
 		HandshakeTimeout: handshake,
 		VerifyTimeout:    8 * time.Second,
 		// 上游速度地板（见 warp.Options.MinSpeedBps）：只测第一个端点，
 		// 太慢就换下一个，避免每次连接都挑到 0.7 MB/s 的端点。
-		MinSpeedBps: 1_200_000,
-		SpeedTries:  1,
+		//
+		// 0.2.106：1.2 MB/s → 400 KB/s。真机日志证明 1.2 MB/s 在地铁/移动网络上
+		// 把「能用」的端点也判掉了，换一轮就要几十秒，用户看到的是「连接很久」。
+		MinSpeedBps: 400_000,
+		// 0.2.110：1 → 3。fd 模式要靠预扫描真比几个端点才有意义（只比一个
+		// 等于还是抽奖）；进程内 stack 模式本来就会边试边比，多 2 次也无妨。
+		// 每个候选 ~3s（握手 ≤2s + 4 流测速 2–3s），命中 ≥2 MB/s 或比上一个
+		// 赢家快 3 倍就提前停，所以正常只多花 3–6s。
+		SpeedTries: 3,
 		// 到点就报失败，不能让界面一直转。
 		Budget: 60 * time.Second,
 		// 只有 netstack 模式（「仅代理」）才会真的开这个监听；fd 模式下 Dial 会
@@ -4214,7 +4409,14 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 	if err != nil {
 		// 连不上时把这个「上次成功端点」从优选缓存里删掉：它多半已经死了，
 		// 留着只会让下一次连接又从它开始（用户看到的就是「一直卡在同一个断点」）。
-		b.forgetEndpoint(req.Proto)
+		//
+		// **但用户自己取消不算「它死了」**（0.2.109）：真机 21:30 日志里
+		// `WarpService: 用户取消连接` 紧跟着 `[tunnel] 用户取消，停止扫描`，
+		// 紧接着这里就会把刚刚验证可用的 8.6.112.47 删掉 —— 于是切换协议、
+		// 点两下开关，优选缓存就被自己清空了，刷新节点只能从冷门端点开始扫。
+		if ctx.Err() == nil {
+			b.forgetEndpoint(req.Proto)
+		}
 		return Result{}, err
 	}
 	// 记住这个能用的端点，下次连接直接先试它。

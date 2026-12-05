@@ -1,0 +1,72 @@
+使用 JAVA_HOME = D:\soft\Java
+使用 ANDROID_HOME = D:\soft\Android\Sdk
+使用 ANDROID_NDK_HOME = D:\soft\Android\Sdk\ndk\30.0.16248370
+Starting a Gradle Daemon, 1 incompatible and 1 stopped Daemons could not be reused, use --status for details
+> Task :app:buildKotlinToolingMetadata
+> Task :app:checkKotlinGradlePluginConfigurationErrors SKIPPED
+> Task :app:preBuild UP-TO-DATE
+> Task :app:preDebugBuild UP-TO-DATE
+> Task :app:generateDebugBuildConfig
+> Task :app:generateDebugResValues FROM-CACHE
+> Task :app:checkDebugAarMetadata
+> Task :app:mapDebugSourceSetPaths
+> Task :app:generateDebugResources FROM-CACHE
+> Task :app:mergeDebugResources FROM-CACHE
+> Task :app:packageDebugResources FROM-CACHE
+> Task :app:parseDebugLocalResources FROM-CACHE
+> Task :app:createDebugCompatibleScreenManifests
+> Task :app:extractDeepLinksDebug FROM-CACHE
+> Task :app:processDebugMainManifest
+> Task :app:processDebugManifest
+> Task :app:javaPreCompileDebug FROM-CACHE
+> Task :app:extractProguardFiles
+> Task :app:mergeDebugJniLibFolders
+> Task :app:processDebugManifestForPackage
+> Task :app:mergeDebugNativeLibs
+> Task :app:mergeDebugStartupProfile UP-TO-DATE
+> Task :app:mergeDebugShaders
+> Task :app:compileDebugShaders NO-SOURCE
+> Task :app:generateDebugAssets UP-TO-DATE
+> Task :app:checkDebugDuplicateClasses
+> Task :app:mergeDebugArtProfile
+> Task :app:mergeDebugAssets
+
+> Task :app:stripDebugDebugSymbols
+Unable to strip the following libraries, packaging them as they are: libandroidx.graphics.path.so, libgojni.so.
+
+> Task :app:compressDebugAssets FROM-CACHE
+> Task :app:extractDebugNativeSymbolTables
+> Task :app:extractDebugVersionControlInfo
+> Task :app:mergeDebugNativeDebugMetadata NO-SOURCE
+> Task :app:processDebugResources
+> Task :app:collectDebugDependencies
+> Task :app:sdkDebugDependencyData
+> Task :app:validateSigningDebug
+> Task :app:writeDebugAppMetadata
+> Task :app:convertLinkedResourcesToProtoDebug
+> Task :app:writeDebugSigningConfigVersions
+> Task :app:compileDebugKotlin
+w: file:///D:/work/xehn-android/app/src/main/java/com/xiaohe/vpn/EngineBridge.kt:623:27 'val allNetworks: (Array<Network!>..Array<out Network!>)' is deprecated. Deprecated in Java.
+w: file:///D:/work/xehn-android/app/src/main/java/com/xiaohe/vpn/WarpVpnService.kt:2248:27 'val allNetworks: (Array<Network!>..Array<out Network!>)' is deprecated. Deprecated in Java.
+
+> Task :app:compileDebugJavaWithJavac
+> Task :app:generateDebugLintVitalReportModel
+> Task :app:mergeDebugGeneratedProguardFiles UP-TO-DATE
+> Task :app:processDebugJavaRes
+> Task :app:expandDebugArtProfileWildcards
+> Task :app:mergeDebugJavaResource
+> Task :app:lintVitalAnalyzeDebug
+> Task :app:minifyDebugWithR8
+> Task :app:lintVitalReportDebug
+> Task :app:lintVitalDebug
+> Task :app:compileDebugArtProfile
+> Task :app:shrinkDebugRes
+> Task :app:convertShrunkResourcesToBinaryDebug
+> Task :app:optimizeDebugResources
+> Task :app:packageDebug
+> Task :app:createDebugApkListingFileRedirect
+> Task :app:assembleDebug
+
+BUILD SUCCESSFUL in 3m 50s
+51 actionable tasks: 41 executed, 8 from cache, 2 up-to-date
+APK: D:\work\xehn-android\app\build\outputs\apk\debug\xehn-0.2.106.apk  89.57 MB

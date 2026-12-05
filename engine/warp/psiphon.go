@@ -1272,7 +1272,17 @@ func dialPsiphonOnceImpl(
 		// 多流、500ms 预热、1.2s 窗口（measureUnderlayBps 的口径）才和下面
 		// 用户实际用 speedtest 量到的数字同量级。
 		baseBps := measureUnderlayBps(ctx, under.tn, 4, 8*time.Second)
-		if baseBps > 0 && baseBps < 500*1024 {
+		if baseBps > 0 {
+			// 每轮都留一行现场：这是判断「上游到底多快」的唯一读数，换不换协议都要有。
+			o.report(fmt.Sprintf("当前 %s 上游多流 ≈%d KB/s", underlayProto, baseBps/1024))
+		}
+		// **0.2.107：默认不再自动换协议。**
+		//
+		// 用户的要求是「选哪个协议，赛风出口就必须用哪个协议做前置」。历史上这段
+		// 的杀伤力见上面注释：39 Mbps 的 awg 被判「偏慢」，然后整条上游换成
+		// 2 Mbps 的 masque —— 用户看到的就是「什么协议都只有一两兆」。
+		// 需要 A/B 时用 XEHN_ALLOW_PROTO_FALLBACK=1 打开（见 proto_strict.go）。
+		if protoFallbackAllowed() && baseBps > 0 && baseBps < 500*1024 {
 			*masqueChecked = true
 			o.report(fmt.Sprintf("当前 %s 上游多流 ≈%d KB/s（偏慢），自动对比 masque 提速…", underlayProto, baseBps/1024))
 			mBudget := 15 * time.Second
@@ -1619,10 +1629,21 @@ func ProbeSpeedViaSocks(ctx context.Context, socksAddr string, timeout time.Dura
 	return bps
 }
 
+// ProbeExitViaSocks 通过本地 Psiphon SOCKS5 发送真实请求并返回出口 IP 与国家代码。
+//
+// 供 watchdog 在赛风叠加模式下替代 HTTP mixed-port 探测使用：WARP+赛风没有 mihomo，
+// 订阅+赛风的 mixed-port 也只覆盖前置节点，只有经 Psiphon SOCKS5 才能验真出口。
+func ProbeExitViaSocks(ctx context.Context, socksAddr string, timeout time.Duration) (string, string, bool) {
+	return probeViaSocks(ctx, socksAddr, timeout)
+}
+
+var socksProbeURLsOverride []string
+
 // probeViaSocks 通过一个本地 SOCKS5 真发一次请求，拿回出口 IP 与归属。
 //
 // 用 x/net/proxy 而不是自己写握手：它对域名走 ATYP_DOMAIN，也就是 DNS 在出口侧
 // 解析，不会把查询泄漏到本机网络。
+// 并行先试直连 IP 字面量与 /meta（谁先回且有效就用谁），避免单一域名挂死占满超时。
 func probeViaSocks(ctx context.Context, socksAddr string, timeout time.Duration) (string, string, bool) {
 	if socksAddr == "" {
 		return "", "", false
@@ -1650,31 +1671,67 @@ func probeViaSocks(ctx context.Context, socksAddr string, timeout time.Duration)
 			},
 		},
 	}
-	// 三档端点，最后一档是 IP 字面量（不需要 DNS）。
-	//
-	// 只试前两档会误判：Psiphon 刚 ready 的一两秒里，域名请求常常吃不到数据
-	//（真机日志：`TotalBytesTransferred received=62 sent=20693`，随即被判
-	// 「出口验证失败」）。1.1.1.1 只要隧道真的在转发就一定能通。
-	body, ok := fetchMeta(reqCtx, client, metaURL)
-	if !ok {
-		body, ok = fetchMeta(reqCtx, client, traceURL)
+
+	tryParse := func(probeCtx context.Context, u string) (string, string, bool) {
+		body, ok := fetchMeta(probeCtx, client, u)
+		if !ok {
+			return "", "", false
+		}
+		s := &Session{}
+		s.applyMeta(body)
+		if s.ExitIP == "" && s.Country == "" {
+			return "", "", false
+		}
+		return s.ExitIP, s.Country, true
 	}
-	if !ok {
-		for _, u := range traceIPURLs {
-			if body, ok = fetchMeta(reqCtx, client, u); ok {
-				break
+
+	if len(socksProbeURLsOverride) > 0 {
+		for _, u := range socksProbeURLsOverride {
+			if ip, country, ok := tryParse(reqCtx, u); ok {
+				return ip, country, true
 			}
 		}
-	}
-	if !ok {
 		return "", "", false
 	}
-	s := &Session{}
-	s.applyMeta(body)
-	if s.ExitIP == "" && s.Country == "" {
-		return "", "", false
+
+	// 先并行试 IP 字面量（不依赖 DNS）与 /meta；任一拿到有效结果立即取消另一路。
+	type probeRes struct {
+		ip, country string
+		ok          bool
 	}
-	return s.ExitIP, s.Country, true
+	fastURLs := make([]string, 0, 2)
+	if len(traceIPURLs) > 0 {
+		fastURLs = append(fastURLs, traceIPURLs[0])
+	}
+	fastURLs = append(fastURLs, metaURL)
+
+	fastCtx, fastCancel := context.WithCancel(reqCtx)
+	ch := make(chan probeRes, len(fastURLs))
+	for _, u := range fastURLs {
+		u := u
+		go func() {
+			ip, country, ok := tryParse(fastCtx, u)
+			ch <- probeRes{ip: ip, country: country, ok: ok}
+		}()
+	}
+	for range fastURLs {
+		res := <-ch
+		if res.ok {
+			fastCancel()
+			return res.ip, res.country, true
+		}
+	}
+	fastCancel()
+
+	if ip, country, ok := tryParse(reqCtx, traceURL); ok {
+		return ip, country, true
+	}
+	for i := 1; i < len(traceIPURLs); i++ {
+		if ip, country, ok := tryParse(reqCtx, traceIPURLs[i]); ok {
+			return ip, country, true
+		}
+	}
+	return "", "", false
 }
 
 // probeWatchdogSocks 并行探测直连 IP literal 与 /meta，避免单一网址拥塞导致上游被误杀。

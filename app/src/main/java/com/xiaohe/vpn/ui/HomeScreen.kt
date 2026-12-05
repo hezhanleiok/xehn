@@ -8,13 +8,10 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -104,6 +101,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.sin
 
 private const val HOME_LOG_TAIL = 60
 
@@ -345,45 +343,48 @@ private fun ConnectDial(state: VpnState, lang: String, onToggle: () -> Unit) {
     val interactionSource = remember { MutableInteractionSource() }
     val pressScale = rememberSpringPressScale(interactionSource, pressedScale = 0.92f)
 
-    val infinite = rememberInfiniteTransition(label = "dialMotion")
-    val spinAngle by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1050, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "dialSpin",
-    )
-    val orbitalSweep by infinite.animateFloat(
-        initialValue = 48f,
-        targetValue = 132f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "dialOrbitalSweep",
-    )
-    val breath by infinite.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "dialBreath",
-    )
+    // **0.2.107：连接中恢复转动。**
+    //
+    // 时间线（真机，全部有日志/截图）：
+    //   · 0.2.106（15:01 构建，已含「静态拨盘」）→ 15:05 第一次连接**照样卡死**；
+    //     用户原话：「一直都是卡在连接中一动不动，没有任何动画了」。
+    //     → 无限动画**不是**卡死的充分条件，静态化反而多出一个「看着像死了」的 bug。
+    //   · 同一份 22 秒日志里真正的放大器是日志管线：106912 行
+    //     `write ICMPv4 echo request`（≈5000 行/秒），每行一次 Log.i + 文件 flush，
+    //     都在同一把锁里 —— 主线程任何一次 note() 都要排队。已在 VpnLog 加限流闸门。
+    //
+    // 所以这里恢复必要的动效，但把**帧成本**降到最低：
+    //   · 只在 busy 时转动（Animatable + LaunchedEffect，空闲时一个帧都不提交，
+    //     比原来的常驻 InfiniteTransition 更省）；
+    //   · 周期 2.2s，观感够用，重复帧更少；
+    //   · 呼吸由同一角度推出来，不额外起动画；
+    //   · 已连接仍是一次性 480ms 满环动画。
+    val spin = remember { Animatable(0f) }
+    LaunchedEffect(busy) {
+        if (!busy) {
+            spin.snapTo(0f)
+            return@LaunchedEffect
+        }
+        while (true) {
+            spin.snapTo(0f)
+            spin.animateTo(360f, tween(durationMillis = 2200, easing = LinearEasing))
+        }
+    }
+    val spinAngle = spin.value
+    val orbitalSweep = 120f
+    val breath = if (busy) ((sin(spinAngle * Math.PI / 180.0) + 1.0) / 2.0).toFloat() else 0f
 
     val glowAlpha by animateFloatAsState(
         targetValue = when {
-            connected -> 0.20f + 0.08f * breath
-            busy -> 0.14f + 0.08f * breath
+            connected -> 0.26f
+            busy -> 0.22f
             isError -> 0.12f
             else -> 0f
         },
         animationSpec = tween(320),
         label = "dialGlowAlpha",
     )
+
     val outlineTrackColor = MaterialTheme.colorScheme.outlineVariant
 
     Column(horizontalAlignment = Alignment.CenterHorizontally) {

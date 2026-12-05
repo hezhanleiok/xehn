@@ -83,12 +83,13 @@ type nativeEgressCandidates struct {
 // 一次渲染多个（首选 + nativeEgressAltCount 个备选）而不是只渲染一个，
 // 是为了让「换中继」不必重建配置 —— 依据见 subout 里 egressAltSuffix 的注释。
 func (b *warpBackend) buildNativeOpenVPNEgress(
-	ids []string, report func(string),
+	ids []string, frontMTU int, report func(string),
 ) (*nativeEgressCandidates, error) {
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("OpenVPN 出口已开启，但没有可用的节点配置" +
 			"（到设置 → OpenVPN 出口 → 刷新节点列表）")
 	}
+	capMTU := nativeOpenVPNMTUFor(frontMTU)
 	want := 1 + nativeEgressAltCount
 	cfgs := make([]warp.OpenVPNConfig, 0, want)
 	nodeIDs := make([]string, 0, want)
@@ -110,7 +111,7 @@ func (b *warpBackend) buildNativeOpenVPNEgress(
 		}
 		// 先单独校验一次能不能作为原生出口（dev=tun、有 ca、有 remote），
 		// 免得把一个注定失败的配置塞进备选列表。
-		if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap); err != nil {
+		if _, err := nativeOpenVPNProxy(cfg, capMTU); err != nil {
 			lastErr = fmt.Errorf("节点 %s 不能作为原生出口: %w", id, err)
 			report(lastErr.Error())
 			continue
@@ -124,11 +125,34 @@ func (b *warpBackend) buildNativeOpenVPNEgress(
 		}
 		return nil, lastErr
 	}
-	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false)
+	reportOpenVPNMTU(frontMTU, capMTU, cfgs[0].Proto, report)
+	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false, frontMTU)
 	if err != nil {
 		return nil, err
 	}
 	return &nativeEgressCandidates{Spec: spec, NodeIDs: nodeIDs}, nil
+}
+
+// reportOpenVPNMTU 把 MTU 的账打进日志 —— 排查「连上了但只有几百 KB/s」时，
+// 这一行能直接看出外层包会不会分片。
+func reportOpenVPNMTU(frontMTU, capMTU int, proto string, report func(string)) {
+	if report == nil {
+		return
+	}
+	front := frontMTU
+	if front <= 0 {
+		front = nativeOpenVPNFrontMTUDefault
+	}
+	if normalizeOVPNProto(proto) != "udp" {
+		report(fmt.Sprintf("出口 MTU：前置 %d（TCP 中继用内核默认 1500，由前置栈切段）", front))
+		return
+	}
+	if capMTU <= 0 {
+		report(fmt.Sprintf("出口 MTU：前置 %d 太小，不压出口 MTU（分片风险高，建议改用 TCP 中继）", front))
+		return
+	}
+	report(fmt.Sprintf("出口 MTU：前置 %d − 封装 %d = %d（外层满包 %d ≤ %d，不分片）",
+		front, nativeOpenVPNUDPOverhead, capMTU, capMTU+69, front))
 }
 
 // warmupNativeOpenVPN 反复触发出口出站的拨号，直到它真的能转发一个请求。

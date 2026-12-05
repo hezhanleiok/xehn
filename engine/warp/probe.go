@@ -29,6 +29,14 @@ var traceIPURLs = []string{
 	"https://1.0.0.1/cdn-cgi/trace",
 }
 
+// HostInSystemTunnel 报告当前进程发往隧道公网目标的路由是否确实落入系统 VPN 的 tun0。
+//
+// 用于刷新节点/辅助探测时判断「能不能直接经当前已连接的系统 VPN 发请求」：
+// 若用户做了分应用放行把自己排除在 VPN 外，这里返回 false，避免直连墙外域名挂死。
+func HostInSystemTunnel() bool {
+	return hostStackInTun(netip.MustParseAddr(warpTunLocalV4))
+}
+
 // egressProbe answers one question: does this tunnel actually carry traffic, and
 // where does it come out?
 //
@@ -61,6 +69,18 @@ func egressProbeReason(ctx context.Context, tn tunnel, timeout time.Duration) (s
 // "no active tunnels"、刷新 VPN Gate 连试 3 次 deadline exceeded）。
 func egressProbeReasonStrict(ctx context.Context, tn tunnel, timeout time.Duration, strict bool) (string, string, bool) {
 	if st := tn.stack(); st != nil {
+		// 0.2.108 这里曾经加过一个「4 条并发流复判」的兜底，**它是错的，已删**：
+		//
+		//	measureUnderlayBps(ctx, tn, 4, 2500ms)
+		//
+		// 而 speedProbeVia 内部单次拨号超时就有 5s，还要 500ms 预热 + 1200ms
+		// 采样窗口 —— 2.5s 的整个预算连拨号都跑不完，永远返回 0。于是一边
+		// 一个端点都救不回来，一边又从 30s 的刷新预算里白吃掉 2.5s（真机
+		// 0.2.108 日志：每轮只试到 2–4 个端点就超时）。
+		//
+		// 真正该放宽的是**已经证明过能跑数据的端点**，那件事放在了
+		// dialWGTunnel 的 proven 集合里（见 session.go），因为它知道哪些端点
+		// 是历史验证过的；这一层只负责如实报告判据结果。
 		return st.fetchReasonOpt(ctx, timeout, strict)
 	}
 	// fd 模式的验证完全押在「宿主栈会被系统路由进 tun」这一个前提上。

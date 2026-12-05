@@ -1,0 +1,12 @@
+# github.com/xhwarp/android-engine
+# [github.com/xhwarp/android-engine]
+.\engine.go:2042:15: non-constant format string in call to (*github.com/xhwarp/android-engine.session).logf
+.\engine.go:2044:15: non-constant format string in call to (*github.com/xhwarp/android-engine.session).logf
+.\engine.go:2135:15: non-constant format string in call to (*github.com/xhwarp/android-engine.session).logf
+engine go test 失败，先修好再打 aar
+所在位置 D:\work\xehn-android\tools\build-engine.ps1:96 字符: 36
++ ...      if ($LASTEXITCODE -ne 0) { throw 'engine go test 失败，先修好再打 aar' }
++                                     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : OperationStopped: (engine go test 失败，先修好再打 aar:String) [], RuntimeException
+    + FullyQualifiedErrorId : engine go test 失败，先修好再打 aar
+ 

@@ -811,7 +811,14 @@ object EngineBridge {
 
     /** UI 侧记录一行日志，与引擎日志同一条流（同样落盘）。 */
     fun note(line: String) {
-        appCtx?.let { VpnLog.append(it, line) }
+        appCtx?.let {
+            // 「正常退出」是下次启动判断崩溃的唯一依据，被限流丢掉就永远误判。
+            if (line.contains(CrashGuard.SHUTDOWN_MARK)) {
+                VpnLog.appendUrgent(it, line)
+            } else {
+                VpnLog.append(it, line)
+            }
+        }
         publishLog(line)
     }
 

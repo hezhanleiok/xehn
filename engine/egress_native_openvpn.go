@@ -33,27 +33,56 @@ const (
 	// 5s 长，而不必让客户端请求陪着等。
 	nativeOpenVPNHandshakeTimeout = 30
 
-	// nativeOpenVPNMTUCap 是嵌套在订阅节点里的 MTU 预算。
+	// nativeOpenVPNFrontMTUDefault 是前置隧道 MTU 未知时的默认值：系统 tun 与
+	// warp 包 tunnelMTU 的默认都是 1280。
+	nativeOpenVPNFrontMTUDefault = 1280
+
+	// nativeOpenVPNUDPOverhead 是一个 OpenVPN(UDP) 数据包在外层隧道里额外占用的
+	// 字节数。出口 MTU **必须**按它从「前置 MTU」里扣：
 	//
-	// 电脑版用 nestedMTU(mtu) = mtu - 60（nest.go 的 nestedOverhead），1280 的
-	// 基础隧道 → 1220。手机端订阅模式的链路是
-	//   系统 tun(1280) → openvpn 数据通道 → 订阅节点(mihomo) → 物理网卡
-	// 中间没有第二层 WARP 封装，但订阅节点自己的传输（vless+ws+tls）会再加
-	// 一层头，所以仍要留余量。取 1220 与电脑版一致。
+	//	外层 IP             20
+	//	外层 UDP             8
+	//	OpenVPN opcode       1   (P_DATA_V2)
+	//	OpenVPN session-id   8
+	//	OpenVPN packet-id    8   (tls-auth/tls-crypt 用 8；否则 4，这里取最大)
+	//	AEAD tag            16
+	//	余量                16
+	//	-----------------------
+	//	最坏                77  → 取 88（再给 IPv6 外层留 12）
 	//
-	// **不设这个上限的后果**（电脑版注释原文）：mihomo 的 openvpn 隧道 MTU
-	// 默认 1500，而 VPN Gate 的配置里没有 mtu 行 —— 于是 UDP 中继会往 1220 的
-	// 通道里写 1500 字节的数据报，每个满尺寸包都分片，丢一个分片整包报废。
-	// 表现就是「连上了，但下载只有几百 KB/s」。
-	nativeOpenVPNMTUCap = 1220
+	// **0.2.92–0.2.106 的账是错的**：那时写死 1220，只按「1280 - 60」算，60 只
+	// 覆盖外层 IP/UDP，漏了 OpenVPN 自己的 41+ 字节。1280 前置下实际外层包
+	// = 1220 + 41 + 28 = 1289 > 1280 → 每个满尺寸包裂成两片，丢任一片整包报废；
+	// 前置是 wwarp（内层 1200）时更糟，1220 直接越过 1200。
+	// 真机表现：「UDP 中继连上了，但只有几百 KB/s」。
+	nativeOpenVPNUDPOverhead = 88
+
+	// nativeOpenVPNMTUFloor 是出口 MTU 的下限。前置小到这个程度说明嵌套层数或
+	// MTU 配置本身有问题；这时不写 mtu（交给内核默认）比压到 1000 以下好 ——
+	// 后者头部占比过高，吞吐反而更差。
+	nativeOpenVPNMTUFloor = 1100
 )
+
+// nativeOpenVPNMTUFor 是出口 MTU 的唯一算法：前置 MTU 减封装预算，整 8 字节。
+// 返回 0 表示不写 mtu 字段（前置未知/过小）。
+func nativeOpenVPNMTUFor(frontMTU int) int {
+	if frontMTU <= 0 {
+		frontMTU = nativeOpenVPNFrontMTUDefault
+	}
+	mtu := frontMTU - nativeOpenVPNUDPOverhead
+	if mtu < nativeOpenVPNMTUFloor {
+		return 0
+	}
+	return mtu &^ 7
+}
 
 // nativeOpenVPNProxy 把一个 .ovpn 配置渲染成 mihomo 原生 openvpn 出站的定义。
 //
 // 返回的是 **Clash 格式的 map**（subout 负责转 YAML）：字段名与 mihomo 的
 // `OpenVPNOption` 的 proxy tag 一一对应，写错任何一个都是「配置解析失败」。
 //
-// mtuCap 见 nativeOpenVPNMTUCap。
+// mtuCap 见 nativeOpenVPNUDPOverhead / nativeOpenVPNMTUFor —— 它由「前置 MTU」
+// 推导，不是常量。
 func nativeOpenVPNProxy(cfg warp.OpenVPNConfig, mtuCap int) (map[string]any, error) {
 	if strings.TrimSpace(cfg.RemoteHost) == "" || cfg.RemotePort <= 0 {
 		return nil, fmt.Errorf("节点配置里没有 remote host/port")
@@ -154,7 +183,7 @@ func nativeOpenVPNProxy(cfg warp.OpenVPNConfig, mtuCap int) (map[string]any, err
 
 	// MTU 上限：只在 UDP 时压（TCP 是字节流，由基础栈切段，不需要）。
 	// OpenVPNConfig 没有 MTU 字段 —— VPN Gate 的 .ovpn 不写这一行，内核默认
-	// 1500，见 nativeOpenVPNMTUCap 的注释。
+	// 1500，见 nativeOpenVPNUDPOverhead 的账。
 	if proto == "udp" && mtuCap > 0 {
 		out["mtu"] = mtuCap
 	}
@@ -175,8 +204,11 @@ func nativeOpenVPNProxy(cfg warp.OpenVPNConfig, mtuCap int) (map[string]any, err
 }
 
 // nativeOpenVPNEgress 把节点配置包成 subout.EgressSpec。
-func nativeOpenVPNEgress(cfg warp.OpenVPNConfig, direct bool) (*subout.EgressSpec, error) {
-	proxy, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+//
+// frontMTU 是「前置隧道实际给出的 IP MTU」（WARP 模式用 warp.FrontMTUFor，
+// 订阅模式用系统 tun 的 MTU）。传 0 表示未知，按 1280 算。
+func nativeOpenVPNEgress(cfg warp.OpenVPNConfig, direct bool, frontMTU int) (*subout.EgressSpec, error) {
+	proxy, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUFor(frontMTU))
 	if err != nil {
 		return nil, err
 	}
@@ -191,18 +223,19 @@ func nativeOpenVPNEgress(cfg warp.OpenVPNConfig, direct bool) (*subout.EgressSpe
 // 为什么必须这样做，见 subout/config.go 里 egressAltSuffix 的注释
 // （重载不会关闭旧实例，会泄漏一条永远在跑的旧隧道）。
 func nativeOpenVPNEgressWithAlts(
-	primary warp.OpenVPNConfig, alts []warp.OpenVPNConfig, direct bool,
+	primary warp.OpenVPNConfig, alts []warp.OpenVPNConfig, direct bool, frontMTU int,
 ) (*subout.EgressSpec, error) {
-	spec, err := nativeOpenVPNEgress(primary, direct)
+	spec, err := nativeOpenVPNEgress(primary, direct, frontMTU)
 	if err != nil {
 		return nil, err
 	}
 	if len(alts) == 0 {
 		return spec, nil
 	}
+	capMTU := nativeOpenVPNMTUFor(frontMTU)
 	list := spec.EgressAlts()
 	for _, cfg := range alts {
-		p, perr := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+		p, perr := nativeOpenVPNProxy(cfg, capMTU)
 		if perr != nil {
 			// 单个备选不可用不该让整次连接失败：首选已经能用，备选只是退路。
 			continue

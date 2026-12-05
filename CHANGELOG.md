@@ -5,6 +5,40 @@
 
 ---
 
+## 0.2.110
+
+真机日志 `xhwarp-log-20261203-231024.txt`：**纯 WARP（不开出口）只有三四十兆**
+（此前三四百兆、好时七八百兆），叠加 OpenVPN 出口时「断开自动连接、断开自动连接」。
+
+### 结论：不是转发层退化，是端点抽奖
+
+同一晚同一台手机、同一份代码：
+
+```
+21:30  8.35.211.62:2408  上游多流 ≈15646 KB/s     ← 125 Mbps
+23:10  8.6.112.80:2408   上游实测 ≈ 610 KB/s      ←   5 Mbps
+23:10  [diag] 系统隧道 1 流 ≈ 82 KB/s，4 流 ≈ 568 KB/s
+```
+
+系统隧道（568 KB/s）≈ 上游（610 KB/s）→ 瓶颈在 WARP 链路，不在「系统 tun →
+用户态 → 内核」这段转发。而 fd 模式的择优块要求 `tn.stack() != nil`，**从来没比过
+速度**，于是取第一个握手成功的端点 —— 池子里 5 Mbps 与 125 Mbps 并存，抽到谁就是谁。
+
+### 修法
+
+- `warp/endpoint_speed.go`（新增）：fd 模式预扫描（临时 `tunFD=0` 起 netstack 会话，
+  按 /24 展开，最多 3 个候选，4 流测速，15s 预算）；
+- `warp/session.go`：把最快端点排到候选最前；`Options.KnownBps` 复用上一轮结果；
+  **连上之后**用系统 tun 真实路径校准一次 → `OnVerified` 写回持久池；
+- `warpbackend.go`：普通 WARP 接 `KnownBps`，`SpeedTries 1 → 3`；
+- `engine.go`：`egressIdleLimit 30s → 90s`、`egressProbeTimeout 6s → 10s` ——
+  30s 零流量兜底会在「用户刚连上、还没打开网页」时误杀出口，这正是断连循环；
+  keepalive 在加密通道内，tun 上根本看不到，原来的前提不成立。
+
+详见 [`docs/release-0.2.110.md`](docs/release-0.2.110.md)。
+
+---
+
 ## 0.2.105
 
 用户用 0.2.104 的日志（`xhwarp-log-20261202-115209`，669 行）证明**OpenVPN 出口直接

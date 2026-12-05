@@ -1335,7 +1335,7 @@ func dialMasque(ctx context.Context, o Options) (*Session, error) {
 			o.report(fmt.Sprintf("%s 数据面不通（%s），换下一个", endpoint, why))
 			continue
 		}
-		s := &Session{tn: tn, Endpoint: endpoint, RTT: time.Since(start)}
+		s := &Session{tn: tn, UnderlayProto: o.Proto, Endpoint: endpoint, RTT: time.Since(start)}
 		s.applyMeta(body)
 		if s.ExitIP == "" && s.Country == "" {
 			o.report("警告：出口信息解析为空（/meta 被拒），但数据面已验证")

@@ -1,0 +1,16 @@
+JAVA_TOOL_OPTIONS = -Dfile.encoding=UTF-8
+GOTOOLCHAIN = go1.26.10
+go test ./... （打 aar 前先跑引擎自测）
+ok  	github.com/xhwarp/android-engine	(cached)
+ok  	github.com/xhwarp/android-engine/subout	(cached)
+?   	github.com/xhwarp/android-engine/third_party/mihomo/common/contextutils	[no test files]
+?   	github.com/xhwarp/android-engine/third_party/mihomo/common/pool	[no test files]
+?   	github.com/xhwarp/android-engine/third_party/mihomo/openvpn	[no test files]
+ok  	github.com/xhwarp/android-engine/warp	(cached)
+?   	github.com/xhwarp/android-engine/warp/netstackx	[no test files]
+gomobile init ...
+gomobile bind -javapkg=com.xiaohe -target=android/arm64 -> D:\work\xehn-android\app\libs\engine.aar
+已核对 Java 方法: 50 个（含 connect / statusJSON）
+libgojni.so: 86.88 MB
+完成：D:\work\xehn-android\app\libs\engine.aar (30.17 MB)
+接着： .\gradlew.bat :app:assembleDebug

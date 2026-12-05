@@ -368,10 +368,27 @@ func (e *Engine) subEgressKindNow() string {
 //
 // 注意不能用宿主栈直连（subout.FetchEgressInfo(0)）：出口模式下进程不在隧道里，
 // 那是物理网卡直连，墙内必超时 —— 会把健康出口判死（这也是 0.2.74 的老坑）。
+var probePsiphonSocksFn = warp.ProbeExitViaSocks
+
 func (e *Engine) probeEgressHealth(timeout time.Duration) (string, bool) {
 	wb := e.warpBackendOf()
-	if wb == nil || wb.SubEgressKind() == "" {
+	if wb == nil {
 		return "", false
+	}
+	kind := wb.SubEgressKind()
+	if kind == "" {
+		return "", false
+	}
+	if kind == "psiphon" {
+		socksAddr := wb.psiphonSocksAddr()
+		if socksAddr == "" {
+			return "", false
+		}
+		ip, _, ok := probePsiphonSocksFn(context.Background(), socksAddr, timeout)
+		if !ok || ip == "" {
+			return "", false
+		}
+		return ip, true
 	}
 	port := wb.subExitMixedPort()
 	if port <= 0 {
@@ -1512,18 +1529,37 @@ func (e *Engine) startStats() {
 		// 字节在走」。而「零流量」本身不等于死：用户挂着不动、只发 ping 的健康
 		// 隧道也是零流量。所以这个阈值必须足够长，只用来兜住「数据面彻底不响」：
 		//   · 配置里 keepalive 10s，服务端在健康时会持续回 ping；
-		//   · 30s 内一个字节都没有，说明连保活往返都没了。
+		//   · 但**我们只看 tun 上的字节**，keepalive 是加密通道内的，tun 上看不到；
+		//   · 用户连上后不打开网页的那段时间同样是零流量。
 		// 真机上「连上就断」的故障在 1s 内就会被 DataPlaneFailReason 抓住，
 		// 这条只是兜底，不参与快速响应。
-		egressIdleLimit = 30 * time.Second
+		//
+		// 0.2.110：30s → 90s。真机 2026-12-03 23:10 日志里，OpenVPN 出口刚
+		// 起来（695ms 开始转发）、用户还没打开任何网页，30s 一到就被这条兜底
+		// 判死 —— 日志 line 724「出口长时间无数据，自动重连（第 1 次）」，
+		// 然后重连、再 30s 再断，就是用户说的「断开自动连接、断开自动连接」。
+		// 30s 只够「连上 → 看首页」，不够「连上 → 用户想好要点什么」。
+		egressIdleLimit = 90 * time.Second
 		// 出口模式真实探测的节奏与判死门槛（对齐电脑版：healthFailLimit=3）。
 		//
 		// 电脑版每 3 次采样判一次、连续 3 次失败才 repair；这里用「每 8 秒探测
 		// 一次、连续 3 次失败判死」，也就是最坏 24 秒发现真死 —— 与电脑版同量级，
 		// 而比「一次 EOF 就重连」稳得多。
+		//
+		// 0.2.110：单次探测 6s → 10s。上游只有 5 Mbps（真机 23:10 那条 WARP）
+		// 时，经 OpenVPN 出口的一条**冷启动 HTTPS**在 6s 内根本走不完 TLS，
+		// 于是健康出口被连续判超时。探测慢一点没有代价（每 8s 一次、3 次才判死），
+		// 误杀一条正常出口的代价却是整条隧道重连。
 		egressProbeEvery     = 8 * time.Second
-		egressProbeTimeout   = 6 * time.Second
+		egressProbeTimeout   = 10 * time.Second
 		egressProbeFailLimit = 3
+		// tun 上一直有数据在流时，连续失败要持续这么久才判死（0.2.108）。
+		//
+		// 24s 的判死阈值适合「连上了什么都不通」，不适合「用户正在测速」：
+		// 探测是单条冷启动 HTTPS，压满带宽时 6s 内几乎不可能完成。真机
+		// 2026-12-03 17:12/17:13 两次都是这样被误杀的。60s 让 15–30s 的
+		// 测速窗口整个落在宽限期内，而真死的出口仍在 1 分钟内被发现。
+		egressFlowKillGrace = 60 * time.Second
 		// 数据面失败回执要连续出现几轮才判死。
 		//
 		// statsInterval = 2s，2 轮 = 最多 4 秒发现真死 —— 用户感知仍然是「很快」，
@@ -1565,6 +1601,8 @@ func (e *Engine) startStats() {
 		var lastEgressProbeAt time.Time
 		var egressProbeFails int
 		var egressProbeWarned bool
+		// 有流量时「连续失败」的起点：判死要按时长复核，见下面的说明。
+		var egressProbeFailSince time.Time
 		var lastEgressIP string
 		for {
 			select {
@@ -1619,21 +1657,47 @@ func (e *Engine) startStats() {
 							lastEgressIP = ip
 						}
 						egressProbeFails = 0
+						egressProbeFailSince = time.Time{}
 						if egressProbeWarned {
 							egressProbeWarned = false
 							e.sess.logf("[engine] 出口数据面探测恢复（出口 %s）", lastEgressIP)
 							e.sess.clearNeedsRecover()
 						}
-					} else if flowed {
-						// 探测失败但 tun 在传数据：探针被丢/被限速，不是出口死了。
-						egressProbeFails = 0
 					} else {
 						egressProbeFails++
-						if egressProbeFails >= egressProbeFailLimit {
+						// 判死要区分「真的死了」和「正在被大流量挤住」。
+						//
+						// 0.2.106 的写法是「有流量就清零」，结果真死了的出口
+						// （ICMP 洪泛顶着字节计数）永远判不死 —— 用户看到界面
+						// 「已连接 3 分钟」却打不开任何网页。
+						//
+						// 0.2.107 改成「有流量也只准免责 limit-1 次」，又矫枉过正：
+						// 真机 2026-12-03 17:12 与 17:13 两次都是**用户正在跑
+						// Speedtest（4 Mbps）**时，探测连续 3 次超时 → 判「出口
+						// 已不可达」→ 看门狗断开重连。而这条链路上「单条冷启动
+						// TLS 常常十几秒才回来」是 warp/tunnel.go 414–422 行早就
+						// 写下的事实，所以探测在有负载时必然超时。
+						//
+						// 现在按**时长**复核：tun 上有数据在流时，连续失败必须
+						// 持续满 egressFlowKillGrace（60s）才判死 —— 测速一般
+						// 15–30s 就结束；没有流量时仍按 3 次（≈24s）立刻判死，
+						// 那才是「连上了却什么都不通」的形态。
+						if !flowed {
+							egressProbeFailSince = time.Time{}
+						} else if egressProbeFailSince.IsZero() {
+							egressProbeFailSince = now
+						}
+						if egressProbeFails >= egressProbeFailLimit &&
+							(!flowed || now.Sub(egressProbeFailSince) >= egressFlowKillGrace) {
 							if !egressProbeWarned {
 								egressProbeWarned = true
-								e.sess.logf("[engine] 出口数据面连续 %d 次探测失败（经 mixed-port 的真实请求）："+
-									"出口已不可达", egressProbeFails)
+								note := "tun 无流量"
+								if flowed {
+									note = fmt.Sprintf("tun 一直在传数据，但探测连续失败已持续 %.0fs",
+										now.Sub(egressProbeFailSince).Seconds())
+								}
+								e.sess.logf("[engine] 出口数据面连续 %d 次探测失败（经 mixed-port 的真实请求，%s）："+
+									"出口已不可达", egressProbeFails, note)
 							}
 							e.sess.markNeedsRecover()
 						}
@@ -2039,7 +2103,14 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) (e
 			}
 		}()
 		e.sess.logf("[engine] Connect proto=%s endpoint=%s psiphon=%v", req.Proto, req.Endpoint, req.Psiphon)
+		// 记下起点：用户反馈「以前十几秒、这次好几分钟」，必须有阶段耗时才能判断
+		// 慢在基础端点扫描还是 OpenVPN 中继握手（0.2.106 doc 7.6 挂着的那个问题）。
+		connectStarted := time.Now()
+		e.sess.logf("%s", fdDiag("连接开始"))
 		res, err := backend.Connect(ctx, req, func(msg string) { e.sess.logf("[tunnel] %s", msg) })
+		e.sess.logf("%s 耗时=%.1fs",
+			fdDiag(fmt.Sprintf("连接结束（成功=%v）", err == nil)),
+			time.Since(connectStarted).Seconds())
 
 		if err != nil {
 			// A cancelled connect is an expected outcome, not a failure.
@@ -2080,6 +2151,15 @@ func (e *Engine) Connect(proto, endpoint string, psiphon, ipv6 bool, mtu int) (e
 		e.sess.setExitInfo(res.ExitIP, res.Country, "", "", "", "ok")
 		e.sess.logf("[engine] 已连接，出口 %s (%s)", res.ExitIP, res.Country)
 		go e.fetchExitMeta(0)
+		// 一次性诊断：量「用户真正在用的那条路」（系统 tun）能跑多快，每进程一次。
+		//
+		// 0.2.107 真机的数字对不上：App 内 4 流上游 ≈4194 KB/s，用户 Speedtest
+		// 只有 4 Mbps（≈500 KB/s）；同一次纯 WARP 会话里用户只有 100 KB/s，
+		// 日志里连一条速度数字都没有（fd 模式不做测速）。差 8 倍的两种可能
+		// ——端点慢、还是我们这段转发慢——只有这一行能分开，见 diag_system.go。
+		go warp.DiagSystemTunnelSpeed(context.Background(), func(s string) {
+			e.sess.logf("[engine] %s", s)
+		})
 		// 大陆路由表只给「绕过大陆」用，且缓存过期才拉。必须放在**连上之后**：
 		// fd 模式下这个请求会被系统路由进 tun，也就是「用当前隧道拉」——
 		// 被墙的网络里这是唯一能拿到数据源的路径（见 cnroutes.go）。
@@ -2130,6 +2210,7 @@ func (e *Engine) Disconnect() (err error) {
 			_ = e.sess.transition(StateError, func(s *Snapshot) { s.Message = err.Error() })
 			return err
 		}
+		e.sess.logf("%s", fdDiag("断开后"))
 	}
 	err = e.sess.transition(StateIdle, func(s *Snapshot) {
 		s.Message = "未连接"

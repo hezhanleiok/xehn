@@ -33,7 +33,7 @@ func warpModeYAML(t *testing.T) (string, *nativeEgressCandidates) {
 	// WARP 前置只支持 TCP，样例本身是 udp —— 这里强制改成 tcp，
 	// 模拟「候选里真的有 tcp 节点」的情形。
 	primary.Proto = "tcp"
-	spec, err := nativeOpenVPNEgress(primary, false)
+	spec, err := nativeOpenVPNEgress(primary, false, 0)
 	if err != nil {
 		t.Fatalf("渲染出口失败: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestNativeOpenVPNProxyKeepsTCPClient(t *testing.T) {
 	for _, proto := range []string{"tcp", "tcp-client", "TCP", "tcp6-client"} {
 		cfg := base
 		cfg.Proto = proto
-		got, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+		got, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault))
 		if err != nil {
 			t.Fatalf("proto=%q: %v", proto, err)
 		}
@@ -133,7 +133,7 @@ func TestNativeOpenVPNProxyKeepsTCPClient(t *testing.T) {
 	for _, proto := range []string{"udp", "", "udp6"} {
 		cfg := base
 		cfg.Proto = proto
-		got, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+		got, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault))
 		if err != nil {
 			t.Fatalf("proto=%q: %v", proto, err)
 		}
@@ -144,7 +144,7 @@ func TestNativeOpenVPNProxyKeepsTCPClient(t *testing.T) {
 	// 认不出来的协议必须报错，不能静默当成 udp。
 	cfg := base
 	cfg.Proto = "sctp"
-	if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap); err == nil {
+	if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault)); err == nil {
 		t.Fatal("未知 proto 应该报错，而不是静默改成 udp")
 	}
 }

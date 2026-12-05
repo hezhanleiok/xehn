@@ -1,0 +1,4 @@
+D:\soft\gopath\bin\gomobile.exe: go install golang.org/x/mobile/cmd/gobind@latest failed: exit status 1
+go: downloading golang.org/x/mobile v0.0.0-20261202152028-1141fba19917
+go: golang.org/x/mobile/cmd/gobind@latest: golang.org/x/mobile@v0.0.0-20261202152028-1141fba19917: verifying module: golang.org/x/mobile@v0.0.0-20261202152028-1141fba19917: Get "https://sum.golang.org/lookup/golang.org/x/mobile@v0.0.0-20261202152028-1141fba19917": dial tcp [2607:f8b0:400a:802::2011]:443: connectex: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.
+

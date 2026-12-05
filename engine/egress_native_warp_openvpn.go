@@ -60,11 +60,12 @@ type nativeWARPOpenVPNReady struct {
 // 而 VPN Gate 绝大多数节点是 udp，22 个同国候选只剩 1 个 —— 那个拨不通
 // 就整次连接失败。
 func (b *warpBackend) buildWARPOpenVPNEgress(
-	ids []string, bridgeAddr string, report func(string),
+	ids []string, bridgeAddr string, frontMTU int, report func(string),
 ) (*nativeEgressCandidates, error) {
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("OpenVPN 出口已开启，但没有可用的节点配置")
 	}
+	capMTU := nativeOpenVPNMTUFor(frontMTU)
 	want := 1 + nativeEgressAltCount
 	cfgs := make([]warp.OpenVPNConfig, 0, want)
 	nodeIDs := make([]string, 0, want)
@@ -85,7 +86,7 @@ func (b *warpBackend) buildWARPOpenVPNEgress(
 			report(lastErr.Error())
 			continue
 		}
-		if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap); err != nil {
+		if _, err := nativeOpenVPNProxy(cfg, capMTU); err != nil {
 			lastErr = fmt.Errorf("节点 %s 不能作为原生出口: %w", id, err)
 			report(lastErr.Error())
 			continue
@@ -107,7 +108,8 @@ func (b *warpBackend) buildWARPOpenVPNEgress(
 	report(fmt.Sprintf("WARP 前置候选：%d 个 tcp + %d 个 udp（桥已支持 UDP ASSOCIATE）",
 		tcpN, udpN))
 
-	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false)
+	reportOpenVPNMTU(frontMTU, capMTU, cfgs[0].Proto, report)
+	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false, frontMTU)
 	if err != nil {
 		return nil, err
 	}
@@ -166,7 +168,11 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 		report(fmt.Sprintf("本地代理监听 %s 在 WARP 前置就绪后另开（前置桥用 %s）",
 			userSocksListen, bridgeListen))
 	}
-	_, cands, err := b.connectNativeWARPOpenVPN(ctx, tunFD, "", bridgeListen, report)
+	// 出口的 MTU 必须按「用户选定的前置协议」的实际隧道 MTU 算，不能用常量：
+	// wwarp 的内层是 1280-80=1200，其它协议是 1280。写死 1220 时，1280 前置下
+	// 每个满包 1289 字节必分片，1200 前置下更是直接越界。
+	frontMTU := warp.FrontMTUFor(req.Proto, req.MTU)
+	_, cands, err := b.connectNativeWARPOpenVPN(ctx, tunFD, "", bridgeListen, frontMTU, report)
 	if err != nil {
 		return Result{}, err
 	}
@@ -189,7 +195,17 @@ func (b *warpBackend) connectNativeOpenVPNWARPMode(
 		Sample:           2,
 		HandshakeTimeout: 20 * time.Second,
 		VerifyTimeout:    8 * time.Second,
-		MinSpeedBps:      1_200_000,
+		// 上游速度地板：**400 KB/s，不是 1.17 MB/s**（0.2.106）。
+		//
+		// 1_200_000 是纯 WARP 会话的门槛，搬到「出口前置」上就变成了连接慢的
+		// 主因：真机日志里 8.6.112.132 实测 610 KB/s 被判「低于地板」，于是
+		// 换端点重来一轮 —— 每次换点 = 6s 测速 + 握手 + 验证，用户看到的是
+		// 「点连接后 40 秒还在连接中」。
+		//
+		// 底部这条隧道只需要扛住出口那条流（OpenVPN 的 UDP/TCP），400 KB/s
+		// 已经远高于「不可用」；真正该拦的慢出口由连上之后的出口实测速度门
+		// （见 verifyNativeOpenVPNEgress）来判，而不是在这里反复重连。
+		MinSpeedBps: 400_000,
 		SpeedTries:       1,
 		Budget:           60 * time.Second,
 		SocksListen:      bridgeListen,
@@ -319,7 +335,7 @@ func (b *warpBackend) openvpnCountryLocked() string {
 //	老：系统 tun ← 自研包泵 ← ovpn.Client ← SOCKS ← WARP
 //	新：系统 tun ← mihomo(tun 入站 + openvpn 出站) ← SOCKS ← WARP
 func (b *warpBackend) connectNativeWARPOpenVPN(
-	ctx context.Context, tunFD int, iface, bridgeAddr string,
+	ctx context.Context, tunFD int, iface, bridgeAddr string, frontMTU int,
 	report func(string),
 ) (*nativeWARPOpenVPNReady, *nativeEgressCandidates, error) {
 	if tunFD <= 0 {
@@ -331,7 +347,7 @@ func (b *warpBackend) connectNativeWARPOpenVPN(
 	ids := append([]string(nil), b.openvpnIDs...)
 	b.mu.Unlock()
 	ids = b.freshOpenVPNIDs(ids, report)
-	cands, err := b.buildWARPOpenVPNEgress(ids, bridgeAddr, report)
+	cands, err := b.buildWARPOpenVPNEgress(ids, bridgeAddr, frontMTU, report)
 	if err != nil {
 		return nil, nil, err
 	}

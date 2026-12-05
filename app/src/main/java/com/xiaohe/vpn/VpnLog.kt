@@ -38,6 +38,28 @@ object VpnLog {
     private const val LOGCAT_TAG = "XEHN"
 
     /**
+     * 洪泛闸门（0.2.107 卡死/日志被刷掉的真凶）。
+     *
+     * 实测（0.2.106 真机，会话末尾 22 秒）：日志里 **106912 行**都是
+     * `[mihomo] ... write ICMPv4 echo request ...`，约 5000 行/秒。
+     * 每一行都要走一次 `Log.i`（binder 到 logd）+ 一次文件 `flush()`，
+     * 而且两件事都在同一把 [lock] 里串行。后果有两个，用户都能直接看到：
+     *
+     *  1) logd 环形缓冲被 1.4 MB/s 灌满，**连接开始阶段的日志全被挤掉** ——
+     *     出去一抓只有最后 20 秒，等于没有现场；
+     *  2) 主线程只要调一次 `note()`（要抢同一把锁、等一次 Log.i），
+     *     logd 一堵主线程就跟着堵 —— 这是「界面卡住不动但日志还在跑」的温床。
+     *
+     * 规则：**同一类消息（数字抹平后）每秒最多 [DUP_MAX_PER_SEC] 条，
+     * 全部日志每秒最多 [RATE_MAX_PER_SEC] 条**；被丢掉的行合并成一行
+     * 「省略 N 行」补进去。这样每一条**内容不同**的日志都留得住，
+     * 只有纯重复行被折叠。
+     */
+    private const val RATE_WINDOW_MS = 1000L
+    private const val RATE_MAX_PER_SEC = 200
+    private const val DUP_MAX_PER_SEC = 3
+
+    /**
      * logcat 单条消息有长度上限（约 4 KB），超了会被静默截断。
      * 我们的日志单行一般几十字节，只有崩溃堆栈会超，那种按块切开。
      */
@@ -48,6 +70,12 @@ object VpnLog {
     private var cachedFile: File? = null
     private var cachedDir: File? = null
     private var writesSinceCheck = 0
+
+    // ---- 洪泛闸门的窗口状态（全部在 lock 里访问）----
+    private var winStart = 0L
+    private var winKept = 0
+    private var winDropped = 0
+    private val dupCount = HashMap<String, Int>()
 
     /** 日志文件（给界面显示路径用）。 */
     fun file(ctx: Context): File {
@@ -60,27 +88,88 @@ object VpnLog {
     fun crashFile(ctx: Context): File = File(file(ctx).parentFile ?: ctx.filesDir, CRASH_NAME)
 
     /** 追加一行并立刻 flush。线程安全（Go 的多个 goroutine 会同时写）。 */
-    fun append(ctx: Context, line: String) {
+    fun append(ctx: Context, line: String) = appendInternal(ctx, line, urgent = false)
+
+    /**
+     * 不走闸门、一定落盘（崩溃/退出标记用）。
+     *
+     * 崩溃现场只有一次，被限流丢掉就永远没了，所以这条路必须绕过闸门。
+     */
+    fun appendUrgent(ctx: Context, line: String) = appendInternal(ctx, line, urgent = true)
+
+    private fun appendInternal(ctx: Context, line: String, urgent: Boolean) {
+        synchronized(lock) {
+            var summary: String? = null
+            if (!urgent) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (winStart == 0L) winStart = now
+                if (now - winStart >= RATE_WINDOW_MS) {
+                    if (winDropped > 0) {
+                        summary = "[log] 上一秒省略 $winDropped 行（限流：同类 " +
+                            "$DUP_MAX_PER_SEC 行/秒、总量 $RATE_MAX_PER_SEC 行/秒）"
+                    }
+                    winStart = now
+                    winKept = 0
+                    winDropped = 0
+                    dupCount.clear()
+                }
+                val key = fingerprint(line)
+                val seen = (dupCount[key] ?: 0) + 1
+                if (seen > DUP_MAX_PER_SEC || winKept >= RATE_MAX_PER_SEC) {
+                    winDropped++
+                    return
+                }
+                dupCount[key] = seen
+                winKept++
+            }
+            summary?.let { writeLineLocked(ctx, it) }
+            writeLineLocked(ctx, line)
+        }
+    }
+
+    /** 一次「镜像 logcat + 写文件 + flush」，必须在 [lock] 里调用。 */
+    private fun writeLineLocked(ctx: Context, line: String) {
         // 先镜像到 logcat：这台机器上 adb 读不到应用私有目录
         // （设备无 root、release 包不是 debuggable，`run-as` 直接拒绝），
         // logcat 是**唯一**能让调试者直接抓取日志的通道。
         // 放在写文件之前：即使后面文件 IO 失败，logcat 里也已经有了。
         mirrorToLogcat(line)
-        synchronized(lock) {
-            try {
-                if (++writesSinceCheck >= TRIM_CHECK_EVERY) {
-                    writesSinceCheck = 0
-                    trimIfTooLargeLocked(ctx)
-                }
-                val w = writer ?: openLocked(ctx)
-                w.write(line)
-                w.newLine()
-                w.flush()
-            } catch (_: Throwable) {
-                // 写日志失败不能影响连接本身；关掉句柄等下次重开。
-                closeLocked()
+        try {
+            if (++writesSinceCheck >= TRIM_CHECK_EVERY) {
+                writesSinceCheck = 0
+                trimIfTooLargeLocked(ctx)
             }
+            val w = writer ?: openLocked(ctx)
+            w.write(line)
+            w.newLine()
+            w.flush()
+        } catch (_: Throwable) {
+            // 写日志失败不能影响连接本身；关掉句柄等下次重开。
+            closeLocked()
         }
+    }
+
+    /**
+     * 判断「这是不是同一类消息」：把数字抹平、只取前 64 个字符。
+     *
+     * 目的只是把 `... id 35675 seq 1` / `... id 35676 seq 1` 这种逐包换数字的
+     * 行归成一类；不同内容的日志仍然各有各的 key，不会被互相挤掉。
+     */
+    private fun fingerprint(line: String): String {
+        if (line.length <= 48) return line
+        val sb = StringBuilder(72)
+        var digitRun = 0
+        for (c in line) {
+            if (c.isDigit()) {
+                if (digitRun == 0) sb.append('#')
+                digitRun++
+            } else {
+                digitRun = 0
+                sb.append(c)
+            }
+            if (sb.length >= 64) break
+        }
+        return sb.toString()
     }
 
     /**
@@ -177,7 +266,7 @@ object VpnLog {
 
     /** 崩溃时用：不吞异常本身的输出，只额外落一份带堆栈的记录。 */
     fun appendCrash(ctx: Context, text: String) {
-        append(ctx, text)
+        appendUrgent(ctx, text)
         try {
             crashFile(ctx).appendText(text + "\n")
         } catch (_: Throwable) {

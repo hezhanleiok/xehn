@@ -33,9 +33,9 @@ func TestEgressIdleFallbackExists(t *testing.T) {
 		t.Fatal("找不到出口模式的零流量兜底阈值 egressIdleLimit：" +
 			"出口模式下 hostProbe 恒为 false，健康判定整段被跳过，必须有这条兜底")
 	}
-	if !strings.Contains(src, "egressIdleLimit = 30 * time.Second") {
-		t.Fatal("egressIdleLimit 不是 30s。太短会把「挂着不动、只走保活」的健康隧道判死；" +
-			"太长则用户要等很久才自动恢复")
+	if !strings.Contains(src, "egressIdleLimit = 90 * time.Second") {
+		t.Fatal("egressIdleLimit 不是 90s。太短会把「挂着不动、只走保活」的健康隧道判死" +
+			"（真机 23:10：连上后用户还没打开网页，30s 就自动重连）；太长则用户要等很久才自动恢复")
 	}
 	// 判据必须真的会走到 markNeedsRecover，否则只是记了个时间。
 	if !strings.Contains(src, "判定出口数据面已死") {

@@ -1,0 +1,11 @@
+JAVA_TOOL_OPTIONS = -Dfile.encoding=UTF-8
+GOTOOLCHAIN = go1.26.10
+go test ./... （打 aar 前先跑引擎自测）
+FAIL	github.com/xhwarp/android-engine [build failed]
+ok  	github.com/xhwarp/android-engine/subout	(cached)
+?   	github.com/xhwarp/android-engine/third_party/mihomo/common/contextutils	[no test files]
+?   	github.com/xhwarp/android-engine/third_party/mihomo/common/pool	[no test files]
+?   	github.com/xhwarp/android-engine/third_party/mihomo/openvpn	[no test files]
+ok  	github.com/xhwarp/android-engine/warp	(cached)
+?   	github.com/xhwarp/android-engine/warp/netstackx	[no test files]
+FAIL

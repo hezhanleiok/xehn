@@ -35,7 +35,7 @@ func testVPNGateConfig() warp.OpenVPNConfig {
 // 静默死掉整一轮排查。原生出站的好处正是它真执行这些参数 —— 但如果渲染层
 // 漏传，好处就一条都拿不到，而现象和"原生不可靠"完全一样，没法分辨。
 func TestNativeOpenVPNProxyCarriesEveryField(t *testing.T) {
-	out, err := nativeOpenVPNProxy(testVPNGateConfig(), nativeOpenVPNMTUCap)
+	out, err := nativeOpenVPNProxy(testVPNGateConfig(), nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault))
 	if err != nil {
 		t.Fatalf("渲染失败: %v", err)
 	}
@@ -50,7 +50,7 @@ func TestNativeOpenVPNProxyCarriesEveryField(t *testing.T) {
 		"auth":              "SHA1",
 		"ping":              10,
 		"ping-restart":      60,
-		"mtu":               nativeOpenVPNMTUCap,
+		"mtu":               nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault),
 		"handshake-timeout": nativeOpenVPNHandshakeTimeout,
 	}
 	for k, v := range want {
@@ -82,7 +82,7 @@ func TestNativeOpenVPNProxyCarriesEveryField(t *testing.T) {
 func TestNativeOpenVPNProxyFillsMissingKeepalive(t *testing.T) {
 	cfg := testVPNGateConfig()
 	cfg.Ping, cfg.PingRestart = 0, 0
-	out, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+	out, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault))
 	if err != nil {
 		t.Fatalf("渲染失败: %v", err)
 	}
@@ -110,7 +110,7 @@ func TestNativeOpenVPNProxyRejectsUnusableConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testVPNGateConfig()
 			tc.mut(&cfg)
-			if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap); err == nil {
+			if _, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault)); err == nil {
 				t.Fatalf("应报错，但成功了")
 			} else if !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("错误信息应提到 %q，实际 %v", tc.want, err)
@@ -126,7 +126,7 @@ func TestNativeOpenVPNProxyRejectsUnusableConfig(t *testing.T) {
 func TestNativeOpenVPNProxyTCPKeepsDefaultMTU(t *testing.T) {
 	cfg := testVPNGateConfig()
 	cfg.Proto = "tcp"
-	out, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUCap)
+	out, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault))
 	if err != nil {
 		t.Fatalf("渲染失败: %v", err)
 	}
@@ -137,7 +137,7 @@ func TestNativeOpenVPNProxyTCPKeepsDefaultMTU(t *testing.T) {
 
 // TestNativeOpenVPNEgressSetsDirectFlag 确认 direct 开关透传到 EgressSpec。
 func TestNativeOpenVPNEgressSetsDirectFlag(t *testing.T) {
-	spec, err := nativeOpenVPNEgress(testVPNGateConfig(), true)
+	spec, err := nativeOpenVPNEgress(testVPNGateConfig(), true, 0)
 	if err != nil {
 		t.Fatalf("渲染失败: %v", err)
 	}
@@ -146,5 +146,25 @@ func TestNativeOpenVPNEgressSetsDirectFlag(t *testing.T) {
 	}
 	if spec.Proxy["type"] != "openvpn" {
 		t.Fatalf("出站 type 应为 openvpn，实际 %v", spec.Proxy["type"])
+	}
+}
+
+func TestNativeOpenVPNProxySupportsCertWithoutUsername(t *testing.T) {
+	cfg := testVPNGateConfig()
+	cfg.Proto = "tcp-client"
+	cfg.Cipher = "AES-256-GCM"
+	cfg.Auth = "SHA512"
+	cfg.TLSAuth = ""
+	cfg.Username, cfg.Password = "", ""
+
+	out, err := nativeOpenVPNProxy(cfg, nativeOpenVPNMTUFor(nativeOpenVPNFrontMTUDefault))
+	if err != nil {
+		t.Fatalf("client-cert openvpn render failed: %v", err)
+	}
+	if _, hasUser := out["username"]; hasUser {
+		t.Fatalf("cert-only config must not inject empty username, got %v", out["username"])
+	}
+	if out["proto"] != "tcp" || out["cert"] != cfg.Cert || out["key"] != cfg.Key || out["ca"] != cfg.CA {
+		t.Fatalf("missing expected cert/key/ca/proto fields in %+v", out)
 	}
 }

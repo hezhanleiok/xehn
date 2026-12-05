@@ -95,7 +95,7 @@ func nativeEgressYAML(t *testing.T, ovpnText string, direct bool) string {
 	if cfg.RemoteHost == "" {
 		t.Fatal("样例 .ovpn 没解析出 remote，样例本身有问题")
 	}
-	spec, err := nativeOpenVPNEgress(cfg, direct)
+	spec, err := nativeOpenVPNEgress(cfg, direct, 0)
 	if err != nil {
 		t.Fatalf("渲染原生出站失败: %v", err)
 	}
@@ -190,7 +190,7 @@ func TestNativeEgressNoTAPConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("解析 .ovpn 失败: %v", err)
 	}
-	if _, err := nativeOpenVPNEgress(cfg, false); err == nil {
+	if _, err := nativeOpenVPNEgress(cfg, false, 0); err == nil {
 		t.Fatal("dev=tap0 的配置应被拒绝，实际通过了")
 	}
 }
