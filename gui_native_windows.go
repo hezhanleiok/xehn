@@ -611,14 +611,25 @@ func runNativeGUI(ctx context.Context, _ options) error {
 		}
 	})
 
-	mw.Show()
-	u.initTray()
-	// The window owns its top edge: no OS caption, no title text, only the three
-	// buttons the page paints. Done after Show, because creating/showing the form
-	// applies walk's own window styles.
-	u.stripCaptionBar()
+	// Place the window BEFORE it is ever painted.
+	//
+	// This used to run after mw.Show(), which is what the startup flicker was:
+	// the window appeared at walk's default size and position WITH a caption
+	// bar, and then three visible mutations followed in a row — strip the
+	// caption, resize to the design grid, move to the work-area centre. Each
+	// one repainted, so the user saw a window that jumped size, jumped
+	// position, and lost its title bar.
+	//
+	// Doing the geometry first means Show() is the only time the window becomes
+	// visible, and it is already the right size in the right place. The caption
+	// strip stays after Show on purpose: walk applies its own window styles when
+	// the form is shown, so removing WS_CAPTION earlier would be undone.
 	u.fitDesignWindow()
 	u.constrainWindowToWorkArea()
+
+	mw.Show()
+	u.initTray()
+	u.stripCaptionBar()
 	u.setWindowIcon()
 	u.invalidate()
 

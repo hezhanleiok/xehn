@@ -1086,16 +1086,27 @@ func dnsLeakProtected(o options) bool {
 // resolver the ISP provides — silently, because mihomo logs that as an ordinary
 // DIRECT flow rather than as an error.
 //
-// The OpenVPN and WARP outbounds both declare `udp: true`, so they are fine;
-// a subscription exit is unknown at render time and is left alone.
+// The OpenVPN and WARP outbounds both declare `udp: true`, so they are fine.
+//
+// Order matters. Psiphon is checked first because it can be layered on a
+// subscription: `connMode == "subscription"` says the *carrier* is a user node,
+// but the exit is still the sidecar's TCP-only socks5. Measured on 1.1.51 with
+// subscription+Psiphon: the rendered config kept the plaintext resolver list
+// (8.8.8.8/1.1.1.1), the IP-CIDR rule pointed at SUB-EXIT, and the core logged
+// `[UDP] mihomo --> 8.8.8.8:53 doesn't match any rule using DIRECT` on a loop
+// while the TCP flows beside it went through the exit. That is a DNS leak with
+// the exit IP hidden — the exact failure this function exists to prevent.
 func egressCarriesUDP(o options) bool {
+	if o.psiphonMode {
+		return false
+	}
 	if o.connMode == "subscription" {
 		// The carrier is a user-supplied node; mihomo finds out per-proxy. Not
 		// our decision to make at render time, and forcing DoH here would
 		// change subscription behaviour for everyone to fix a subset.
 		return true
 	}
-	return !o.psiphonMode
+	return true
 }
 
 // routeRules renders the rules the selected preset describes. The order is
@@ -1369,7 +1380,12 @@ func domesticDNSList(o options) []string {
 			out = append(out, s)
 		}
 	}
-	if len(out) == 0 && o.dns == "" {
+	// "No list configured" and "the mode filled in its own default" are the same
+	// case for this decision: neither is a user asking to resolve mainland names
+	// abroad. Missing the second one is what silently dropped
+	// `nameserver-policy: "geosite:cn"` from subscription mode and made every
+	// mainland site resolve through the exit (measured: 大陆站点连通 6%).
+	if len(out) == 0 && (o.dns == "" || o.dns == o.dnsForeignDefault) {
 		return defaultDomesticDNS
 	}
 	return out
@@ -1540,7 +1556,18 @@ const probeTimeout = 5 * time.Second
 // only ever bites on the failing path - and there it is what decides how soon a
 // torn-down endpoint is noticed: every second of extra per-probe time is a
 // second of "connected" over a browser that loads nothing.
-const probeBudget = 9 * time.Second
+//
+// It has to be wide enough to actually reach the sources it claims to try.
+// probeBudget was 9s while probeTimeout was 5s, so a probe could only ever
+// attempt two of the four sources: the first burned 5s, the second got the
+// remaining 4s, and the budget was gone. The two that never ran are precisely
+// the two that rescue a filtered egress - cloudflare trace and amazonaws - so a
+// Psiphon exit that blocks ipify looked dead on every single check. Measured on
+// 1.1.51: `数据面探测失败 (3/3): Get "https://api64.ipify.org": context deadline
+// exceeded`, three times in a row, followed by a needless Psiphon restart. Three
+// sources at the full per-source ceiling is the minimum that keeps the promise
+// the source list makes.
+const probeBudget = 3*probeTimeout + time.Second
 
 // fetchExitProbe queries the live tunnel's exit metadata (IP, colo, country)
 // through the local mixed port, so status reflects the running connection.

@@ -43,8 +43,21 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	//
 	// Overseas resolvers only here. The node hostname is resolved through the
 	// same list by proxy-server-nameserver, so both paths stay consistent.
+	//
+	// The catch, measured on 1.1.51: assigning opts.dns here makes
+	// domesticDNSList() believe the user configured a resolver list, so it stops
+	// supplying the built-in mainland pair, `haveCN` goes false, and the whole
+	// `nameserver-policy: "geosite:cn"` line disappears from the rendered config.
+	// Mainland names then resolve through the exit-pinned DoH, which is both slow
+	// and — with GEOIP,CN,DIRECT deciding the route afterwards — leaves every
+	// mainland site dialling an address chosen by a resolver on the other side of
+	// the tunnel. That is the "分流正常 but 大陆站点 6%" report.
+	//
+	// Keep the foreign default in a separate field so the split still has its
+	// domestic half, and so the connect log reports what was actually rendered.
 	if opts.dns == "" {
-		opts.dns = "8.8.8.8, 1.1.1.1"
+		opts.dnsForeignDefault = "8.8.8.8, 1.1.1.1"
+		opts.dns = opts.dnsForeignDefault
 	}
 
 	base := ""

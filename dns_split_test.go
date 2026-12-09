@@ -75,7 +75,6 @@ func TestBypassDNSResolvesDomesticLocally(t *testing.T) {
 	}
 }
 
-
 func TestGlobalDNSKeepsConfiguredResolvers(t *testing.T) {
 	geoHome(t)
 	o := options{
@@ -152,6 +151,64 @@ func TestUDPCapableExitKeepsPlaintextResolvers(t *testing.T) {
 		if !strings.Contains(out, "  nameserver:\n    - 8.8.8.8\n") {
 			t.Errorf("%s: OpenVPN exit lost its plaintext resolvers:\n%s", preset, out)
 		}
+	}
+}
+
+// TestSubscriptionPsiphonDNSIsDoH pins the combination that leaked on 1.1.51.
+//
+// A subscription carrier does not make the exit UDP-capable: with Psiphon on,
+// the exit is still the sidecar's TCP-only socks5. egressCarriesUDP used to
+// return true on `connMode == "subscription"` before ever looking at
+// psiphonMode, so the plaintext list survived and the core logged
+//
+//	[UDP] mihomo --> 8.8.8.8:53 doesn't match any rule using DIRECT
+//
+// on a loop — a DNS leak with the exit IP hidden, and the same shape the
+// non-subscription Psiphon test above covers. Both must hold.
+func TestSubscriptionPsiphonDNSIsDoH(t *testing.T) {
+	geoHome(t)
+	for _, preset := range []string{modeGlobal, modeCustom, modeBlacklist} {
+		o := options{
+			mixedPort: 7890, apiPort: 9090, mtu: 1280, tunMode: true,
+			tunDevice: "XEHN-test", proxyMode: preset, connMode: "subscription",
+			psiphonMode: true, dnsLeak: true, dns: "8.8.8.8, 1.1.1.1",
+		}
+		if egressCarriesUDP(o) {
+			t.Fatalf("%s: subscription+Psiphon must not report UDP capability", preset)
+		}
+		var b strings.Builder
+		writeDNSAndTun(&b, o, dnsEgressGroup(o))
+		out := b.String()
+		if !strings.Contains(out, "https://8.8.8.8/dns-query#SUB-EXIT") {
+			t.Errorf("%s: default resolver is not the exit-pinned DoH:\n%s", preset, out)
+		}
+		for _, plain := range []string{"\n    - 8.8.8.8\n", "\n    - 1.1.1.1\n"} {
+			if strings.Contains(out, plain) {
+				t.Errorf("%s: plaintext resolver %q survives a TCP-only exit:\n%s",
+					preset, strings.TrimSpace(plain), out)
+			}
+		}
+	}
+}
+
+// TestSubscriptionWithoutPsiphonKeepsPlaintext is the guard on the fix above:
+// a plain subscription may well carry UDP, so it must keep the user's resolvers
+// exactly as written. Without this, the Psiphon fix would quietly turn every
+// subscription session into DoH.
+func TestSubscriptionWithoutPsiphonKeepsPlaintext(t *testing.T) {
+	geoHome(t)
+	o := options{
+		mixedPort: 7890, apiPort: 9090, mtu: 1280, tunMode: true,
+		tunDevice: "XEHN-test", proxyMode: modeCustom, connMode: "subscription",
+		dnsLeak: true, dns: "8.8.8.8, 1.1.1.1",
+	}
+	if !egressCarriesUDP(o) {
+		t.Fatal("a subscription carrier without Psiphon must stay UDP-capable")
+	}
+	var b strings.Builder
+	writeDNSAndTun(&b, o, dnsEgressGroup(o))
+	if out := b.String(); !strings.Contains(out, "  nameserver:\n    - 8.8.8.8\n") {
+		t.Errorf("subscription lost its plaintext resolvers:\n%s", out)
 	}
 }
 
@@ -264,5 +321,70 @@ func TestProxyServerResolverNeverForeign(t *testing.T) {
 		if !strings.Contains(block, "223.5.5.5") {
 			t.Errorf("%s: proxy-server-nameserver has no mainland resolver:/n%s", c.name, block)
 		}
+	}
+}
+
+// TestSubscriptionBypassKeepsMainlandResolver pins the defect that made
+// subscription+bypass resolve every mainland name through the exit.
+//
+// renderSubscriptionConfig assigns opts.dns a foreign-only default so a CDN
+// front domain is not answered by a domestic resolver's dead Fastly edge. That
+// assignment also made domesticDNSList() treat the list as a user choice, so it
+// stopped returning the built-in mainland pair, haveCN went false, and the whole
+// `nameserver-policy: "geosite:cn"` line vanished. Mainland names then went to
+// the exit-pinned DoH while GEOIP,CN,DIRECT still decided the route — the
+// "分流正常 but 大陆站点连通 6%" report from 1.1.51.
+func TestSubscriptionBypassKeepsMainlandResolver(t *testing.T) {
+	geoHome(t)
+	opts := options{
+		mixedPort: 7890, apiPort: 9090, mtu: 1280, tunMode: true,
+		tunDevice: "XEHN", connMode: "subscription", proxyMode: modeBypass,
+		dnsLeak: true,
+		customProxies: []ProxySpec{{
+			Name: "HK-vless", Type: "vless",
+			Fields: map[string]any{"server": "a.example", "port": 443},
+		}},
+		activeProxy: "HK-vless",
+	}
+	out, err := renderSubscriptionConfig(opts)
+	if err != nil {
+		t.Fatalf("renderSubscriptionConfig: %v", err)
+	}
+	cfg := string(out)
+
+	if !strings.Contains(cfg, `"geosite:cn": 223.5.5.5`) {
+		t.Fatalf("mainland names have no domestic resolver, so they resolve through the exit:\n%s", cfg)
+	}
+	if !strings.Contains(cfg, `"geosite:geolocation-!cn": "https://8.8.8.8/dns-query#SUB-EXIT"`) {
+		t.Fatalf("foreign names are not pinned to the exit:\n%s", cfg)
+	}
+	// The foreign default must still be the default resolver: a domestic entry
+	// there would answer CDN front domains with an edge that fails TLS.
+	if !strings.Contains(cfg, "  nameserver:\n    - https://8.8.8.8/dns-query#SUB-EXIT") {
+		t.Fatalf("the default resolver is not the pinned DoH:\n%s", cfg)
+	}
+}
+
+// TestSubscriptionUserDNSIsStillHonoured is the guard on the fix above: when the
+// user really did configure a resolver list, the split must not invent a
+// mainland entry behind their back.
+func TestSubscriptionUserDNSIsStillHonoured(t *testing.T) {
+	geoHome(t)
+	opts := options{
+		mixedPort: 7890, apiPort: 9090, mtu: 1280, tunMode: true,
+		tunDevice: "XEHN", connMode: "subscription", proxyMode: modeBypass,
+		dnsLeak: true, dns: "9.9.9.9",
+		customProxies: []ProxySpec{{
+			Name: "HK-vless", Type: "vless",
+			Fields: map[string]any{"server": "a.example", "port": 443},
+		}},
+		activeProxy: "HK-vless",
+	}
+	out, err := renderSubscriptionConfig(opts)
+	if err != nil {
+		t.Fatalf("renderSubscriptionConfig: %v", err)
+	}
+	if cfg := string(out); strings.Contains(cfg, `"geosite:cn": 223.5.5.5`) {
+		t.Fatalf("an explicit user resolver list gained a mainland entry it never had:\n%s", cfg)
 	}
 }

@@ -257,6 +257,37 @@ curl --proxy http://127.0.0.1:7890 https://www.cloudflare.com/cdn-cgi/trace
 输出里 `ip=` 是你的出口、`warp=on/off` 是 WARP 状态。
 如果整段结果里**没有任何本地 ISP 的痕迹**，就是假泄露。
 
+### 2.6 订阅模式的 DNS 分层必须自己兜底
+
+订阅模式有两个独立渲染器（`subconfig.go`），它为了让 CDN front 域名不被国内解析器答成坏边缘，
+会把 `opts.dns` 填成境外列表。**这一步会连带毁掉分流**：
+
+`domesticDNSList()` 用「`o.dns` 是否为空」判断「用户有没有自己配解析器」。
+一旦被填成境外列表，它就认为用户显式选了境外 DNS，不再兜底返回国内解析器
+→ `haveCN=false` → `nameserver-policy: "geosite:cn"` **整条不渲染**。
+
+后果很隐蔽：`GEOIP,CN,DIRECT` 仍然让大陆域名直连，但解析是境外做的 ——
+用「境外解析器给的地址」直连，于是 ipkkm 显示「分流正常」而大陆站点只通 6%。
+
+**修法**：用 `dnsForeignDefault` 字段记住「这是模式默认值，不是用户选择」，
+`domesticDNSList` 把「空」和「等于默认值」同等对待。
+
+> 🚨 **排查这类问题时，日志和配置必须对照看。** 这次日志打印 `dns=split(cn=223.5.5.5 ...)`
+> 而实际渲染的 config.yaml 里没有 `geosite:cn` —— 日志用的是原始 opts，渲染用的是改过的副本。
+> 只看日志会得出「配置是对的」的错误结论。**永远打开 `core/config.yaml` 确认。**
+
+### 2.7 出口是 TCP-only 时，DNS 不能是明文 UDP
+
+mihomo 的规则匹配器遇到 `UDP` 且目标代理 `SupportUDP()==false` 时会 `continue` 到下一条规则，
+**不是**下一条候选。所以一条指向 TCP-only 出口的 `IP-CIDR,...,SUB-EXIT` 规则，
+对 UDP 查询等于不存在，最终落到 `MATCH` 的 DIRECT —— 明文查询从家宽发出，出口 IP 被藏起来。
+
+日志特征：同一条 `IP-CIDR,8.8.8.8/32` 规则下，TCP 显示 `using SUB-EXIT`，
+UDP 显示 `doesn't match any rule using DIRECT`。
+
+**判定出口是否带 UDP**（`egressCarriesUDP`）：**先看出口类型，再看载体**。
+Psiphon 是本地 socks5 且渲染时没有 `udp: true`，所以即使载体是订阅节点，出口也不带 UDP。
+
 ---
 
 ## 3. 订阅解析

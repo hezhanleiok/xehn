@@ -36,6 +36,12 @@ type options struct {
 	sweepPorts     string
 	pingTarget     string
 	dns            string
+	// dnsForeignDefault records that dns was filled in by a mode's own default
+	// rather than by the user. Subscription mode needs a foreign-only list (a
+	// domestic resolver answers a CDN front domain with an edge that fails TLS),
+	// but the mainland half of the split still has to exist, and domesticDNSList
+	// only supplies it when the list is a default rather than a user choice.
+	dnsForeignDefault string
 	proxy          string
 	relay          string
 	freshAccount   bool

@@ -62,3 +62,34 @@ func TestColdProbeBudgetStillFailsADeadEndpoint(t *testing.T) {
 		t.Fatalf("degenerate window: sourceTimeout=%v budget=%v", srcTO, budget)
 	}
 }
+
+// TestProbeBudgetReachesTheSourcesItAdvertises pins the arithmetic that made a
+// Psiphon exit look dead on every check.
+//
+// dataPlaneSources lists four URLs, and the comment above it explains that a
+// single refusal proves nothing — the sources exist precisely so that a filtered
+// egress can answer on one of the later ones. With probeBudget at 9s and
+// probeTimeout at 5s, a probe could only ever attempt two: the first burned its
+// full 5s, the second got the remaining 4s, and the budget was spent before
+// cloudflare trace or amazonaws were reached. Measured on 1.1.51 against a
+// Psiphon exit: `数据面探测失败 (3/3): Get "https://api64.ipify.org": context
+// deadline exceeded` three times, then an unnecessary Psiphon restart.
+func TestProbeBudgetReachesTheSourcesItAdvertises(t *testing.T) {
+	// Two sources are the floor: one primary plus one second opinion, which is
+	// what the budget was originally sized for and what must never regress.
+	if n := int(probeBudget / probeTimeout); n < 2 {
+		t.Fatalf("probeBudget %v only covers %d source(s) at %v each; a single refusal must not decide the verdict",
+			probeBudget, n, probeTimeout)
+	}
+	// Three is what the shipped source list needs to honour its own comment.
+	if probeBudget < 3*probeTimeout {
+		t.Fatalf("probeBudget %v cannot reach three sources at %v each, so the last two are unreachable code",
+			probeBudget, probeTimeout)
+	}
+	// And it must stay bounded: the guard polls every healthInterval, so a probe
+	// that outlives its interval silently turns three checks into one.
+	if probeBudget > 3*healthInterval {
+		t.Fatalf("probeBudget %v is longer than three poll intervals (%v); a dead endpoint would be noticed too late",
+			probeBudget, 3*healthInterval)
+	}
+}

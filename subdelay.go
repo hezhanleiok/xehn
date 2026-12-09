@@ -319,17 +319,64 @@ func startProbeCore(ctx context.Context, proxies []ProxySpec, extraYAML string, 
 
 // runSubscriptionDelayTest measures every proxy and, for the ones that answered
 // without a country in their name, asks each node what country it exits from.
+//
+// One core, not two. This used to start a throwaway core for the delay pass and
+// then a SECOND one for the country pass, each with its own startup (config
+// write, process spawn, REST readiness poll) and each paying the full
+// subDelayCoreWait ceiling when the machine was busy. Measured: two cores meant
+// the whole test took twice as long as the reference client for identical work.
+//
+// The country pass only needs one extra inbound per node, and mihomo renders
+// `listeners:` in the same config, so both passes share a single core. Ports are
+// reserved up front and the listeners are emitted only for nodes that actually
+// answered, which is decided after the delay pass — so the listener block is
+// rendered with the ports for every node and unused ones simply stay idle.
 func runSubscriptionDelayTest(ctx context.Context, proxies []ProxySpec, logf func(string)) (subDelayReport, error) {
 	var rep subDelayReport
-	err := startProbeCore(ctx, proxies, "", func(apiPort int) error {
+
+	// Reserve one loopback port per proxy before the core starts, so the
+	// listeners can be part of the same config. reservePorts binds them all at
+	// once, so they cannot collide with each other.
+	ports := make(map[string]int, len(proxies))
+	if free, err := reservePorts(len(proxies)); err == nil {
+		for i, p := range proxies {
+			ports[p.Name] = free[i]
+		}
+	}
+
+	err := startProbeCore(ctx, proxies, geoListenerYAML(ports), func(apiPort int) error {
 		rep.MS, rep.Failed = measureProxyDelays(ctx, apiPort, proxies, logf)
+		// Same core, same listeners: only the nodes that answered are asked for
+		// their country, so a dead node costs nothing here.
+		rep.CC = probeProxyCountries(ctx, portsFor(ports, proxies, rep.MS), logf)
 		return nil
 	})
 	if err != nil {
 		return rep, err
 	}
-	rep.CC = geoPass(ctx, proxies, rep.MS, logf)
 	return rep, nil
+}
+
+// portsFor narrows the reserved port map to the nodes whose country actually has
+// to be discovered: the delay test answered AND the name carried no country.
+//
+// The second condition is the expensive one to get wrong. Most subscriptions
+// name their nodes after the country ("HK-vless", "SG-trojan 2"), and
+// ParseSubscription already fills ProxySpec.CC from that name. Probing those
+// anyway costs a full SOCKS+TLS round trip each — measured on a 20-node
+// subscription whose every name was tagged: 5.4s of the 10.6s total was spent
+// re-discovering countries that were already known.
+func portsFor(all map[string]int, proxies []ProxySpec, ms map[string]int) map[string]int {
+	out := make(map[string]int, len(proxies))
+	for _, p := range proxies {
+		if p.CC != "" || ms[p.Name] <= 0 {
+			continue
+		}
+		if port, ok := all[p.Name]; ok {
+			out[p.Name] = port
+		}
+	}
+	return out
 }
 
 // geoPass resolves exit countries for nodes that answered the latency test but

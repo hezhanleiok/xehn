@@ -23,6 +23,11 @@
 | 你看到的 | 大概率是 | 版本 |
 |---|---|---|
 | 网络连接里堆了一堆「本地连接 N」 | wintun 适配器不回收 | **1.1.51** |
+| 分流「正常」但大陆站点几乎不通 | 订阅模式丢了 `geosite:cn` 策略 | **1.1.52** |
+| 订阅+Psiphon 时 DNS 泄漏 | 出口 TCP-only 但 DNS 仍是明文 UDP | **1.1.52** |
+| 延迟测试慢（十几秒） | 一次测试起两个核心 + 重复探测已知国家 | **1.1.52** |
+| 启动时窗口闪烁 | 先 Show 再改尺寸/移位/去标题栏 | **1.1.52** |
+| Psiphon 连一会儿就断 | 探测预算只够试 2 个源 | **1.1.52** |
 | 关闭软件后整机没网 | 代理/DNS/网卡没还原 | 1.1.48、1.1.45 |
 | DNS 泄漏（解析走了家宽） | 默认解析器/nameserver-policy | 1.1.46、1.1.41、1.1.42 |
 | MASQUE H3 连接很慢 | 冷启动探测超时太短 | 1.1.47 |
@@ -274,6 +279,90 @@ AWG/WG 握手，单次短超时直接判失败）；且没有按实测速度排�
 
 无独立发布说明。1.1.50 是当前用户手上最新的包（`2026-12-09 16:39` 构建），
 **不含** wintun 的根治修复。
+
+---
+
+### 1.1.52 — 分流、DNS 泄漏、延迟测试速度、启动闪烁
+
+四个用户报告，四个独立的根因。
+
+#### ① 订阅 + 绕过大陆：`geosite:cn` 策略整条消失
+
+**渲染出的 config.yaml 是直接证据**：只有 `"geosite:geolocation-!cn"` 一条策略，
+`"geosite:cn"` 不存在，而日志却打印 `dns=split(cn=223.5.5.5 ...)`。
+
+根因在 `renderSubscriptionConfig`：
+
+```go
+if opts.dns == "" { opts.dns = "8.8.8.8, 1.1.1.1" }   // 为了 CDN front 不被国内解析器答成坏边缘
+```
+
+而 `domesticDNSList` 用「`o.dns` 是否为空」判断「用户有没有自己配」。这一填，它就认为用户选了境外 DNS，
+不再兜底 → `haveCN=false` → `nameserver-policy: "geosite:cn"` 整条不渲染。
+
+**后果**：境内域名走境外 DoH 解析，`GEOIP,CN,DIRECT` 仍让它直连 —— 每个大陆站点都在用境外解析器给的地址直连。
+ipkkm 因此显示「分流正常」但大陆站点 6%。
+
+**修复**：`dnsForeignDefault` 记住「这是模式默认值」，`domesticDNSList` 把「空」和「等于默认值」同等对待。
+
+> ⚠️ **日志与实际渲染必须同源**。这次日志说 cn=223.5.5.5、配置里却没有，排查时差点被日志骗过去。
+> 现在渲染和日志用同一判据。
+
+#### ② 订阅 + Psiphon：DNS 明文泄漏
+
+`egressCarriesUDP` 先判断了 `connMode == "subscription"` 就返回 true，**没看 psiphonMode**。
+订阅的载体是用户节点，但出口是 Psiphon 的 socks5（TCP-only）。于是 DNS 保持明文 8.8.8.8，
+mihomo 的匹配器遇到 UDP + 不支持 UDP 的代理会 `continue` 到末尾落 DIRECT。
+
+日志证据：同一 `IP-CIDR,8.8.8.8/32` 规则下，TCP 走 `SUB-EXIT`，UDP 却 `doesn't match any rule using DIRECT`。
+
+**修复**：先看出口类型再看待载体 —— `if o.psiphonMode { return false }`。
+
+#### ③ 延迟测试慢 3 倍：一次测试起了两个核心
+
+实测**单次核心启动要 32 秒**（复制 61 MB 核心 + 13 MB geo 并强制刷盘）。而一次延迟测试起两个：
+一个测延迟，一个测国家。
+
+**修复**：合并成一个核心（端口预留 + `listeners:` 一起渲染）。
+
+顺带发现纯浪费：节点名已带国家（`HK-vless`），`ProxySpec.CC` 早就填好了，但国家探测只按
+「测速是否有结果」过滤，把 20 个已知国家的节点全探了一遍（5.4 秒）。
+
+| 阶段 | 耗时 |
+|---|---|
+| 修复前（两个核心） | 16.4s |
+| 合并核心 | 10.6s |
+| 合并 + 跳过已知国家 | **5.2s** |
+
+> 📌 **延迟数值本身不是 bug**。实测 FlClash 同一订阅显示 781–7706ms，我们 ~620ms（更低）。
+> 已用 A/B 排除：预解析 hosts（排除 DNS）、IP 直连、HTTP vs HTTPS URL —— 延迟都没变化。
+> 关闭 `unified-delay` 反而涨到 2000–4700ms，说明该优化已生效。慢是 CDN front + ws + tls 的 4 RTT 特性。
+
+#### ④ 启动闪烁：窗口先显示再调整
+
+```go
+mw.Show()                      // ← 用户已经看见了
+u.stripCaptionBar()            // 标题栏消失
+u.fitDesignWindow()            // 尺寸跳一下
+u.constrainWindowToWorkArea()  // 位置跳一下
+```
+
+**修复**：几何在 Show 前摆好，`Show()` 成为唯一可见时刻。`stripCaptionBar` 必须留在 Show 后
+（walk 在显示时才应用窗口样式）。
+
+#### ⑤ 探测预算算不过来（影响 Psiphon 断线）
+
+预算 9s、单源 5s、4 个源 → 只能试 2 个。第 3、4 个（cloudflare trace、amazonaws）从没被试到，
+而它们恰恰是能救回被过滤出口的。日志里三次失败全指向第 2 个源 `api64.ipify.org`，然后无谓重启 Psiphon。
+
+**修复**：`probeBudget = 3*probeTimeout + 1s = 16s`，至少试满 3 个源。
+
+#### 交付物
+
+| 文件 | SHA256 |
+|---|---|
+| `XEHN.1.1.52.zip` | `F0FEE575…F4DA2A` |
+| `xehn.exe` | `05D0B778…1FBA23B` |
 
 ---
 
