@@ -201,6 +201,34 @@ func TestVPNGateCloudPoolIsServable(t *testing.T) {
 	t.Logf("cloud pool: %d relays, %d countries, %v", len(nodes), len(countries), took.Round(time.Millisecond))
 }
 
+// TestUnionVPNGateNodesKeepsDisjointVantagePoints reproduces the measurement
+// that justified the second-pass fetch: on 2026-12-10 a mainland fetch returned
+// 99 relays and a US runner fetch returned 96, with only 10 in common. VPN Gate
+// hands out a different subset per source address, so the union of two vantage
+// points is nearly double either one — and no single fetch can ever see it.
+func TestUnionVPNGateNodesKeepsDisjointVantagePoints(t *testing.T) {
+	var mine, theirs []vpnGateNode
+	for i := 0; i < 99; i++ {
+		mine = append(mine, vpnGateNode{IP: fmt.Sprintf("10.10.0.%d", i), Port: 443, Proto: "tcp"})
+	}
+	// 10 shared, then 86 only the other vantage point sees.
+	for i := 0; i < 10; i++ {
+		theirs = append(theirs, vpnGateNode{IP: fmt.Sprintf("10.10.0.%d", i), Port: 443, Proto: "tcp"})
+	}
+	for i := 0; i < 86; i++ {
+		theirs = append(theirs, vpnGateNode{IP: fmt.Sprintf("10.20.0.%d", i), Port: 443, Proto: "tcp"})
+	}
+
+	got := unionVPNGateNodes(mine, theirs)
+	if len(got) != 185 {
+		t.Fatalf("union = %d, want 185 (99 + 96 - 10 shared)", len(got))
+	}
+	// Under the cap, so the second pass must not silently drop what it added.
+	if capped := capVPNGatePool(got); len(capped) != 185 {
+		t.Fatalf("cap dropped relays: %d of 185 kept (cap %d)", len(capped), vpnGateMaxNodes)
+	}
+}
+
 // TestParseVPNGatePoolAcceptsThePublishedShape guards the schema contract with
 // tools/vpnpool: the aggregator writes these exact field names, and a rename on
 // either side must fail here rather than silently producing an empty pool.

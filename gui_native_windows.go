@@ -1525,19 +1525,31 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 			// says right now.
 			fresh = capVPNGatePool(fresh)
 			saveVPNGateCache(fresh)
-		}
-		u.sync(func() {
-			u.m.vpnPoolBusy = false
-			switch {
-			case len(fresh) > 0:
+			// Paint before the second pass. The cheap sources already answered;
+			// holding the list back for a tunnel handshake would reintroduce
+			// exactly the delay this refresh exists to remove.
+			u.sync(func() {
 				u.m.vpnNodes = fresh
 				u.m.vpnCountries = vpnGateCountries(fresh)
 				// A refresh is a pure list fetch: rows stay 未检测 until the
 				// user presses 延迟测试. No TCP probe runs here.
 				u.m.vpnMeasured = false
-				u.m.vpnPoolNote = ""
+				u.m.vpnPoolNote = tr("正在从其他出口补充节点…")
 				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
 					len(fresh), len(u.m.vpnCountries), tr(route)), false)
+				u.invalidate()
+			})
+			fresh = u.supplementVPNGatePool(fresh)
+		}
+		u.sync(func() {
+			u.m.vpnPoolBusy = false
+			u.m.vpnPoolNote = ""
+			switch {
+			case len(fresh) > 0:
+				// Already painted; the supplement may have replaced the slice.
+				u.m.vpnNodes = fresh
+				u.m.vpnCountries = vpnGateCountries(fresh)
+				u.m.vpnMeasured = false
 			case len(u.m.vpnNodes) == 0:
 				if err != nil {
 					u.m.vpnPoolNote = trf("节点列表获取失败：%s（点击重试）", vpnShortErr(err))
@@ -1557,6 +1569,96 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 			u.invalidate()
 		})
 	}()
+}
+
+// supplementVPNGatePool unions in the relays visible from a second egress and
+// returns the list to show.
+//
+// Why this is worth a tunnel: measured 2026-12-10, a mainland fetch and a
+// GitHub runner fetch taken three minutes apart had only 10 of ~99 relays in
+// common — union 185, with HR/MX/PE only visible from the runner and AR/ES/PH/
+// UA/VN only from the mainland. VPN Gate hands out a different subset per
+// source address, so a single vantage point can only ever see part of the pool.
+// The client's own second vantage point is the tunnel it already knows how to
+// build: the same API through the WARP underlay (or an imported subscription
+// node) returns relays the direct fetch was never shown.
+//
+// This is a same-refresh union, not accumulation: both lists describe what the
+// API says now, and the result is saved as one snapshot with one timestamp.
+//
+// Failure is silent by design. The cheap sources already painted a usable list;
+// a dead tunnel must not turn a successful refresh into an error.
+func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
+	extra, label, err := u.fetchVPNGatePoolFromOtherEgress()
+	if err != nil {
+		u.sync(func() {
+			u.addLog(trf("%s 视角补充失败：%s（沿用当前列表）", tr("其他出口"), vpnShortErr(err)), false)
+			u.invalidate()
+		})
+		return base
+	}
+	if len(extra) == 0 {
+		return base
+	}
+	merged := capVPNGatePool(unionVPNGateNodes(base, extra))
+	// Count by key, not by length: capVPNGatePool may drop relays when the union
+	// hits vpnGateMaxNodes, so a length comparison would report "no new nodes"
+	// for a pass that actually replaced the pool.
+	had := make(map[string]bool, len(base))
+	for _, n := range base {
+		had[n.dedupeKey()] = true
+	}
+	added := 0
+	for _, n := range merged {
+		if !had[n.dedupeKey()] {
+			added++
+		}
+	}
+	if added == 0 {
+		u.sync(func() {
+			u.addLog(trf("%s 视角没有新增节点（看到 %d 个）", tr(label), len(extra)), false)
+			u.invalidate()
+		})
+		return base
+	}
+	saveVPNGateCache(merged)
+	u.sync(func() {
+		u.m.vpnNodes = merged
+		u.m.vpnCountries = vpnGateCountries(merged)
+		u.m.vpnMeasured = false
+		u.addLog(trf("%s 视角补充 %d 个节点，合计 %d 个",
+			tr(label), added, len(merged)), false)
+		u.invalidate()
+	})
+	return merged
+}
+
+// fetchVPNGatePoolFromOtherEgress fetches the same list through an egress other
+// than the host's own address. Subscription mode uses its imported node;
+// everything else uses a throwaway WARP tunnel on the protocol the user
+// actually connects with.
+func (u *natUI) fetchVPNGatePoolFromOtherEgress() ([]vpnGateNode, string, error) {
+	if u.m.set.ConnMode == "subscription" {
+		var lastErr error
+		for _, front := range subscriptionFronts(u.m.set) {
+			nodes, err := fetchVPNGateViaSubscription(u.ctx, u.m.set.CustomProxies, front)
+			if err == nil && len(nodes) > 0 {
+				return nodes, "订阅节点", nil
+			}
+			lastErr = err
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("没有可用的订阅节点")
+		}
+		return nil, "", lastErr
+	}
+	// allowScan=false: this runs after the list is already on screen, so it may
+	// use a cached endpoint but must never start a scan.
+	nodes, err := u.fetchVPNGatePoolViaWARP(false)
+	if err != nil {
+		return nil, "", err
+	}
+	return nodes, "WARP 隧道", nil
 }
 
 // loadVPNGateCacheOnly fills the picker from the on-disk cache. No network
@@ -1653,7 +1755,7 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 		u.addLog(tr("直连不可用，正在经 WARP 获取节点…"), false)
 		u.invalidate()
 	})
-	nodes, werr := u.fetchVPNGatePoolViaWARP()
+	nodes, werr := u.fetchVPNGatePoolViaWARP(true)
 	if werr != nil {
 		return nil, "", fmt.Errorf("%s；WARP: %s", routeErrs, vpnShortErr(werr))
 	}
@@ -1677,7 +1779,12 @@ func (u *natUI) classifyVPNGatePool(nodes []vpnGateNode, proxyClient *http.Clien
 // actually connects with and fetches through it. The endpoint preference is the
 // user's selected endpoint first, then the last endpoint that ever worked, then
 // the cached scan — a half-dead selection costs one handshake, not the fetch.
-func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
+//
+// allowScan=false is for the supplementary second pass: a refresh must never
+// start a one-to-two-minute endpoint scan for a list the user did not ask to
+// wait for. Without a cached scan the pass simply reports "no endpoint" and the
+// refresh keeps the list it already has.
+func (u *natUI) fetchVPNGatePoolViaWARP(allowScan bool) ([]vpnGateNode, error) {
 	underlay := u.m.proto
 	if protoChained(underlay) {
 		underlay = protoAWG
@@ -1716,6 +1823,12 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 				prefer = ""
 			}
 		}
+		if !allowScan {
+			if quickErr != nil {
+				return nil, quickErr
+			}
+			return nil, fmt.Errorf("没有可用的 WARP 端点")
+		}
 		u.sync(func() {
 			u.m.vpnPoolNote = tr("正在扫描 WARP 端点（约 1-2 分钟）…")
 			u.addLog(tr("正在扫描 WARP 端点（约 1-2 分钟）…"), false)
@@ -1743,7 +1856,7 @@ func (u *natUI) fetchVPNGatePoolViaWARP() ([]vpnGateNode, error) {
 	// still "starts", so the cache keeps claiming the endpoint is working.
 	// One forced rescan and one retry — this is what makes WARP mode able to
 	// fetch the list again instead of reporting failure forever.
-	if len(results) > 0 {
+	if allowScan && len(results) > 0 {
 		u.sync(func() {
 			u.m.vpnPoolNote = tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…")
 			u.addLog(tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…"), false)
