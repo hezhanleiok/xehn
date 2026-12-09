@@ -34,11 +34,14 @@ func twoRelayEgress(t *testing.T) (*subout.EgressSpec, *nativeEgressCandidates) 
 	if alt.RemoteHost == primary.RemoteHost {
 		t.Fatal("备选没有被替换成另一个服务器，样例有问题")
 	}
-	spec, err := nativeOpenVPNEgressWithAlts(primary, []warp.OpenVPNConfig{alt}, false, 0)
+	// frontMTU=0 → 按 1280 算 → UDP 候选各带一份 MTU=1280 孪生备选，
+	// expandedIDs = [relay-a, relay-a, relay-b, relay-b]。
+	spec, expandedIDs, err := nativeOpenVPNEgressWithAlts(
+		[]warp.OpenVPNConfig{primary, alt}, []string{"relay-a", "relay-b"}, false, 0)
 	if err != nil {
 		t.Fatalf("渲染出口+备选失败: %v", err)
 	}
-	return spec, &nativeEgressCandidates{Spec: spec, NodeIDs: []string{"relay-a", "relay-b"}}
+	return spec, &nativeEgressCandidates{Spec: spec, NodeIDs: expandedIDs}
 }
 
 // TestEgressAltsAreRenderedAndSelectable 断言备选真的进了配置、并且能被出口组选中。
