@@ -215,37 +215,69 @@ func nativeOpenVPNEgress(cfg warp.OpenVPNConfig, direct bool, frontMTU int) (*su
 	return &subout.EgressSpec{Proxy: proxy, Direct: direct}, nil
 }
 
-// nativeOpenVPNEgressWithAlts 额外渲染若干个备选中继。
+// nativeOpenVPNIPv6MinMTU 是「服务器下发了 IPv6 地址时」协议栈能建起来的
+// 最小 MTU：mipstack 对带 IPv6 的本地地址硬性要求 MTU ≥ 1280，否则建栈
+// 直接报错（mipstack: IPv6 requires an MTU of at least 1280）。
 //
-// alts 里的每一份都是完整可用的 openvpn 出站定义（各自的 server/port/证书），
+// 而前置 1280 的常态下，防分片算法给 UDP 出口的 MTU 是 1192 —— 于是一切
+// 下发 IPv6 前缀的 UDP 节点（Riseup 补充节点、开了 v6 的 VPN Gate 节点）
+// 握手全过、转发永远起不来、延迟探测全灭（2026-12-10 真机日志实锤）。
+// 本端是纯 IPv4 设计（系统 tun 都不抓 ::/0），那份 v6 地址毫无用处，
+// 却能把整个节点废掉。
+const nativeOpenVPNIPv6MinMTU = 1280
+
+// nativeOpenVPNEgressWithAlts 把候选节点渲染成「首选 + 备选」出口定义。
+//
+// cfgs 与 nodeIDs 一一对应（顺序即尝试顺序）；返回的 expandedIDs 与渲染
+// 出的代理列表一一对应，长度可以比入参长，见下面的孪生备选。
+//
+// **孪生备选（2026-12-10）**：每个 UDP 候选在常规 MTU（防分片，前置
+// 1280 时为 1192）之后紧跟一份同节点的 MTU=1280 版本。节点不下发 IPv6
+// 时第一份就通，孪生永远轮不到；下发了 IPv6 时第一份必死（见
+// nativeOpenVPNIPv6MinMTU 的注释），候选循环接着试孪生 —— 代价只是
+// 外层包要分片，换一个本来 100% 不可用的节点变得可用。TCP 候选是
+// 字节流、没有这个问题，不渲染孪生。
+//
+// 每一份都是完整可用的 openvpn 出站定义（各自的 server/port/证书），
 // subout 会把它们命名成 `openvpn-exit~1`… 一起写进配置，并只让**首选**成为
 // 出口组的当前成员。切换靠 `PUT /proxies/订阅出口`，不重建配置 ——
 // 为什么必须这样做，见 subout/config.go 里 egressAltSuffix 的注释
 // （重载不会关闭旧实例，会泄漏一条永远在跑的旧隧道）。
 func nativeOpenVPNEgressWithAlts(
-	primary warp.OpenVPNConfig, alts []warp.OpenVPNConfig, direct bool, frontMTU int,
-) (*subout.EgressSpec, error) {
-	spec, err := nativeOpenVPNEgress(primary, direct, frontMTU)
-	if err != nil {
-		return nil, err
-	}
-	if len(alts) == 0 {
-		return spec, nil
+	cfgs []warp.OpenVPNConfig, nodeIDs []string, direct bool, frontMTU int,
+) (*subout.EgressSpec, []string, error) {
+	if len(cfgs) == 0 || len(cfgs) != len(nodeIDs) {
+		return nil, nil, fmt.Errorf("候选节点与 ID 数量不一致（%d vs %d）", len(cfgs), len(nodeIDs))
 	}
 	capMTU := nativeOpenVPNMTUFor(frontMTU)
-	list := spec.EgressAlts()
-	for _, cfg := range alts {
-		p, perr := nativeOpenVPNProxy(cfg, capMTU)
-		if perr != nil {
+	proxies := make([]map[string]any, 0, len(cfgs)*2)
+	expandedIDs := make([]string, 0, len(cfgs)*2)
+	for i, cfg := range cfgs {
+		p, err := nativeOpenVPNProxy(cfg, capMTU)
+		if err != nil {
+			if i == 0 {
+				return nil, nil, err
+			}
 			// 单个备选不可用不该让整次连接失败：首选已经能用，备选只是退路。
 			continue
 		}
-		list = append(list, p)
+		proxies = append(proxies, p)
+		expandedIDs = append(expandedIDs, nodeIDs[i])
+		if normalizeOVPNProto(cfg.Proto) == "udp" && capMTU > 0 && capMTU < nativeOpenVPNIPv6MinMTU {
+			if twin, terr := nativeOpenVPNProxy(cfg, nativeOpenVPNIPv6MinMTU); terr == nil {
+				proxies = append(proxies, twin)
+				expandedIDs = append(expandedIDs, nodeIDs[i])
+			}
+		}
 	}
-	if len(list) > 0 {
-		spec.Proxy["__alts"] = list
+	if len(proxies) == 0 {
+		return nil, nil, fmt.Errorf("候选节点没有一份能渲染成原生出口")
 	}
-	return spec, nil
+	spec := &subout.EgressSpec{Proxy: proxies[0], Direct: direct}
+	if len(proxies) > 1 {
+		spec.Proxy["__alts"] = proxies[1:]
+	}
+	return spec, expandedIDs, nil
 }
 
 // withSubIPStack 只为「订阅模式 + OpenVPN 原生出站」启用 mihomo mips + BBR 协议栈，

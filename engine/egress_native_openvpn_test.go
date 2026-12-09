@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -173,7 +174,8 @@ func TestWithSubIPStackAppliesMIPSAndBBRWithoutTouchingWARP(t *testing.T) {
 	primary := testVPNGateConfig()
 	alt := testVPNGateConfig()
 	alt.RemoteHost = "160.16.99.2"
-	spec, err := nativeOpenVPNEgressWithAlts(primary, []warp.OpenVPNConfig{alt}, false, 1280)
+	spec, _, err := nativeOpenVPNEgressWithAlts(
+		[]warp.OpenVPNConfig{primary, alt}, []string{"relay-a", "relay-b"}, false, 1280)
 	if err != nil {
 		t.Fatalf("nativeOpenVPNEgressWithAlts: %v", err)
 	}
@@ -193,8 +195,11 @@ func TestWithSubIPStackAppliesMIPSAndBBRWithoutTouchingWARP(t *testing.T) {
 	}
 	checkStack("primary", spec.Proxy)
 	alts, _ := spec.Proxy["__alts"].([]map[string]any)
-	if len(alts) != 1 {
-		t.Fatalf("备选数 = %d，want 1", len(alts))
+	// 两个 UDP 候选各带一份 MTU=1280 孪生备选：备选 = 首选孪生 + 备选 + 备选孪生。
+	if len(alts) != 3 {
+		t.Fatalf("备选数 = %d，want 3（含孪生）", len(alts))
 	}
-	checkStack("alt[0]", alts[0])
+	for i, alt := range alts {
+		checkStack(fmt.Sprintf("alt[%d]", i), alt)
+	}
 }

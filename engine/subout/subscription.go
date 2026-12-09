@@ -477,10 +477,19 @@ func sanitizeProxies(list []map[string]any, kind string) ([]map[string]any, stri
 		if strings.TrimSpace(name) == "" {
 			name = server
 		}
-		if n := seen[name]; n > 0 {
-			name = fmt.Sprintf("%s #%d", name, n+1)
+		// 去重必须改到全局唯一：mihomo 里同名出站只剩一个。旧写法改名后
+		// 递增的是新名字的计数、原名永远停在 1，于是第 3 个起的同名节点
+		// 全改成 "X #2" 互相覆盖（2026-12-10 审查发现）。
+		if seen[name] > 0 {
+			base := name
+			for n := 2; ; n++ {
+				name = fmt.Sprintf("%s #%d", base, n)
+				if seen[name] == 0 {
+					break
+				}
+			}
 		}
-		seen[name]++
+		seen[name] = 1
 		p["name"] = name
 		// 传输参数折叠：必须在 patchTLSHost 之前（它只认已存在的 ws-opts）。
 		normalizeTransport(p)

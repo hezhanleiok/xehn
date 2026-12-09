@@ -126,11 +126,11 @@ func (b *warpBackend) buildNativeOpenVPNEgress(
 		return nil, lastErr
 	}
 	reportOpenVPNMTU(frontMTU, capMTU, cfgs[0].Proto, report)
-	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false, frontMTU)
+	spec, expandedIDs, err := nativeOpenVPNEgressWithAlts(cfgs, nodeIDs, false, frontMTU)
 	if err != nil {
 		return nil, err
 	}
-	return &nativeEgressCandidates{Spec: spec, NodeIDs: nodeIDs}, nil
+	return &nativeEgressCandidates{Spec: spec, NodeIDs: expandedIDs}, nil
 }
 
 // reportOpenVPNMTU 把 MTU 的账打进日志 —— 排查「连上了但只有几百 KB/s」时，

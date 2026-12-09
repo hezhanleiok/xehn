@@ -4351,14 +4351,20 @@ func (b *warpBackend) Connect(ctx context.Context, req Request, report func(stri
 		streak := b.accountFailStreak
 		b.mu.Unlock()
 		if streak >= 2 {
+			// 重置必须连内存副本一起清：LoadOrRegisterAccount 的优先级是
+			// 「外部喂入的 JSON → 缓存文件 → 现注册」，只删文件的话下次连接
+			// 仍会把 b.accountJSON 里那份（可能已被注销的）账号原样喂回去，
+			// 删了等于没删，进程不死就永远连不上（2026-12-10 审查发现）。
+			// 同理不能把重置系在 os.Remove 成功上：文件已不存在时旧写法
+			// 连 streak 都不清，会反复卡在这一支。
 			if p := b.accountPath(); p != "" {
-				if rmErr := os.Remove(p); rmErr == nil {
-					report("连续 2 次连接失败，已重置本地 WARP 账号；下次连接会自动重新注册")
-					b.mu.Lock()
-					b.accountFailStreak = 0
-					b.mu.Unlock()
-				}
+				_ = os.Remove(p)
 			}
+			b.mu.Lock()
+			b.accountFailStreak = 0
+			b.accountJSON = ""
+			b.mu.Unlock()
+			report("连续 2 次连接失败，已重置本地 WARP 账号；下次连接会自动重新注册")
 		}
 	}()
 

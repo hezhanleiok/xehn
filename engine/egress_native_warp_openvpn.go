@@ -108,11 +108,11 @@ func (b *warpBackend) buildWARPOpenVPNEgress(
 		tcpN, udpN))
 
 	reportOpenVPNMTU(frontMTU, capMTU, cfgs[0].Proto, report)
-	spec, err := nativeOpenVPNEgressWithAlts(cfgs[0], cfgs[1:], false, frontMTU)
+	spec, expandedIDs, err := nativeOpenVPNEgressWithAlts(cfgs, nodeIDs, false, frontMTU)
 	if err != nil {
 		return nil, err
 	}
-	return &nativeEgressCandidates{Spec: spec, NodeIDs: nodeIDs}, nil
+	return &nativeEgressCandidates{Spec: spec, NodeIDs: expandedIDs}, nil
 }
 
 // normalizeOVPNProto 归一化 OpenVPN 的传输协议名（复用 warp.NormalizeOpenVPNProto）。
