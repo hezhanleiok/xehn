@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -161,6 +162,43 @@ func TestParseVPNGatePoolRejectsIncompleteRows(t *testing.T) {
 	if _, _, err := parseVPNGatePool([]byte(`not json`)); err == nil {
 		t.Fatal("malformed JSON must be an error")
 	}
+}
+
+// TestVPNGateCloudPoolIsServable is the end-to-end check that the published
+// pool is actually reachable from this network and parses with the real
+// consumer. It is skipped under -short because it needs the network, the same
+// way the geo-data primary-source test is.
+//
+// This is the test that proves the point of the whole cloud route: jsDelivr
+// serves the pool branch with no github.com in the path, so a mainland
+// connection can read it without any tunnel.
+func TestVPNGateCloudPoolIsServable(t *testing.T) {
+	if testing.Short() {
+		t.Skip("network test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	started := time.Now()
+	nodes, err := fetchVPNGateCloudPool(ctx)
+	if err != nil {
+		t.Fatalf("cloud pool unreachable: %v", err)
+	}
+	took := time.Since(started)
+
+	countries := map[string]bool{}
+	for _, n := range nodes {
+		if n.IP == "" || n.Port <= 0 || n.Profile == "" {
+			t.Fatalf("published row is unusable: %+v", n)
+		}
+		countries[n.CountryShort] = true
+	}
+	// A pool below this is evidence the aggregator or the API broke, not that
+	// VPN Gate shrank.
+	if len(nodes) < 20 {
+		t.Fatalf("pool has only %d relays", len(nodes))
+	}
+	t.Logf("cloud pool: %d relays, %d countries, %v", len(nodes), len(countries), took.Round(time.Millisecond))
 }
 
 // TestParseVPNGatePoolAcceptsThePublishedShape guards the schema contract with

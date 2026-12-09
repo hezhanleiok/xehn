@@ -34,7 +34,10 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          # go.mod pins a toolchain version; hardcoding one here drifts and the
+          # build fails with "requires go >= x" instead of doing anything.
+          go-version-file: go.mod
+          cache: false
 
       - name: Build the snapshot
         run: |
