@@ -208,7 +208,12 @@ func defaultSettings() clientSettings {
 		IPFamily:     famV4,
 		TimeoutSec:   2,
 		DNSLeak:      true,
-		ProxyMode:    modeCustom,
+		// Global by default. The shipped rule set is the one that sends every
+		// domain through the exit; 自定义 was the default before and it silently
+		// ran on whatever the rule editor happened to contain, which on a fresh
+		// install is "everything direct" — a first connect that looks broken
+		// because nothing is being proxied.
+		ProxyMode:    modeGlobal,
 		EndpointRank: rankSpeed,
 	}
 }
@@ -424,9 +429,12 @@ func (s *clientSettings) normalize() {
 	switch s.ProxyMode {
 	case modeBypass, modeBlacklist, modeGlobal, modeDirect, modeCustom:
 	case legacyModeRule:
+		// "rule" was the old on-disk name for 自定义. The user chose it, so it
+		// stays 自定义 — only an unknown or empty value falls back to the
+		// shipped default.
 		s.ProxyMode = modeCustom
 	default:
-		s.ProxyMode = modeCustom
+		s.ProxyMode = modeGlobal
 	}
 	// Internalized choices: the settings page no longer exposes these, so the
 	// shipped defaults are forced on every load and save. A hand-edited file

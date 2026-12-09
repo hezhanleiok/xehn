@@ -121,6 +121,17 @@ const (
 	// openvpnHandshakeTimeout), so the outbound itself is the thing being
 	// waited on; the window follows that ceiling automatically.
 	openvpnWarmupWindow = time.Duration(openvpnHandshakeTimeout+2) * time.Second
+	// openvpnProvenWarmupWindow is the window used once the path is known to
+	// work — some candidate in this run either completed a handshake or was
+	// rejected by the relay (AUTH_FAILED), which proves the carrier reaches the
+	// relay's TLS layer and the relay itself answers.
+	//
+	// Measured 2026-12-10: successful handshakes took 2-5s and AUTH_FAILED came
+	// back in 3-4s, while two silent relays burned 31s and 32s each — 64 of an
+	// 84-second connect. After one relay has answered, a second one that says
+	// nothing for 14 seconds is dead, not slow, and waiting 32 more seconds per
+	// candidate only makes a failed relay look like a slow connect.
+	openvpnProvenWarmupWindow = 14 * time.Second
 	// openvpnWarmupProbeTimeout bounds ONE /proxies/delay call. It is the whole
 	// handshake budget, not a per-request slice: the delay endpoint runs the
 	// outbound's own dial, so giving it the full ceiling is what lets a relay
@@ -1051,6 +1062,12 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	relayChecked := map[string]bool{}
 	relayReachable := false
 	pinGaveUp := false
+	// pathProven records that some candidate in this run answered definitively —
+	// it completed a handshake, or the relay rejected the credentials, or its
+	// port dialled through the carrier. Once that is true a relay that stays
+	// silent is dead rather than slow, so later candidates get the shorter
+	// handshake window instead of 32 more seconds each.
+	pathProven := false
 	{
 		for _, pr := range pairs {
 			if tried >= maxAttempts {
@@ -1075,6 +1092,10 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 			opts.openvpnNode = &node
 			stageMsg(fmt.Sprintf("[%s] 基础端点 %s + 出口节点 %s（%s，组合 %d/%d）…",
 				label, ce.Endpoint, node.id(), node.CountryShort, tried, total))
+			opts.openvpnWarmupBudget = 0
+			if pathProven {
+				opts.openvpnWarmupBudget = openvpnProvenWarmupWindow
+			}
 			state, serr := startAndVerify(ctx, opts, ce, run, bin, cDir, label, nil)
 			if serr != nil {
 				if ctx.Err() != nil {
@@ -1096,6 +1117,11 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 					// straight to the next relay: this is what turns a pinned
 					// node's rejection from a five-base, multi-minute walk into a
 					// two-second hand-off.
+					//
+					// It also proves the path: the carrier reached the relay and
+					// the relay answered, so any later relay that stays silent is
+					// dead rather than slow, and gets the shorter window.
+					pathProven = true
 					deadRelay[i] = true
 					lastErr = serr
 					markVPNGateFailed(node.id())
@@ -1165,6 +1191,9 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 					}
 					stageMsg(fmt.Sprintf("[%s] 中继 %s 可拨通，失败在握手阶段，换下一个基础端点…", label, node.id()))
 					relayReachable = true
+					// The port dialled through the carrier, so the path works
+					// and later silent relays are dead rather than slow.
+					pathProven = true
 				}
 				if pinned && relayReachable && tried >= 2 {
 					// Two carriers were enough to prove the relay answers and the
@@ -1309,9 +1338,12 @@ func proxyDelayMS(ctx context.Context, apiPort int, name string, timeout time.Du
 // warmupOpenVPN keeps triggering the chained openvpn outbound until it really
 // carries a request. A relay that cannot link within the window is a dead
 // candidate, not a slow one.
-func warmupOpenVPN(ctx context.Context, mixedPort, apiPort int, label string) error {
+func warmupOpenVPN(ctx context.Context, mixedPort, apiPort int, label string, window time.Duration) error {
 	_ = mixedPort // kept for callers/tests; the probe no longer dials the mixed port
-	deadline := time.Now().Add(openvpnWarmupWindow)
+	if window <= 0 {
+		window = openvpnWarmupWindow
+	}
+	deadline := time.Now().Add(window)
 	started := time.Now()
 	attempts := 0
 	var lastErr error
@@ -1343,7 +1375,7 @@ func warmupOpenVPN(ctx context.Context, mixedPort, apiPort int, label string) er
 	if lastErr == nil {
 		lastErr = fmt.Errorf("没有请求完成")
 	}
-	return fmt.Errorf("OpenVPN 中继握手超时（%s 内未建链）: %w", openvpnWarmupWindow, lastErr)
+	return fmt.Errorf("OpenVPN 中继握手超时（%s 内未建链）: %w", window, lastErr)
 }
 
 // watchOpenVPNLogs follows mihomo's log stream and reports a terminal relay
@@ -1756,7 +1788,15 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	// repeated requests before verifyTunnel judges it. A relay that cannot link
 	// within the window is a dead candidate, not a slow one.
 	if opts.openvpnMode {
-		stageMsg(fmt.Sprintf("[%s] 预热 OpenVPN 中继（握手窗口 %s）…", label, openvpnWarmupWindow))
+		// The window shrinks once this run has proof that the path works: a
+		// relay that stays silent after another one answered is dead, and the
+		// full window would only make the connect look slow. See
+		// openvpnProvenWarmupWindow.
+		warmWindow := openvpnWarmupWindow
+		if opts.openvpnWarmupBudget > 0 && opts.openvpnWarmupBudget < warmWindow {
+			warmWindow = opts.openvpnWarmupBudget
+		}
+		stageMsg(fmt.Sprintf("[%s] 预热 OpenVPN 中继（握手窗口 %s）…", label, warmWindow))
 		warmCtx, cancelWarm := context.WithCancel(ctx)
 		// Both select arms return or continue past this block; without a defer
 		// the watcher's context stayed live on the success path (and on the
@@ -1764,7 +1804,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		defer cancelWarm()
 		fatalCh, stopWatch := watchOpenVPNLogs(warmCtx, opts.apiPort)
 		warmDone := make(chan error, 1)
-		go func() { warmDone <- warmupOpenVPN(warmCtx, opts.mixedPort, opts.apiPort, label) }()
+		go func() { warmDone <- warmupOpenVPN(warmCtx, opts.mixedPort, opts.apiPort, label, warmWindow) }()
 		select {
 		case werr := <-warmDone:
 			stopWatch()
@@ -1804,7 +1844,12 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		rememberVPNGateSpeed(opts.openvpnNode.id(), bps)
 		stageMsg(fmt.Sprintf("[%s] 出口实测速度 ≈ %d KB/s", label, bps/1024))
 		// A pinned relay is the user's choice: report its speed, never rotate
-		// away from it on speed alone.
+		// away from it on speed alone. Say why it is slow when it is, though —
+		// otherwise "为什么这么慢" has no answer in the log.
+		if opts.openvpnNodePin != "" && bps < openvpnMinBps {
+			stageMsg(fmt.Sprintf("[%s] 固定节点偏慢（≈%d KB/s，低于 %d KB/s）；取消固定可自动选更快的出口",
+				label, bps/1024, openvpnMinBps/1024))
+		}
 		if opts.openvpnSpeedGate && opts.openvpnNodePin == "" && bps < openvpnMinBps {
 			if !opts.openvpnAcceptSlow {
 				_ = c.Stop()

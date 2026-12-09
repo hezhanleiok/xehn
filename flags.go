@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -168,6 +169,11 @@ type options struct {
 	// is spent, so the next working relay is kept even if it is still slow:
 	// slow beats nothing.
 	openvpnAcceptSlow bool
+	// openvpnWarmupBudget overrides the per-relay handshake window for one
+	// attempt. Zero means the default (openvpnWarmupWindow). The connect loop
+	// lowers it after some candidate has already answered definitively, because
+	// from then on a silent relay is dead rather than slow.
+	openvpnWarmupBudget time.Duration
 
 	// coreLog, set by the GUIs, receives a copy of the core process's
 	// stdout/stderr for the log panel. Never a flag.

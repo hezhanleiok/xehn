@@ -531,3 +531,22 @@ func TestOpenVPNRender(t *testing.T) {
 		t.Fatalf("mihomo rejects the rendered config: %v\n%s", err, yaml)
 	}
 }
+
+// TestOpenVPNProvenWindowIsShorter pins the adaptive handshake window: once some
+// candidate has answered definitively, a silent relay is dead rather than slow,
+// so the remaining candidates must not spend the full window each.
+//
+// Measured 2026-12-10: successful handshakes took 2-5s and AUTH_FAILED came back
+// in 3-4s, while two silent relays burned 31s and 32s each — 64 seconds of an
+// 84-second connect.
+func TestOpenVPNProvenWindowIsShorter(t *testing.T) {
+	if openvpnProvenWarmupWindow >= openvpnWarmupWindow {
+		t.Fatalf("proven window %v must be shorter than the default %v",
+			openvpnProvenWarmupWindow, openvpnWarmupWindow)
+	}
+	// It still has to cover a genuinely slow cold handshake on the first
+	// candidate, which is why only later candidates use it.
+	if openvpnProvenWarmupWindow < 10*time.Second {
+		t.Fatalf("proven window %v is too short to complete a real handshake", openvpnProvenWarmupWindow)
+	}
+}

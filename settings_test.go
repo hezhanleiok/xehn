@@ -104,8 +104,11 @@ func TestSettingsNormalize(t *testing.T) {
 	if s.TimeoutSec != 2 {
 		t.Errorf("timeout = %d, want the default", s.TimeoutSec)
 	}
-	if s.Theme != themeLight || s.Lang != langZH || s.ProxyMode != modeCustom {
-		t.Errorf("theme/lang/mode = %q/%q/%q, want light/zh/custom", s.Theme, s.Lang, s.ProxyMode)
+	// An unrecognised preset falls back to the shipped default, which is 全局:
+	// a first connect must actually proxy something instead of running the
+	// empty 自定义 rule set.
+	if s.Theme != themeLight || s.Lang != langZH || s.ProxyMode != modeGlobal {
+		t.Errorf("theme/lang/mode = %q/%q/%q, want light/zh/global", s.Theme, s.Lang, s.ProxyMode)
 	}
 	if s.CaptureMode != captureProxy || s.IPFamily != famV4 {
 		t.Errorf("capture/family = %q/%q, want proxy/v4", s.CaptureMode, s.IPFamily)
@@ -234,5 +237,15 @@ func TestSettingsRoutingMigration(t *testing.T) {
 		if got := loadSettings().ProxyMode; got != tc.want {
 			t.Errorf("%s: mode = %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+}
+
+// TestDefaultSplitPresetIsGlobal pins the shipped default. 自定义 used to be the
+// default, and on a fresh install its rule set contains nothing, so a first
+// connect proxied nothing and looked broken. 全局 is the only default that makes
+// "connect and browse" work without visiting the rule editor first.
+func TestDefaultSplitPresetIsGlobal(t *testing.T) {
+	if got := defaultSettings().ProxyMode; got != modeGlobal {
+		t.Fatalf("default split preset = %q, want %q", got, modeGlobal)
 	}
 }
