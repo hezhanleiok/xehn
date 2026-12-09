@@ -63,6 +63,7 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	fmt.Fprintf(&b, "mixed-port: %d\n", opts.mixedPort)
 	if opts.psiphonMode {
 		fmt.Fprintf(&b, "socks-port: %d\n", underlaySocksPort(opts.mixedPort))
+		b.WriteString("find-process-mode: always\n")
 	}
 	writeLanBlock(&b, opts)
 	fmt.Fprintf(&b, "mode: %s\n", mihomoMode(opts))
@@ -74,7 +75,7 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	b.WriteString("tcp-concurrent: true\nunified-delay: true\n")
 	// Same resolver/TUN guarantees as the WARP session: without these, TUN
 	// capture had no device and DNS-leak protection did nothing in this mode.
-	writeDNSAndTun(&b, opts)
+	writeDNSAndTun(&b, opts, dnsEgressGroup(opts))
 
 	b.WriteString("proxies:\n")
 	writeProxySpecs(&b, opts.customProxies)
@@ -86,7 +87,7 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 		if perr != nil {
 			return nil, fmt.Errorf("订阅模式的 OpenVPN 出口配置无效: %w", perr)
 		}
-		exit := append(mihomoOpenVPNProxy(profile, nestedMTU(opts.mtu)),
+		exit := append(mihomoOpenVPNProxy(profile, nestedOpenVPNMTU(opts.mtu)),
 			kv{"dialer-proxy", quoted(base)})
 		writeYAML(&b, exit, "  ", "- ")
 		egress = mihomoOpenVPNName
@@ -107,7 +108,9 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	if opts.psiphonMode {
 		// Psiphon's own dials must go out through the subscription base, not
 		// back through Psiphon (loop guard), exactly like mode A does.
-		fmt.Fprintf(&b, "  - IN-TYPE,SOCKS,%s\n", subBaseGroup)
+		// Match the dedicated underlay port rather than IN-TYPE,SOCKS so
+		// user SOCKS connections on mixed-port still go through split rules.
+		fmt.Fprintf(&b, "  - IN-PORT,%d,%s\n", underlaySocksPort(opts.mixedPort), subBaseGroup)
 		fmt.Fprintf(&b, "  - PROCESS-NAME,psiphon.exe,%s\n", subBaseGroup)
 	}
 	for _, r := range routeRules(opts, subExitGroup) {

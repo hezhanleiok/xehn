@@ -155,7 +155,8 @@ func TestSubscriptionPsiphonNoDialerProxy(t *testing.T) {
 	}
 	for _, want := range []string{
 		"socks-port: 7891",                  // dedicated underlay inbound
-		"IN-TYPE,SOCKS,SUB-BASE",            // Psiphon's dials ride the base node
+		"find-process-mode: always",         // required for PROCESS-NAME loop guard
+		"IN-PORT,7891,SUB-BASE",             // only Psiphon's underlay port rides base node
 		"PROCESS-NAME,psiphon.exe,SUB-BASE", // loop guard
 	} {
 		if !strings.Contains(cfg, want) {

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -125,13 +126,19 @@ type natModel struct {
 	upRates   []int64 // live throughput samples, bytes/sec (upload)
 	downRates []int64 // live throughput samples, bytes/sec (download)
 	// Session byte totals and per-direction peaks for the home traffic card.
-	// Totals come from the core's /connections counters (cumulative for the
-	// run); peaks are the largest rate sample seen this session. Both clear
-	// with the rate rings on disconnect.
+	// Totals are the core's cumulative counters as of the latest poll; peaks are
+	// the largest rate sample seen this session. Both clear with the rate rings
+	// on disconnect.
 	sessionUp   int64
 	sessionDown int64
 	peakUp      int64
 	peakDown    int64
+	// trafficUp/trafficDown/trafficAt hold the previous cumulative counters and
+	// the time they were read, so the live rate can be derived as a difference.
+	// The core's per-event "up"/"down" is not a rate and must not be painted.
+	trafficUp   int64
+	trafficDown int64
+	trafficAt   time.Time
 	// shareBytes is the live per-category byte split from /connections, indexed
 	// by the shareCat* constants; shareTotal is their sum. A zero total hides
 	// the share panel rather than drawing a fabricated split.
@@ -402,9 +409,17 @@ func (u *natUI) addSpot(id string, r walk.Rectangle, enabled bool) {
 
 func runNativeGUI(ctx context.Context, _ options) error {
 	redirectLogs()
+	// Restore a device identity left behind in a previous version's folder
+	// before anything reads it. Logging the source matters: a user who "never
+	// registered on this copy" needs to see that the account was carried over,
+	// and a user who really lost it needs to see that it was not.
+	if p, err := accountPath(); err == nil {
+		if src := adoptAccount(p); src != "" {
+			log.Printf("account: adopted %s -> %s", src, p)
+		}
+	}
 	logStartupDiagnostics()
 	enableDPIAwareness()
-
 	// Closing the window only hides it, so a second double-click would start a
 	// second client that fights this one for the mixed port and adds a second
 	// tray icon. One instance per desktop; a repeat launch just raises the
@@ -412,6 +427,19 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	if !claimSingleInstance() {
 		return nil
 	}
+	// We are the only instance, so a resolver guard record on disk belongs to a
+	// session that died without cleaning up. Put the adapters back before the
+	// user notices DNS behaving strangely. A second instance must not do this:
+	// it would undo the running session's guard on its way out.
+	restoreHostDNS()
+	// Same reasoning for the wintun adapters a crashed TUN session left behind.
+	// newTunDeviceName() mints a fresh name per connect to dodge the phantom
+	// device node such a crash leaves in the registry, which also means nothing
+	// ever opens the abandoned adapter again — they accumulate forever as
+	// 本地连接 N. Sweep them at startup, where we are the only instance and no
+	// session can be holding one open. Elevation-gated: pnputil needs it, and a
+	// non-elevated run must not try (it would just log a failure per device).
+	go reapStaleWintun()
 
 	mw, err := walk.NewMainWindow()
 	if err != nil {
@@ -555,8 +583,9 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	go u.shareLoop()
 	go u.spinLoop()
 	go u.guardLogLoop()
-	go u.probeCore()         // stats the core, asks it which protocols it can parse
-	u.reloadEndpoints(false) // fast cache read on the (main) GUI goroutine
+	go u.probeCore()          // stats the core, asks it which protocols it can parse
+	go u.startGeoAutoUpdate() // periodic ruleset refresh, silent unless it changes
+	u.reloadEndpoints(false)  // fast cache read on the (main) GUI goroutine
 	// Pool refresh and latency tests are MANUAL ONLY now. Startup only reads an
 	// already cached list: no network fetch, no TCP probe, no classification.
 	u.loadVPNGateCacheOnly()
@@ -623,6 +652,11 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// preference file too, so closing the window is the last chance to record
 	// them for the next run.
 	u.persistSession()
+	// Drop the single-instance claim BEFORE the slow cleanup below. A successor
+	// started by relaunchElevated is waiting on exactly this mutex; the cleanup
+	// can take the full 10s timeout, and holding the claim through it is what
+	// made every elevation handoff look like "already running" and exit.
+	releaseSingleInstance()
 	// State on disk is the source of truth (the UI flag can lag a connect
 	// that just finished), so always run the disconnect cleanup: the system
 	// proxy must never outlive the window, and the elevated daemon (when in
@@ -647,6 +681,19 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// times out until they find Windows' proxy settings. Clearing is idempotent
 	// and only touches the proxy when it names our port.
 	clearProxyIfOurs(u.m.set.MixedPort, core.DefaultMixedPort)
+	// Same last line of defence for the resolver half, and it is the one that
+	// bites hardest: the adapters are machine-wide, so a guard left behind
+	// breaks every program on the box, not just the browser. The disconnect
+	// above restores it on its normal path, but that path is exactly what the
+	// 10s timeout just abandoned — a wedged UAC prompt or a hung core kill
+	// skips it entirely, and this call is idempotent when it already ran.
+	restoreHostDNS()
+	// And the tunnel's own adapter: closing a wintun handle leaves the device
+	// installed (measured — Status=Disconnected, still listed in Network
+	// Connections), so a session that ends normally would still leave one
+	// behind. This is the first moment no tunnel can hold it open, which is
+	// why it belongs here and not earlier.
+	go reapOwnTunAdapters()
 	// Hand health ownership back: this window's claim must not outlive it, or
 	// every other process would keep standing aside for an owner that left.
 	releaseHealthOwner(os.Getpid())
@@ -952,6 +999,38 @@ func (u *natUI) guardLogLoop() {
 	}
 }
 
+// rateFromTotals turns two cumulative counter reads into a bytes/sec rate and
+// updates the session totals. It returns -1 for either direction when no rate is
+// knowable yet (first sample, or the counters went backwards because the core
+// restarted them on a reconnect) — the caller only paints non-negative values.
+//
+// Why not the core's own per-event "up"/"down": /traffic emits one object per
+// second whose fields are the delta of mihomo's last accounting window, not the
+// throughput of the transfer in flight. Measured on a live session they ranged
+// from 9.8 KB/s to 15 MB/s within a single download and read 0 in between, which
+// is why the panel displayed a 12 MB/s session as "20-30 Mbps down / 120+ up".
+// Differencing the cumulative counters tracked the same transfer to within 1%
+// (14.08 vs 13.92 MB/s over one window).
+func (m *natModel) rateFromTotals(upTotal, downTotal int64, now time.Time) (up, down int64) {
+	prevUp, prevDown, prevAt := m.trafficUp, m.trafficDown, m.trafficAt
+	m.trafficUp, m.trafficDown, m.trafficAt = upTotal, downTotal, now
+	// stays -1,-1 when there is nothing to difference
+	up, down = -1, -1
+	if prevAt.IsZero() || upTotal < prevUp || downTotal < prevDown {
+		return up, down
+	}
+	el := now.Sub(prevAt).Seconds()
+	if el < 0.5 {
+		return up, down
+	}
+	up = int64(float64(upTotal-prevUp) / el)
+	down = int64(float64(downTotal-prevDown) / el)
+	// The "本次会话" text claims these are the session's totals, which is what
+	// the cumulative counters already are. They used to be left at 0 forever.
+	m.sessionUp, m.sessionDown = upTotal, downTotal
+	return up, down
+}
+
 func (u *natUI) statusLoop() {
 	// A killed client, a crash or a reboot leaves connected:true plus the
 	// PREVIOUS exit IP/country in state.json. The first tick would otherwise
@@ -962,7 +1041,7 @@ func (u *natUI) statusLoop() {
 	if st, err := loadState(); err == nil && st.Connected {
 		if _, _, terr := core.Traffic(st.APIPort); terr != nil {
 			st.Connected = false
-			st.ExitIP, st.Country, st.Colo, st.NodeCity = "", "", "", ""
+			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = "", "", "", "", ""
 			st.CorePID, st.PsiphonPID = 0, 0
 			_ = saveState(st)
 		}
@@ -996,7 +1075,7 @@ func (u *natUI) statusLoop() {
 			u.m.blockerChecked = true
 			blocker = core.DetectProxyBlocker()
 		}
-		var exIP, cc, colo, city string
+		var exIP, exIPv6, cc, colo, city string
 		var lat int64 = -1
 		var up, down int64 = -1, -1
 		if st.Connected {
@@ -1005,7 +1084,7 @@ func (u *natUI) statusLoop() {
 			// speed.cloudflare.com/meta, and blanking the country/colo that the
 			// connect itself verified makes them flicker off right after
 			// "Connected" appears.
-			exIP, cc, colo, city = st.ExitIP, st.Country, st.Colo, st.NodeCity
+			exIP, exIPv6, cc, colo, city = st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity
 			if st.OpenVPNMode && st.OpenVPNNode != nil {
 				// The relay is the egress; the carrier's WARP country is not.
 				// Older sessions saved that carrier country into Country, so
@@ -1019,6 +1098,9 @@ func (u *natUI) statusLoop() {
 				tunnelFails = 0
 				if probe.ExitIP != "" {
 					exIP = probe.ExitIP
+				}
+				if probe.ExitIPv6 != "" {
+					exIPv6 = probe.ExitIPv6
 				}
 				if probe.Country != "" {
 					cc = probe.Country
@@ -1035,8 +1117,11 @@ func (u *natUI) statusLoop() {
 			if d, err := core.ProxyDelay(st.APIPort, "WARP", "http://www.gstatic.com/generate_204"); err == nil {
 				lat = d
 			}
-			if u2, d2, err := core.Traffic(st.APIPort); err == nil {
-				up, down = u2, d2
+			// The live rate comes from differencing the core's cumulative
+			// counters between two polls; see rateFromTotals for why the
+			// per-event "up"/"down" field must not be painted as a rate.
+			if upT, downT, tErr := core.TrafficTotals(st.APIPort); tErr == nil {
+				up, down = u.m.rateFromTotals(upT, downT, time.Now())
 			}
 			// Ownership decides who is allowed to repair, and it is decided by
 			// the claim: this GUI only gets it when nobody else holds it -
@@ -1151,11 +1236,11 @@ func (u *natUI) statusLoop() {
 			// OpenVPN). Otherwise each tick re-reads the WARP carrier's US
 			// from state.json, a successful probe paints GB, and the next
 			// failed probe falls back to US — the US/GB flicker.
-			if st.Connected && cc != "" && st.Country != cc {
-				st.Country, st.Colo, st.NodeCity, st.ExitIP = cc, colo, city, exIP
+			if st.Connected && ((cc != "" && st.Country != cc) || (exIPv6 != "" && st.ExitIPv6 != exIPv6)) {
+				st.Country, st.Colo, st.NodeCity, st.ExitIP, st.ExitIPv6 = cc, colo, city, exIP, exIPv6
 				_ = saveState(st)
 			}
-			st.ExitIP, st.Country, st.Colo, st.NodeCity = exIP, cc, colo, city
+			st.ExitIP, st.ExitIPv6, st.Country, st.Colo, st.NodeCity = exIP, exIPv6, cc, colo, city
 			u.m.status = st
 			u.m.proxyBlocker = blocker
 			// Keep watching the host proxy for the whole session. Another client
@@ -1236,10 +1321,11 @@ func (u *natUI) statusLoop() {
 					u.m.peakDown = down
 				}
 			}
-			if !st.Connected && (len(u.m.upRates) > 0 || len(u.m.downRates) > 0) {
+			if !st.Connected && (len(u.m.upRates) > 0 || len(u.m.downRates) > 0 || !u.m.trafficAt.IsZero()) {
 				u.m.upRates, u.m.downRates = nil, nil
 				u.m.peakUp, u.m.peakDown = 0, 0
 				u.m.sessionUp, u.m.sessionDown = 0, 0
+				u.m.trafficUp, u.m.trafficDown, u.m.trafficAt = 0, 0, time.Time{}
 				u.m.shareBytes = [5]int64{}
 				u.m.shareTotal = 0
 			}
@@ -1409,6 +1495,9 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	go func() {
 		fresh, route, err := u.fetchVPNGatePool()
 		if len(fresh) > 0 {
+			// fetchVPNGatePool already merged with the cache it loaded; save is
+			// its own write of that same slice. Kept here because this path can
+			// also return the cached list unchanged on a failed refresh.
 			saveVPNGateCache(fresh)
 		}
 		u.sync(func() {
@@ -1670,6 +1759,37 @@ func (u *natUI) exitV6OK() bool {
 	return u.m.set.IPFamily != famV6
 }
 
+// exitToggleID reports whether id belongs to one of the two stacked-exit
+// switches. Those rows stay clickable while disabled so the press can be
+// answered with the reason instead of doing nothing (see rowToggle).
+func exitToggleID(id string) bool {
+	return id == "psiphon" || id == "openvpn"
+}
+
+// exitBlockReason explains why the given exit switch cannot be turned on right
+// now, in the same terms the settings page uses for its sub line. Empty means
+// the switch is available. Kept next to exitOK/exitV6OK so the painter and the
+// click handler cannot drift apart — they used to compute this separately.
+func (u *natUI) exitBlockReason(id string) string {
+	isOVPN := id == "openvpn"
+	if !u.exitV6OK() {
+		if isOVPN {
+			return tr("仅 IPv6 下不可用：VPN Gate 中继只有 IPv4")
+		}
+		return tr("仅 IPv6 下不可用：Psiphon 服务器经 IPv4 出网")
+	}
+	if !u.exitOK() {
+		if isOVPN {
+			return tr("链式协议（双层隧道）下不可叠加 OpenVPN：先切到单层协议")
+		}
+		return tr("链式协议（双层隧道）下不可叠加 Psiphon：先切到单层协议")
+	}
+	if isOVPN && !u.protoOK(probeOpenVPNProto) {
+		return tr("当前核心不支持 OpenVPN 出站")
+	}
+	return ""
+}
+
 // probeCore stats the core binary and, when present, asks it which protocols
 // it can actually parse (`mihomo -t` on a minimal config per protocol). The
 // result drives the protocol tiles (unsupported ones are visibly marked) and
@@ -1929,6 +2049,12 @@ func (u *natUI) action(id string) {
 			u.addLog(tr("仅 IPv6 模式下不能启用出口：Psiphon 服务器经 IPv4 出网"), true)
 			return
 		}
+		if !u.exitOK() {
+			// The renderer disables this row under a chained protocol; say why
+			// instead of letting the press vanish into the void.
+			u.addLog(u.exitBlockReason("psiphon"), true)
+			return
+		}
 		m.psiphon = !m.psiphon
 		// The two exits replace the same thing; enabling one turns the other
 		// off instead of letting a file/UI carry both.
@@ -1952,7 +2078,8 @@ func (u *natUI) action(id string) {
 			u.doSwitch()
 		}
 	case id == "openvpn":
-		if !u.exitOK() || !u.exitV6OK() {
+		if reason := u.exitBlockReason("openvpn"); reason != "" {
+			u.addLog(reason, true)
 			return
 		}
 		m.openvpn = !m.openvpn
@@ -2147,6 +2274,11 @@ func (u *natUI) action(id string) {
 			u.mutateSettings(func(s *clientSettings) { s.IPFamily = f })
 			// normalize drops a pinned node that belongs to the other family.
 			m.pin = m.set.Pin
+			u.invalidate()
+			if m.connected && !m.working && !m.connecting {
+				u.doSwitch()
+			}
+			return
 		}
 		u.invalidate()
 	case id == "copyip":
@@ -2230,6 +2362,20 @@ func (u *natUI) doConnect() {
 		u.controlStoppedDialog()
 		return
 	}
+	// TUN without admin cannot work, and the pipeline's own refusal is a single
+	// red line with no way forward. Offer the relaunch here instead, before any
+	// work starts — the connect button is the place a user actually hits this,
+	// so it is the place that has to answer "what do I do about it".
+	if m.set.CaptureMode == captureTun && !core.IsElevated() {
+		u.addLog(tr("TUN 模式需要管理员权限：请以管理员身份重新运行本程序"), true)
+		if u.offerTunElevation() {
+			return // this process is exiting; the elevated copy takes over
+		}
+		// Declined, or the successor never started. Connecting now would only
+		// reproduce the same refusal from the pipeline, so stop here and let
+		// the user pick 系统代理 or run the exe as administrator.
+		return
+	}
 	m.connecting = true
 	m.working = true
 	m.cancelling = false
@@ -2283,6 +2429,19 @@ func (u *natUI) connectAsync() {
 	// once the core dies (EOF) or the window does (ctx).
 	pr, pw := io.Pipe()
 	o.coreLog = pw
+	// mihomo treats a failed TUN inbound as non-fatal: it logs the error and
+	// keeps serving the mixed port, so WaitReady and the tunnel verification
+	// both pass while the host has no capture at all. Record the line so the
+	// connect result can say "TUN failed" instead of a bare "connected".
+	var tunMu sync.Mutex
+	var tunErr string
+	o.coreTap = func(line string) {
+		if strings.Contains(line, "Start TUN listening error") || strings.Contains(line, "configure tun interface") {
+			tunMu.Lock()
+			tunErr = line
+			tunMu.Unlock()
+		}
+	}
 	// A busy session makes the core emit thousands of lines a minute. Posting
 	// one u.sync per line blocked the reader on the UI thread and buried the
 	// repaint queue — the "after a while the window stops responding" report.
@@ -2331,6 +2490,18 @@ func (u *natUI) connectAsync() {
 		}
 	}()
 	go func() {
+		// The panel trims at 3000 core lines and drops on a full queue; a
+		// failure that happened early is exactly the one that disappears. Keep
+		// a complete per-session copy in core.log (rotated at 20 MB) so a
+		// report can be diagnosed without reproducing it.
+		var coreLog *os.File
+		if home, herr := appDir(); herr == nil {
+			coreLog = openCoreLog(filepath.Join(home, "core.log"))
+		}
+		if coreLog != nil {
+			defer coreLog.Close()
+			fmt.Fprintf(coreLog, "\n===== %s preset=%s =====\n", time.Now().Format("2006-01-02 15:04:05"), o.proxyMode)
+		}
 		sc := bufio.NewScanner(pr)
 		// Closing the read end unblocks the exec copier once the scanner exits
 		// (window closed), so the pipe can never wedge the child's stdout.
@@ -2340,6 +2511,21 @@ func (u *natUI) connectAsync() {
 			line := strings.TrimSpace(sc.Text())
 			if line == "" {
 				continue
+			}
+			if coreLog != nil {
+				_, _ = coreLog.WriteString(line + "\n")
+			}
+			// The panel is in-memory only. A core that refuses its config (a
+			// truncated geosite.dat, a TUN adapter that cannot be created)
+			// writes the reason to stderr and nothing else records it, which is
+			// why "TUN does not start" had no diagnosable log. Mirror errors and
+			// fatals into xehn.log; ordinary connection chatter stays in the
+			// panel.
+			if strings.Contains(line, "level=error") || strings.Contains(line, "level=fatal") {
+				log.Printf("[core] %s", line)
+			}
+			if o.coreTap != nil {
+				o.coreTap(line)
 			}
 			select {
 			case <-u.ctx.Done():
@@ -2364,6 +2550,9 @@ func (u *natUI) connectAsync() {
 		connectStage = u.connectStageHook
 		defer func() { connectStage = nil }()
 		err := runConnectCmd(ctx, o)
+		tunMu.Lock()
+		te := tunErr
+		tunMu.Unlock()
 		_ = pw.Close()
 		cancel()
 		u.sync(func() {
@@ -2403,6 +2592,9 @@ func (u *natUI) connectAsync() {
 				u.addLog(err.Error(), true)
 			} else {
 				u.addLog("已连接", false)
+				if te != "" && o.tunMode {
+					u.addLog(tr("TUN 网卡创建失败，本次连接不会接管系统流量：")+te, true)
+				}
 				// A new session starts with a clean slate: any "proxy lost" note
 				// from a previous run describes a session that no longer exists.
 				u.m.proxyLost = false
@@ -2498,8 +2690,30 @@ func (u *natUI) doSwitch() {
 	u.invalidate()
 }
 
+// reconnectForPreset re-renders the core config after a routing change. It is
+// doSwitch without the "switching protocol" wording, because a preset change
+// needs the same disconnect-then-connect sequence but is not a protocol change.
+func (u *natUI) reconnectForPreset() {
+	m := u.m
+	if m.working || m.connecting {
+		return
+	}
+	m.connecting = true
+	m.working = true
+	u.addLog(tr("分流预设已更改：断开当前连接并重连…"), false)
+	go func() {
+		_ = runDisconnectCmd(u.ctx, options{mixedPort: core.DefaultMixedPort})
+		u.sync(func() { u.connectAsync() })
+	}()
+	u.invalidate()
+}
+
 func (u *natUI) doCore() {
 	if u.m.coreBusy {
+		return
+	}
+	if u.m.connected || u.m.working || u.m.connecting {
+		u.addLog(tr("升级内核前请先断开连接"), true)
 		return
 	}
 	dir, err := coreDir()
@@ -2508,27 +2722,119 @@ func (u *natUI) doCore() {
 		return
 	}
 	u.m.coreBusy = true
-	u.addLog("下载/检查 Clash 核心…", false)
+	u.addLog(tr("检查内核更新…"), false)
+	u.invalidate()
 	go func() {
-		_, err := core.EnsureBinary(dir, "")
+		oldVer, newVer, uerr := core.UpgradeBinary(u.ctx, dir, func(line string) {
+			u.sync(func() { u.addLog(line, false) })
+		})
 		u.sync(func() {
 			u.m.coreBusy = false
-			if err != nil {
-				u.addLog("核心失败: "+err.Error(), true)
-			} else {
-				u.addLog("核心已就绪", false)
+			switch {
+			case uerr != nil:
+				u.addLog(tr("内核升级失败: ")+uerr.Error(), true)
+			case oldVer == newVer:
+				u.addLog(trf("内核已是最新（%s）", orEmpty(newVer, tr("未知"))), false)
+			default:
+				u.addLog(trf("内核已升级：%s → %s", orEmpty(oldVer, tr("未知")), newVer), false)
 			}
 			u.refreshCoreCard(dir)
 			u.invalidate()
 		})
-		if err == nil {
+		if uerr == nil {
 			// The binary may have been replaced at the same path: drop the
 			// cached probe result and re-ask the new core what it supports.
 			resetCoreCapabilityCache()
 			go u.probeCore()
 		}
 	}()
-	u.invalidate()
+}
+
+// startGeoAutoUpdate runs the periodic ruleset refresh in the background.
+//
+// The check asks the publisher for its current revision with a HEAD request and
+// only downloads when that differs from what is installed, so the usual launch
+// pays two headers and nothing else. It is deliberately silent unless something
+// changed: a log line every three days saying "no update" trains the user to
+// ignore the panel, while a line saying "更新了 4.1 MB" tells them why the split
+// got better.
+//
+// Ordering matters. The first pass waits for startup to settle — probing the
+// core and checking for a client update already run then — and every later pass
+// waits a full interval. A check that fails leaves the databases untouched and
+// simply returns; the next interval tries again.
+func (u *natUI) startGeoAutoUpdate() {
+	if !geoDataReady() {
+		// Bootstrap is the user's click (or the first 绕过大陆 selection). An
+		// automatic 13 MB download on a fresh install would race that and
+		// double-fetch; also there is nothing to keep fresh yet.
+		return
+	}
+	go func() {
+		// Let the connect path and the other startup probes take the network
+		// first. This is not on any user-visible critical path.
+		select {
+		case <-u.ctx.Done():
+			return
+		case <-time.After(2 * time.Minute):
+		}
+		for {
+			dir, derr := coreDir()
+			if derr != nil {
+				return
+			}
+			if core.GeoAutoCheckDue(dir) {
+				changed, uerr := core.EnsureGeoDataFresh(u.ctx, dir, false, func(line string) {
+					// Only the lines that mean "something happened" reach the
+					// panel; the per-file progress lines would bury them.
+					if strings.Contains(line, "完成") || strings.Contains(line, "已是最新") ||
+						strings.Contains(line, "检查失败") {
+						u.sync(func() { u.addLog(line, false) })
+					}
+				})
+				if uerr != nil && u.ctx.Err() == nil {
+					u.sync(func() {
+						u.addLog(tr("规则自动更新失败，保留现有数据: ")+uerr.Error(), true)
+					})
+				}
+				if changed && u.ctx.Err() == nil {
+					// A preset change only reaches the core on reconnect, and
+					// the new ruleset is exactly what the split relies on.
+					u.sync(func() {
+						u.addLog(tr("分流规则已更新，重连后生效"), false)
+						if u.m.connected && !u.m.working && !u.m.connecting {
+							u.reconnectForPreset()
+						}
+					})
+				}
+			}
+			select {
+			case <-u.ctx.Done():
+				return
+			case <-time.After(core.GeoAutoCheckInterval):
+			}
+		}
+	}()
+}
+
+const coreLogMaxBytes = 20 << 20
+
+// openCoreLog appends to core.log, rotating once it passes 20 MB. One previous
+// file is kept as core.log.1. The panel is the live view; this is the evidence
+// file that survives the panel's trim and the app's exit.
+func openCoreLog(path string) *os.File {
+	if path == "" {
+		return nil
+	}
+	if fi, err := os.Stat(path); err == nil && fi.Size() > coreLogMaxBytes {
+		_ = os.Remove(path + ".1")
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil
+	}
+	return f
 }
 
 func (u *natUI) refreshCoreCard(dir string) {
@@ -2588,6 +2894,13 @@ func (u *natUI) onDown(x, y int) {
 			u.beginLogDrag(y)
 			return
 		}
+		u.action(s.id)
+		return
+	}
+	// A disabled row still owns its clicks when it is one of the two exit
+	// switches. Silence there reads as "the app is broken" rather than "this
+	// combination is not allowed": the action handler explains why.
+	if s, ok := u.hit(x, y); ok && !s.enabled && exitToggleID(s.id) {
 		u.action(s.id)
 	}
 }

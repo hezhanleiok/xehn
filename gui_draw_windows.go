@@ -792,9 +792,12 @@ func (u *natUI) rowToggle(c *walk.Canvas, x, y, w float64, id, label, sub string
 		u.txt(c, x+16, y+(38-lh)/2, w-80, lh, label, u.f.f10, lcol)
 	}
 	u.switchAt(c, id, x+w-16-44, y+6, on, enabled)
-	if enabled {
-		u.addSpot(id, u.r(x, y, w, 38), true)
-	}
+	// Register the row even when it is disabled. A muted row that swallows
+	// clicks reads as a broken control: the user clicks, nothing happens, and
+	// the sub line explaining why is easy to miss. The click handler is
+	// responsible for reporting the reason (see the "psiphon"/"openvpn" cases),
+	// so the spot stays clickable and carries `enabled` for the handler to read.
+	u.addSpot(id, u.r(x, y, w, 38), enabled)
 }
 
 // switchAt draws the pill switch itself.

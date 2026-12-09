@@ -459,6 +459,33 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 	}
 }
 
+// probeAttemptBudget decides how long one handshake attempt may run when the
+// node has `left` of its budget remaining.
+//
+// The rule is "always leave room for a second attempt, unless a second attempt
+// could not possibly link either":
+//   - plenty of time: one full attempt (cap).
+//   - half of what is left still reaches the floor: halve it, so a lost SYN
+//     during the window costs a retry rather than the verdict.
+//   - too little for two, but enough for one: one attempt at the floor.
+//   - less than the floor: whatever is left — spending it is the honest answer,
+//     since no attempt can link in that time anyway.
+func probeAttemptBudget(left, cap, floor time.Duration) time.Duration {
+	if left >= 2*cap {
+		return cap
+	}
+	if left >= 2*floor {
+		if half := left / 2; half < cap {
+			return half
+		}
+		return cap
+	}
+	if left > floor {
+		return floor
+	}
+	return left
+}
+
 // probeHandshake 是 warmupOpenVPN 的无全局状态等价实现：所有 HTTP 都经该节点
 // 专属的独立 mixed 端口，拿到 2xx/3xx 即视为 openvpn 出站已真正承载请求。
 // 首个请求通常被 inbound 的 dial 超时丢弃、由出站继续握手，故短间隔重试直到
@@ -474,15 +501,22 @@ func probeHandshake(ctx context.Context, mixedPort int, readyAt time.Time) (int6
 	// is carried by another tunnel). The old 4s timeout + 300ms retry aborted
 	// every attempt mid-handshake AND restarted it on each retry, so a healthy
 	// relay could never link: the whole list reported 0/N.
+	//
+	// A single attempt is not allowed to eat the whole budget. That is what made
+	// a slow-but-alive relay indistinguishable from a dead one: the port check
+	// and the core start consume part of nodeCtx, the first attempt then runs to
+	// the remaining deadline, and there is no second try — one unlucky SYN loss
+	// during the WINDDOW is reported as 握手超时, indistinguishable from a relay
+	// that never answered. Cap each attempt so at least two fit, which is what
+	// turns a transient miss into a retry instead of a verdict.
+	minAttempt := 3 * time.Second
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
 		attempt := probeHandshakeAttempt
 		if d, ok := ctx.Deadline(); ok {
-			if left := time.Until(d); left < attempt {
-				attempt = left
-			}
+			attempt = probeAttemptBudget(time.Until(d), probeHandshakeAttempt, minAttempt)
 		}
 		if attempt <= 0 {
 			return 0, ctx.Err()
@@ -642,7 +676,7 @@ func probeDownload(mixedPort int, maxBytes int, maxDuration time.Duration, minBy
 			DisableKeepAlives: true,
 		},
 	}
-	resp, err := client.Get(fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", maxBytes))
+	resp, err := doCloudflareSpeedGet(client, maxBytes)
 	if err != nil {
 		return 0, 0, err
 	}

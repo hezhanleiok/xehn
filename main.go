@@ -108,7 +108,7 @@ func runRegisterCmd(ctx context.Context, opts options) error {
 	a, err := obtainAccount(ctx, opts, ips, timeout, existing)
 	if err != nil {
 		if opts.proxy == "" {
-			return fmt.Errorf("registration failed: %v\ncould not register directly or through a WARP tunnel; retry with -proxy <http(s)/socks5 URL>", err)
+			return fmt.Errorf("registration failed: %v\n无法直连 Cloudflare 注册接口。若旧版本目录里已有 %s，直接复制到本目录即可；有可用代理时可运行 xehn register -proxy <http(s)/socks5 URL>", err, defaultAccount)
 		}
 		return fmt.Errorf("registration failed: %v", err)
 	}

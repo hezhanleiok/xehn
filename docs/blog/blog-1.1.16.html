@@ -1,0 +1,64 @@
+<!-- ============================================================
+  XEHN 1.1.16 博客发布稿（Blogger 兼容：纯内联样式，无外部 CSS/JS）
+  用法：Blogger 新建文章 -> 切换到「HTML 视图」-> 整段粘贴。
+  发布前请替换以下 4 个占位符（搜索即可定位）：
+    {{DOWNLOAD_URL_1}}   下载地址一
+    {{DOWNLOAD_URL_2}}   下载地址二
+    {{DOWNLOAD_URL_3}}   下载地址三
+    {{GITHUB_REPO_URL}}  GitHub 仓库地址
+============================================================ -->
+<div style="max-width:760px;margin:0 auto;padding:8px 4px;font-family:'Segoe UI','Microsoft YaHei','PingFang SC',Arial,sans-serif;color:#1f2937;line-height:1.75;font-size:16px;">
+
+  <!-- 标题 -->
+  <div style="border-left:5px solid #2563eb;padding-left:14px;margin:6px 0 18px;">
+    <h2 style="margin:0 0 6px;font-size:24px;line-height:1.4;color:#111827;">XEHN 1.1.16 更新说明</h2>
+    <div style="font-size:15px;color:#6b7280;">修复 OpenVPN 固定节点「连接慢 / 弹窗 / 静默换节点」</div>
+  </div>
+
+  <p style="margin:0 0 16px;">本次更新只聚焦一件事：把 <strong>OpenVPN（VPN Gate 出口）固定节点</strong>的连接体验修好。如果你曾固定一个测速正常的节点，却遇到先弹窗、再被悄悄换节点、还要等上两三分钟——这一版就是为你修的。</p>
+
+  <!-- 问题 -->
+  <h3 style="font-size:18px;color:#111827;border-bottom:1px solid #e5e7eb;padding-bottom:6px;margin:22px 0 10px;">旧版的问题</h3>
+  <ul style="margin:0 0 8px;padding-left:22px;">
+    <li style="margin:6px 0;">固定节点被中继拒绝（<code style="background:#f3f4f6;padding:1px 5px;border-radius:4px;">AUTH_FAILED</code>）时，旧版误判为「底座问题」，逐个重试 5 个底座 + 自检 + 挂起 + 全量重扫，耗时数分钟。</li>
+    <li style="margin:6px 0;">连接中途弹出「固定节点失效」对话框，关掉后<strong>静默</strong>切换到别的节点。</li>
+    <li style="margin:6px 0;">连接成功后不告知实际出口，用户不知道用的还是不是自己固定的节点。</li>
+  </ul>
+
+  <!-- 修复 -->
+  <h3 style="font-size:18px;color:#111827;border-bottom:1px solid #e5e7eb;padding-bottom:6px;margin:22px 0 10px;">1.1.16 的修复</h3>
+  <ul style="margin:0 0 8px;padding-left:22px;">
+    <li style="margin:6px 0;"><strong>秒级换节点</strong>：AUTH_FAILED 属确定性拒绝，现在同秒、同底座立即换下一个中继，不再重试底座 / 自检 / 重扫。</li>
+    <li style="margin:6px 0;"><strong>不再弹窗</strong>：删除「固定节点失效」弹窗；固定节点即使近期失败过仍优先尝试，固定选择永久保留、不自动解绑。</li>
+    <li style="margin:6px 0;"><strong>明确告知</strong>：固定节点不在列表 / 被拒绝 / 回退成功时，日志明确写出「实际出口 = …（你的固定选择仍保留）」。</li>
+    <li style="margin:6px 0;"><strong>健康节点不变</strong>：固定节点正常时仍是一次秒级连接；超时等模糊失败保留原有稳妥重试。</li>
+  </ul>
+
+  <!-- 验证提示框 -->
+  <div style="background:#fff7e6;border-left:4px solid #f59e0b;border-radius:6px;padding:10px 14px;margin:16px 0;font-size:15px;">
+    <strong>真机回归</strong>：固定节点优先尝试、AUTH_FAILED 同秒交接、断开自动还原系统代理；<code style="background:#f3f4f6;padding:1px 5px;border-radius:4px;">go build</code> / <code style="background:#f3f4f6;padding:1px 5px;border-radius:4px;">go test</code> 全通过。
+  </div>
+
+  <!-- 下载区 -->
+  <div style="background:#f5f7fb;border:1px solid #e3e8f0;border-radius:14px;padding:20px 16px;margin:24px 0 10px;text-align:center;">
+    <div style="font-size:18px;font-weight:700;color:#111827;margin-bottom:4px;">下载 XEHN 1.1.16</div>
+    <div style="font-size:14px;color:#6b7280;margin-bottom:14px;">便携版 ZIP · 解压即用 · 不含任何账号 / 状态 / 凭据文件</div>
+
+    <div style="margin:0 0 6px;">
+      <a href="{{DOWNLOAD_URL_1}}" style="display:inline-block;margin:6px;padding:12px 26px;background:#2563eb;color:#ffffff;border-radius:10px;text-decoration:none;font-weight:600;font-size:16px;">下载地址一</a>
+      <a href="{{DOWNLOAD_URL_2}}" style="display:inline-block;margin:6px;padding:12px 26px;background:#2563eb;color:#ffffff;border-radius:10px;text-decoration:none;font-weight:600;font-size:16px;">下载地址二</a>
+      <a href="{{DOWNLOAD_URL_3}}" style="display:inline-block;margin:6px;padding:12px 26px;background:#2563eb;color:#ffffff;border-radius:10px;text-decoration:none;font-weight:600;font-size:16px;">下载地址三</a>
+    </div>
+
+    <div style="font-size:15px;color:#374151;margin-top:12px;">
+      开源仓库：<a href="{{GITHUB_REPO_URL}}" style="color:#2563eb;text-decoration:none;font-weight:600;">{{GITHUB_REPO_URL}}</a>
+    </div>
+  </div>
+
+  <!-- 页脚校验 -->
+  <div style="font-size:13px;color:#9ca3af;margin:14px 0 4px;line-height:1.7;">
+    版本 1.1.16 · 内置 mihomo / Psiphon 核心哈希不变<br>
+    包校验 SHA256：<span style="font-family:Consolas,Menlo,monospace;">c782f53f088d8fa1fac8cf982c44433328c7c2a6902ac1a862536f6b516c2240</span>
+  </div>
+
+</div>

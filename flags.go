@@ -71,7 +71,10 @@ type options struct {
 	emoji          bool
 
 	// Client-core settings (connect / disconnect / status).
-	tunMode   bool
+	tunMode bool
+	// tunDevice is the Windows adapter name for this session. sing-tun derives
+	// the wintun GUID from it, so it must not repeat after a crashed session.
+	tunDevice string
 	allowLan  bool
 	lanAuth   string // "user:pass" for the LAN listener, empty = no auth
 	mixedPort int
@@ -83,8 +86,10 @@ type options struct {
 	// connect's capability gate and decides whether the additive globals render.
 	endpointRank string
 	ipStack      string
+	wgStack      string
 	congestion   string
 	tuningsOK    bool
+	wgStackOK    bool
 	// Mode B (Clash subscription): imported proxies replace the WARP base.
 	// Empty connMode means mode A and must not change any existing behaviour.
 	connMode      string
@@ -94,6 +99,9 @@ type options struct {
 	topN          int
 	pick          string
 	noProxy       bool
+	// fixTunYes turns "list them" into "remove them" for fix-tun. Destructive
+	// and elevation-gated, so it never defaults on.
+	fixTunYes bool
 	// family is the tunnel address family (v4/v6/both). Empty means v4 for the
 	// CLI; ipv6 stays the endpoint-pool selector -6 has always meant.
 	family string
@@ -107,6 +115,12 @@ type options struct {
 	// dnsLeak routes resolver queries through the tunnel and, in TUN mode,
 	// requests the core hijack port 53.
 	dnsLeak bool
+	// subURL is a Clash subscription the connect imports before it renders.
+	// It exists so a headless run can exercise mode B: the GUI reaches this
+	// state by importing into settings.custom_proxies, but the CLI has no
+	// import step and a subscription session could otherwise only be started
+	// by hand-editing settings.json.
+	subURL string
 	// noGuard turns off the background health guard: the session runs, but
 	// nothing rebuilds it if it breaks.
 	noGuard bool
@@ -152,6 +166,10 @@ type options struct {
 	// coreLog, set by the GUIs, receives a copy of the core process's
 	// stdout/stderr for the log panel. Never a flag.
 	coreLog io.Writer
+	// coreTap, set by the native GUI, sees every core line before the panel
+	// does. The connect path uses it to notice a TUN adapter that mihomo
+	// refused to create but did not die over. Never a flag.
+	coreTap func(string)
 
 	// outerAutoPicked records that a chained connect picked the outer
 	// endpoint itself (as opposed to a -through the user asked for), so the
@@ -291,6 +309,9 @@ var (
 		{"", "psiphon-exe", "PATH", "path to the Psiphon executable (else PSIPHON_EXE env or <coreDir>/psiphon.exe)"},
 		{"", "openvpn", "", "OpenVPN exit (V2): chain a VPN Gate relay behind the base protocol (IPv4 only; wins over --psiphon)"},
 		{"", "openvpn-region", "ISO", "preferred VPN Gate exit country (ISO alpha-2, empty = fastest reachable node)"},
+		{"", "sub", "URL", "Clash subscription to import and use as the base outbound (mode B; same effect as importing it in the GUI)"},
+		{"", "dns-leak", "", "route DNS through the tunnel and send resolver queries to the exit (on in the GUI by default; off here unless asked)"},
+		{"", "route", "MODE", "routing preset: bypass (mainland direct, rest proxied), global, blacklist, direct, custom (default custom)"},
 		{"", "top", "N", "reserved: number of top endpoints to keep in the cache"},
 	}}
 
@@ -498,12 +519,28 @@ func setupConnectFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.psiphonExe, "psiphon-exe", "", "")
 	fs.BoolVar(&o.openvpnMode, "openvpn", false, "")
 	fs.StringVar(&o.openvpnRegion, "openvpn-region", "", "")
+	// Mode B from the command line: -sub imports the subscription into this run
+	// only. It never writes settings.json, so a headless test cannot leave a
+	// user's GUI install pointing at a test subscription.
+	fs.StringVar(&o.subURL, "sub", "", "")
+	fs.BoolVar(&o.dnsLeak, "dns-leak", false, "")
+	// Routing preset. The GUI sets this from the settings page and there was no
+	// flag for it, which mattered for headless tests: without bypass the render
+	// drops the region split and GEOSITE rule set, so the config under test is
+	// not the config the user runs.
+	fs.StringVar(&o.proxyMode, "route", "", "bypass|global|blacklist|direct|custom (default custom)")
 	o.wantMeta = true
 }
 
 func setupDisconnectFlags(fs *flag.FlagSet, o *options) {
 	fs.StringVar(&o.corePath, "core", "", "")
 	fs.IntVar(&o.mixedPort, "mixed-port", 7890, "")
+}
+
+// setupFixTunFlags registers only -y: fix-tun works on the machine, not on a
+// session, so it has no port or core to configure.
+func setupFixTunFlags(fs *flag.FlagSet, o *options) {
+	fs.BoolVar(&o.fixTunYes, "y", false, "")
 }
 
 // Flags a command does not register stay at their zero value, so each step here
@@ -557,6 +594,7 @@ func applyCommonFlags(fs *flag.FlagSet, o *options) {
 	validateJunkParams()
 	validateMTU(*o)
 	validateConfType(*o)
+	validateRouteMode(*o)
 	validateSweepPorts(*o)
 	applyPingTarget(*o)
 	validateBestBy(o)
@@ -826,6 +864,19 @@ func validateConfType(o options) {
 	}
 	if o.tableOff && isMihomo(o.confType) {
 		fmt.Fprintf(os.Stderr, "-table-off does not apply to -conf-type %s: the client owns the routes\n", o.confType)
+		os.Exit(2)
+	}
+}
+
+// validateRouteMode keeps a typo in -route from silently rendering the wrong
+// rule set: an unknown preset used to be indistinguishable from "custom".
+func validateRouteMode(o options) {
+	if o.proxyMode == "" {
+		return
+	}
+	modes := []string{modeBypass, modeGlobal, modeBlacklist, modeDirect, modeCustom}
+	if !slices.Contains(modes, o.proxyMode) {
+		fmt.Fprintf(os.Stderr, "-route %q must be one of %s\n", o.proxyMode, strings.Join(modes, ", "))
 		os.Exit(2)
 	}
 }

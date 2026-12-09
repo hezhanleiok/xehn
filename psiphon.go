@@ -188,7 +188,11 @@ func buildPsiphonConfig(l psiphonLaunch) (map[string]any, error) {
 	}
 	// The underlay. Psiphon dials its own servers through the base protocol's
 	// local SOCKS; empty means direct, which is blocked on the networks V1 targets.
-	cfg["UpstreamProxyUrl"] = l.Upstream
+	// psiphon-tunnel-core uses UpstreamProxyURL; delete both casings first so a
+	// stale key from another version never lingers alongside the active one.
+	delete(cfg, "UpstreamProxyUrl")
+	delete(cfg, "UpstreamProxyURL")
+	cfg["UpstreamProxyURL"] = l.Upstream
 	cfg["EmitDiagnosticNotices"] = true
 	// Exit region preference: empty means automatic (Psiphon's own default).
 	// Set unconditionally so a region chosen in the UI also overrides anything

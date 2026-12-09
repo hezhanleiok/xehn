@@ -60,11 +60,33 @@ func (u *natUI) actionPages(id string) {
 		// Bypass mainland is a ruleset over the geo databases; without them the
 		// core refuses the whole config. Rather than leaving the row inert, the
 		// click fetches the databases and applies the preset when they land.
-		if v == modeBypass && !geoDataReady() {
-			u.startGeoDownload()
-			return
+		if v == modeBypass {
+			if !geoDataReady() {
+				u.startGeoDownload()
+				return
+			}
+			// Size is not integrity: a truncated download passes GeoDataReady
+			// and still makes mihomo abort on geolocation-!cn. Validate before
+			// saving the preset, or the next connect dies in the core and looks
+			// like a TUN failure.
+			if dir, derr := coreDir(); derr == nil {
+				if verr := core.GeoDataValidCached(dir); verr != nil {
+					u.addLog(tr("Geo 数据损坏，开始重新下载修复…"), true)
+					u.startGeoDownload()
+					return
+				}
+			}
 		}
 		u.mutateSettings(func(s *clientSettings) { s.ProxyMode = v })
+		u.addLog(trf("规则预设已切换为「%s」", presetLabel(v)), false)
+		// A preset only reaches the core when the config is rendered, which
+		// happens on connect. Offer the reconnect here instead of leaving the
+		// user with a saved setting that the running session never uses.
+		if u.m.connected && !u.m.working && !u.m.connecting {
+			if u.confirm(tr("分流预设已更改"), tr("需要重新连接才能生效。现在重连？")) {
+				u.reconnectForPreset()
+			}
+		}
 
 	case strings.HasPrefix(id, "logtab:"):
 		m.logTab = strings.TrimPrefix(id, "logtab:")
@@ -239,6 +261,38 @@ func (u *natUI) cycleTheme() {
 // Preferences
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// TUN elevation
+// ---------------------------------------------------------------------------
+
+// offerTunElevation is the one path to "this process needs admin". Both the
+// settings picker and the connect button reach it: choosing TUN in settings
+// used to be the only place that offered a relaunch, so a user who had TUN
+// stored in settings but launched without admin got nothing but a red
+// "TUN 模式需要管理员权限" line on every connect, with no way to act on it.
+//
+// Returns true when the relaunch was actually started — the caller must then
+// stop touching the session, because this process is about to exit. False
+// means "stay alive and keep the current mode", which is the only safe answer
+// when UAC was declined or the successor died on startup.
+func (u *natUI) offerTunElevation() bool {
+	if u.confirm(tr("TUN 模式需要管理员权限"),
+		tr("现在以管理员身份重启程序？重启后 TUN 模式即可生效。")) {
+		if err := relaunchElevated(); err != nil {
+			// The successor never started: quitting here would leave the user
+			// with no window, so the failure is reported and this process
+			// carries on in system-proxy mode.
+			u.addLog(tr("以管理员身份重启失败: ")+err.Error(), true)
+			u.addLog(tr("请手动关闭程序，右键 xehn.exe 选择「以管理员身份运行」"), true)
+			return false
+		}
+		u.quitNow()
+		return true
+	}
+	u.addLog(tr("TUN 模式需要管理员权限：设置已保存，以管理员身份重新运行后生效"), true)
+	return false
+}
+
 func (u *natUI) actionSetting(id string) {
 	// Toggles first: one line each, and they all behave the same way.
 	toggle := func(fn func(*clientSettings)) {
@@ -281,6 +335,23 @@ func (u *natUI) actionSetting(id string) {
 	case "set:autoconnect":
 		toggle(func(s *clientSettings) { s.AutoConnect = !s.AutoConnect })
 		return
+	case "set:rank":
+		next := rankSpeed
+		if u.m.set.EndpointRank == rankSpeed {
+			next = rankPing
+		}
+		toggle(func(s *clientSettings) { s.EndpointRank = next })
+		label := tr("延迟优先")
+		if next == rankSpeed {
+			label = tr("速度优先")
+		}
+		u.addLog(trf("节点排序已切换为「%s」", label), false)
+		if u.m.connected && !u.m.working && !u.m.connecting {
+			if u.confirm(tr("节点排序已更改"), tr("需要重新连接才能生效。现在重连？")) {
+				u.reconnectForPreset()
+			}
+		}
+		return
 	}
 
 	if v, ok := strings.CutPrefix(id, "pickcapture:"); ok {
@@ -292,16 +363,7 @@ func (u *natUI) actionSetting(id string) {
 			// Stored first: the choice survives either answer, so a user who
 			// relaunches later gets the mode they picked.
 			toggle(func(s *clientSettings) { s.CaptureMode = v })
-			if u.confirm(tr("TUN 模式需要管理员权限"),
-				tr("现在以管理员身份重启程序？重启后 TUN 模式即可生效。")) {
-				if err := relaunchElevated(); err != nil {
-					u.addLog(tr("以管理员身份重启失败: ")+err.Error(), true)
-				} else {
-					u.quitNow()
-				}
-			} else {
-				u.addLog(tr("TUN 模式需要管理员权限：设置已保存，以管理员身份重新运行后生效"), true)
-			}
+			u.offerTunElevation()
 			return
 		}
 		toggle(func(s *clientSettings) { s.CaptureMode = v })

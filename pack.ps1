@@ -45,10 +45,11 @@ if (-not $SkipBuild) {
     # Environment: keep Go caches inside the workspace when unset outside.
     # Caches live in the workspace root, next to warp-client/. Resolve them
     # from this script's location so a moved repo or changed drive still builds.
-    $ws = Split-Path -Parent $here
-    if (-not $env:GOMODCACHE) { $env:GOMODCACHE = Join-Path $ws '.gomod' }
-    if (-not $env:GOCACHE)    { $env:GOCACHE    = Join-Path $ws '.gocache' }
-    if (-not $env:GOPATH)     { $env:GOPATH     = Join-Path $ws '.gopath' }
+    # Environment: reuse the machine's Go caches. They must NOT be seeded inside
+    # the workspace: doing that created a 1.5 GB .gomod/.gocache pair next to the
+    # repo on every fresh checkout, which then had to be cleaned up by hand and
+    # made the repository look dirty. Go already defaults to a sensible per-user
+    # location, so only set GOPROXY here and let Go pick the rest.
     if (-not $env:GOPROXY)    { $env:GOPROXY    = 'https://goproxy.cn,direct' }
     $env:GOOS = 'windows'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
 
@@ -70,7 +71,12 @@ if (-not $SkipBuild) {
     # require themed common controls or NewMainWindow fails with
     # "TTM_ADDTOOL failed" at startup. rsrc is installed via
     #   go install github.com/akavel/rsrc@latest
-    $rsrc = Join-Path $env:GOPATH 'bin\rsrc.exe'
+    # rsrc is resolved from wherever go install put it (the per-user GOPATH),
+    # not from a workspace-local one. When it is absent the committed .syso is
+    # reused as-is, which keeps a clean checkout buildable without installing
+    # anything extra.
+    $goBin = (& go env GOPATH 2>$null | Select-Object -First 1)
+    $rsrc = if ($goBin) { Join-Path $goBin 'bin\rsrc.exe' } else { '' }
     $syso = Join-Path $here 'rsrc_windows_amd64.syso'
     $icoArgs = @()
     if (Test-Path (Join-Path $here 'logo.ico')) { $icoArgs = @('-ico', (Join-Path $here 'logo.ico')) }
@@ -164,6 +170,38 @@ foreach ($g in @('geosite.dat', 'geoip.metadb')) {
     } else {
         Write-Host "no core\${g}: the bypass preset will download it on first use"
     }
+}
+
+# Validate the bundled databases with the bundled core. A truncated
+# geosite.dat passes every size check but makes mihomo abort when the bypass
+# preset loads geolocation-!cn, which then reads as "TUN cannot start".
+$geoCore = Join-Path $root 'core\mihomo.exe'
+$geoProbe = Join-Path $root 'core\.geo-probe.yaml'
+if ((Test-Path $geoCore) -and (Test-Path (Join-Path $root 'core\geosite.dat'))) {
+    @'
+mixed-port: 0
+mode: rule
+log-level: silent
+ipv6: false
+proxies:
+  - name: PROBE
+    type: socks5
+    server: 127.0.0.1
+    port: 9
+rules:
+  - GEOSITE,cn,DIRECT
+  - GEOSITE,geolocation-!cn,PROBE
+  - GEOIP,CN,DIRECT
+  - MATCH,DIRECT
+'@ | Set-Content -Path $geoProbe -Encoding utf8
+    $geoOut = & $geoCore -t -d (Join-Path $root 'core') -f $geoProbe 2>&1
+    $geoOK = ($LASTEXITCODE -eq 0)
+    Remove-Item $geoProbe -Force -ErrorAction SilentlyContinue
+    if (-not $geoOK) {
+        $geoOut | Select-Object -Last 10 | ForEach-Object { Write-Host $_ }
+        throw "geosite.dat 校验失败：mihomo -t 未能加载 geolocation-!cn"
+    }
+    Write-Host "geo data validated by core (cn + geolocation-!cn)"
 }
 
 # Psiphon exit sidecar (V1): bundled when present. Both the executable and the

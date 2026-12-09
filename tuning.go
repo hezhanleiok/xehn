@@ -17,14 +17,19 @@ const (
 	rankPing  = "ping"
 	rankSpeed = "speed"
 
-	// Shipped MASQUE transport defaults. Optionizing them (S1-5) must not change
-	// what an untouched install renders.
+	// Shipped MASQUE and WireGuard transport defaults. Optionizing them (S1-5)
+	// must not change what an untouched MASQUE install renders, while WireGuard
+	// defaults to mips + bbr when supported by the running core so packet loss
+	// does not collapse cwnd under CUBIC.
 	defaultIPStack = "gvisor"
+	defaultWGStack = "mips"
 	defaultCC      = "bbr"
 
 	// endpointRankProbeCount caps how many top ping-ranked candidates the speed
 	// ranking measures, so opting in costs seconds rather than a full speedtest.
+	// MASQUE H3 spans 7 ports per IP, so give it a wider probe budget.
 	endpointRankProbeCount = 4
+	masqueRankProbeCount   = 8
 
 	// speedTierRatio is how far apart two measured throughputs must be to count
 	// as different tiers. Within a tier, loss and latency decide — a 5% speed
@@ -55,10 +60,19 @@ func normalizeCC(v string) string {
 	return defaultCC
 }
 
-// effectiveStack / effectiveCC resolve what the renderer emits: the normalized
-// option value, or the shipped default when unset.
-func effectiveStack(o options) string { return normalizeStack(o.ipStack) }
-func effectiveCC(o options) string    { return normalizeCC(o.congestion) }
+// effectiveStack / effectiveWGStack / effectiveCC resolve what the renderer
+// emits: the normalized option value, or the shipped default when unset.
+func normalizeWGStack(v string) string {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "mips", "gvisor", "auto":
+		return strings.ToLower(strings.TrimSpace(v))
+	}
+	return defaultWGStack
+}
+
+func effectiveStack(o options) string   { return normalizeStack(o.ipStack) }
+func effectiveWGStack(o options) string { return normalizeWGStack(o.wgStack) }
+func effectiveCC(o options) string      { return normalizeCC(o.congestion) }
 
 // overrideTuningFromEnv applies the hidden A/B switches (S1-5): an env var wins
 // over the persisted choice so a transport or the ranking mode can be flipped
@@ -70,6 +84,9 @@ func overrideTuningFromEnv(o *options) {
 	}
 	if v := os.Getenv("WARP_IP_STACK"); v != "" {
 		o.ipStack = normalizeStack(v)
+	}
+	if v := os.Getenv("WARP_WG_STACK"); v != "" {
+		o.wgStack = normalizeWGStack(v)
 	}
 	if v := os.Getenv("WARP_CC"); v != "" {
 		o.congestion = normalizeCC(v)
@@ -88,6 +105,7 @@ var (
 	tuneGlobals     bool
 	tuneGlobalsSeen bool
 	tuneStackCC     = map[string]bool{}
+	tuneWGStackCC   = map[string]bool{}
 )
 
 func tuningGlobalsSupported(bin, workDir string) bool {
@@ -98,7 +116,7 @@ func tuningGlobalsSupported(bin, workDir string) bool {
 	defer tuneMu.Unlock()
 	key := coreFileKeyOf(bin)
 	if tuneKey != key {
-		tuneKey, tuneGlobalsSeen, tuneStackCC = key, false, map[string]bool{}
+		tuneKey, tuneGlobalsSeen, tuneStackCC, tuneWGStackCC = key, false, map[string]bool{}, map[string]bool{}
 	}
 	if tuneGlobalsSeen {
 		return tuneGlobals
@@ -120,7 +138,7 @@ func stackCCSupported(bin, workDir, stack, cc string) bool {
 	defer tuneMu.Unlock()
 	key := coreFileKeyOf(bin)
 	if tuneKey != key {
-		tuneKey, tuneGlobalsSeen, tuneStackCC = key, false, map[string]bool{}
+		tuneKey, tuneGlobalsSeen, tuneStackCC, tuneWGStackCC = key, false, map[string]bool{}, map[string]bool{}
 	}
 	combo := stack + "/" + cc
 	if v, seen := tuneStackCC[combo]; seen {
@@ -136,19 +154,53 @@ func stackCCSupported(bin, workDir, stack, cc string) bool {
 	return supported
 }
 
+func wgStackCCSupported(bin, workDir, stack, cc string) bool {
+	if bin == "" {
+		return true
+	}
+	tuneMu.Lock()
+	defer tuneMu.Unlock()
+	key := coreFileKeyOf(bin)
+	if tuneKey != key {
+		tuneKey, tuneGlobalsSeen, tuneStackCC, tuneWGStackCC = key, false, map[string]bool{}, map[string]bool{}
+	}
+	combo := stack + "/" + cc
+	if v, seen := tuneWGStackCC[combo]; seen {
+		return v
+	}
+	ok, ran, _ := core.TestConfigDetail(bin, workDir, []byte(wgTuningYAML(stack, cc)))
+	supported := !ran || ok
+	tuneWGStackCC[combo] = supported
+	return supported
+}
+
 // resolveTuning folds the capability gate into the options a connect renders
 // with: it enables the additive globals only when the core takes them, and
 // falls back to the shipped stack/cc when a chosen override is unsupported.
 func resolveTuning(o *options, bin, workDir string) {
 	o.tuningsOK = tuningGlobalsSupported(bin, workDir)
 	stack, cc := effectiveStack(*o), effectiveCC(*o)
-	if stack == defaultIPStack && cc == defaultCC {
+	if stack != defaultIPStack || cc != defaultCC {
+		if !stackCCSupported(bin, workDir, stack, cc) {
+			stageMsg(fmt.Sprintf("核心不支持 ip-stack=%s / congestion=%s，回退到 %s/%s", stack, cc, defaultIPStack, defaultCC))
+			o.ipStack, o.congestion = defaultIPStack, defaultCC
+			cc = defaultCC
+		}
+	}
+	wgStack := effectiveWGStack(*o)
+	if wgStackCCSupported(bin, workDir, wgStack, cc) {
+		o.wgStackOK = true
 		return
 	}
-	if !stackCCSupported(bin, workDir, stack, cc) {
-		stageMsg(fmt.Sprintf("核心不支持 ip-stack=%s / congestion=%s，回退到 %s/%s", stack, cc, defaultIPStack, defaultCC))
-		o.ipStack, o.congestion = defaultIPStack, defaultCC
+	if wgStack != defaultWGStack || cc != defaultCC {
+		if wgStackCCSupported(bin, workDir, defaultWGStack, defaultCC) {
+			stageMsg(fmt.Sprintf("核心不支持 WireGuard ip-stack=%s / congestion=%s，回退到 %s/%s", wgStack, cc, defaultWGStack, defaultCC))
+			o.wgStack, o.congestion = defaultWGStack, defaultCC
+			o.wgStackOK = true
+			return
+		}
 	}
+	o.wgStackOK = false
 }
 
 // tuningGlobalsYAML is a parseable config carrying the additive globals and a
@@ -200,4 +252,28 @@ func masqueTuningYAML(stack, cc string) (string, error) {
 	fmt.Fprintf(&b, "    congestion-controller: %s\n    ip-stack:\n      mode: %s\n", cc, stack)
 	b.WriteString("rules:\n  - MATCH,PROBE\n")
 	return b.String(), nil
+}
+
+func wgTuningYAML(stack, cc string) string {
+	var b strings.Builder
+	b.WriteString(`proxies:
+  - name: "PROBE"
+    type: wireguard
+    private-key: ` + probeWGPrivateKey + `
+    ip: 172.16.0.2
+    peers:
+      - server: 162.159.192.1
+        port: 2408
+        public-key: ` + probeWGPublicKey + `
+        allowed-ips: ['0.0.0.0/0']
+        persistent-keepalive: 25
+    mtu: 1280
+    udp: true
+    ip-stack:
+      mode: ` + stack + "\n")
+	if cc != "" && stack != "gvisor" {
+		fmt.Fprintf(&b, "      congestion-controller: %s\n", cc)
+	}
+	b.WriteString("rules:\n  - MATCH,PROBE\n")
+	return b.String()
 }

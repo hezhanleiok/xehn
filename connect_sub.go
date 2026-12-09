@@ -238,11 +238,28 @@ func reapStaleSession(cDir string, opts options) {
 	if err != nil {
 		return
 	}
+	// The resolver guard is not covered by the proxy snapshot: it is a TUN-only
+	// adapter mutation, and a session that died while guarded leaves the
+	// physical adapters pointed at a tunnel that no longer exists. Before the
+	// new session rewrites them, put them back — otherwise a subscription
+	// connect inherits a machine that cannot resolve anything.
+	restoreHostDNS()
+	// Same reasoning for the adapter a dead TUN session left installed: it
+	// occupies the stable device name this connect is about to reuse, and
+	// nothing else will ever remove it. The new session is not up yet, so no
+	// one can be holding it open.
+	reapOwnTunAdapters()
 	if st.Connected && !st.TUN && len(st.ProxySnap) > 0 {
 		var snap core.ProxySnapshot
 		if json.Unmarshal(st.ProxySnap, &snap) == nil {
 			_ = core.UnsetSystemProxy(&snap)
 		}
+	}
+	// A host proxy naming our port is ours whatever the TUN flag says — the
+	// previous session may have been a system-proxy one, and this connect is
+	// about to point the same port at a brand new core.
+	if st.MixedPort > 0 && core.SystemProxyEnabledAt(st.MixedPort) {
+		_ = core.ClearSystemProxy()
 	}
 	if st.CorePID > 0 {
 		if kerr := core.KillByPID(st.CorePID, core.CoreInDir(cDir)); kerr == nil {
@@ -398,4 +415,30 @@ func subscriptionFronts(s clientSettings) []string {
 		}
 	}
 	return out
+}
+
+// applySubscriptionURL imports a Clash subscription into this run so the CLI can
+// exercise mode B. The GUI does this through the node page, which writes the
+// result into settings.json; a headless connect has no import step at all, so
+// `connect -sub URL` would otherwise have nothing to render.
+//
+// It deliberately keeps the result in opts and never saves settings: a test run
+// must not repoint a user's installed client at a test subscription.
+func applySubscriptionURL(ctx context.Context, opts *options) error {
+	stageMsg("订阅模式：正在获取订阅…")
+	body, err := FetchSubscription(ctx, opts.subURL, defaultFetchTimeout)
+	if err != nil {
+		return fmt.Errorf("订阅模式：%w", err)
+	}
+	parsed, err := ParseSubscription(body)
+	if err != nil {
+		return fmt.Errorf("订阅模式：解析订阅失败：%w", err)
+	}
+	if len(parsed.Proxies) == 0 {
+		return fmt.Errorf("订阅模式：订阅里没有可用节点")
+	}
+	opts.connMode = "subscription"
+	opts.customProxies = parsed.Proxies
+	stageMsg(fmt.Sprintf("订阅模式：已导入 %d 个节点（来源 %s）", len(parsed.Proxies), parsed.Source))
+	return nil
 }

@@ -79,6 +79,16 @@ type ProxySnapshot struct {
 	AutoDetect    uint32 `json:"auto_detect,omitempty"`
 }
 
+// ReadProxySnapshot returns the machine proxy exactly as it is right now.
+//
+// It exists so callers that are about to change the proxy can preserve what was
+// there without going through SetSystemProxy — notably tests, whose cleanup
+// used to write a zero snapshot and switch off whatever client the developer
+// was running.
+func ReadProxySnapshot() *ProxySnapshot {
+	return readProxySnapshot()
+}
+
 // readProxySnapshot captures the current WinINET values through a read-only
 // open. Guarding software blocks the write, not the read, so even on a
 // locked-down machine the connect still gets its restore baseline; a failed
@@ -806,6 +816,18 @@ func RemoveLanFirewall(port int) {
 	}
 }
 
+// RestoreSystemDNSElevated runs the resolver-guard restore through the elevated
+// helper. Adapter DNS needs elevation to change and to undo, so a client that
+// was started without it cannot undo a guard an elevated session installed —
+// the record then sits on disk with the adapters still pointed at a tunnel that
+// is gone. Same one-UAC-prompt contract as RestoreSystemProxyElevated.
+func RestoreSystemDNSElevated(statePath string) error {
+	if statePath == "" {
+		return nil
+	}
+	return helperCommand(map[string]any{"cmd": "dns-restore", "path": statePath})
+}
+
 // RestoreSystemProxyElevated restores a snapshot through the elevated daemon.
 func RestoreSystemProxyElevated(snap *ProxySnapshot) error {
 	if snap == nil {
@@ -883,6 +905,21 @@ func RunProxyHelper(args []string) int {
 			return 1
 		}
 		return 0
+	case "dns-restore":
+		// The resolver guard mutates adapter DNS, which needs elevation both to
+		// set and to undo. A client started non-elevated can therefore guard
+		// (it won't — see guardHostDNS) or, more importantly, fail to UNGUARD a
+		// session left by an elevated one. Without this the record sits on disk
+		// and the adapters stay pointed at a tunnel that is gone until the user
+		// happens to start the client as administrator.
+		if len(args) < 2 {
+			return 2
+		}
+		if err := RestoreSystemDNS(args[1]); err != nil {
+			fmt.Fprintln(os.Stderr, "proxy-helper dns-restore:", err)
+			return 1
+		}
+		return 0
 	}
 	return 2
 }
@@ -920,6 +957,7 @@ func handleHelperConn(conn net.Conn, token string) {
 		Cmd   string         `json:"cmd"`
 		Port  int            `json:"port"`
 		Core  string         `json:"core"`
+		Path  string         `json:"path"`
 		Snap  *ProxySnapshot `json:"snap"`
 	}
 	if json.NewDecoder(conn).Decode(&req) != nil || req.Token != token {
@@ -934,6 +972,8 @@ func handleHelperConn(conn net.Conn, token string) {
 		err = UnsetSystemProxy(req.Snap)
 	case "firewall":
 		err = addLanFirewallRule(req.Port, req.Core)
+	case "dns-restore":
+		err = RestoreSystemDNS(req.Path)
 	default:
 		err = fmt.Errorf("unknown cmd %q", req.Cmd)
 	}

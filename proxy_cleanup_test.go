@@ -17,11 +17,17 @@ import (
 // so it is safe to run on a normal desktop.
 func TestClearProxyIfOursRemovesDeadProxy(t *testing.T) {
 	const port = 17999
+	// Capture the developer's own proxy before writing anything: the cleanup
+	// below is a zero snapshot, and restoring that over someone's v2rayN turns
+	// their proxy off. preserveProxyOnCleanup exists for exactly this.
+	restore := preserveProxyOnCleanup(t)
+	defer restore()
+
 	before, err := core.SetSystemProxy(port)
 	if err != nil {
 		t.Skipf("cannot write the system proxy on this machine: %v", err)
 	}
-	defer func() { _ = core.UnsetSystemProxy(before) }()
+	_ = before // the preserved snapshot above is the authoritative restore
 
 	if !core.SystemProxyEnabledAt(port) {
 		t.Skip("proxy write did not take effect (blocked by security software)")
@@ -39,11 +45,14 @@ func TestClearProxyIfOursRemovesDeadProxy(t *testing.T) {
 // just because our cleanup ran.
 func TestClearProxyIfOursLeavesForeignProxyAlone(t *testing.T) {
 	const foreign = 18080
+	restore := preserveProxyOnCleanup(t)
+	defer restore()
+
 	before, err := core.SetSystemProxy(foreign)
 	if err != nil {
 		t.Skipf("cannot write the system proxy on this machine: %v", err)
 	}
-	defer func() { _ = core.UnsetSystemProxy(before) }()
+	_ = before
 
 	if !core.SystemProxyEnabledAt(foreign) {
 		t.Skip("proxy write did not take effect (blocked by security software)")

@@ -212,6 +212,12 @@ func logStartupDiagnostics() {
 		fmt.Sprintf("WARP_CLIENT_HOME=%q", os.Getenv("WARP_CLIENT_HOME")),
 		fmt.Sprintf("appDir=%q err=%v", home, herr),
 		fmt.Sprintf("coreDir=%q err=%v", cDir, cerr),
+		// Elevation is the first thing to check when TUN "does not work": the
+		// adapter is created by the core with this process's token, so a
+		// medium-integrity start can never bring TUN up no matter what the
+		// settings say. Reading it off the log beats inferring it from a
+		// failure three steps later.
+		fmt.Sprintf("elevated=%v pid=%d successor=%d", core.IsElevated(), os.Getpid(), successorPID),
 	}
 	if eerr == nil {
 		lines = append(lines, fmt.Sprintf("exe=%q exeDirWritable=%v", exe, dirWritable(filepath.Dir(exe))))
@@ -231,6 +237,15 @@ func logStartupDiagnostics() {
 			}
 		}
 		lines = append(lines, fmt.Sprintf("geodataReady=%v", core.GeoDataReady(cDir)))
+		// Ready is a size check; Valid is the core actually parsing the
+		// databases. The two disagree exactly when a file was truncated, which
+		// is the failure that used to surface as "TUN cannot start".
+		if verr := core.GeoDataValidCached(cDir); verr != nil {
+			lines = append(lines, fmt.Sprintf("geodataValid=false err=%v", verr))
+		} else {
+			lines = append(lines, "geodataValid=true")
+		}
+		lines = append(lines, fmt.Sprintf("proxyMode=%s", loadSettings().ProxyMode))
 		for _, n := range core.GeoDataNames() {
 			p := filepath.Join(cDir, n)
 			if fi, err := os.Stat(p); err != nil {
@@ -238,6 +253,26 @@ func logStartupDiagnostics() {
 			} else {
 				lines = append(lines, fmt.Sprintf("geo %s: %d bytes", n, fi.Size()))
 			}
+		}
+	}
+	// Where the device identity actually lives. "Not registered" on a machine
+	// that registered yesterday is almost always this line pointing at an empty
+	// folder after an upgrade, not a network fault.
+	if p, aerr := accountPath(); aerr != nil {
+		lines = append(lines, fmt.Sprintf("account=ERR %v", aerr))
+	} else if fi, serr := os.Stat(p); serr != nil {
+		lines = append(lines, fmt.Sprintf("account=%q missing backup=%q", p, accountBackupPath()))
+	} else {
+		lines = append(lines, fmt.Sprintf("account=%q size=%d mtime=%s", p, fi.Size(), fi.ModTime().Format("2006-01-02 15:04")))
+	}
+	// A guard record on disk means the adapters were pointed at the tunnel's
+	// resolvers and never put back — the repair happens at startup, so this line
+	// is how a "DNS still looks wrong" report is checked against reality.
+	if p := dnsGuardPath(); p != "" {
+		if _, err := os.Stat(p); err == nil {
+			lines = append(lines, fmt.Sprintf("dnsGuard=active record=%q", p))
+		} else {
+			lines = append(lines, "dnsGuard=off")
 		}
 	}
 	lines = append(lines, "=== end diagnostics ===")

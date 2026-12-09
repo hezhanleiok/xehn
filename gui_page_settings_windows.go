@@ -19,7 +19,7 @@ const (
 	setCardGap  = 14.0
 	setConnBase = 252.0 // LAN sharing off: no credential rows at all
 	setConnLan  = 376.0 // sharing on: + two credential rows and the hint line
-	setRoutingH = 300.0
+	setRoutingH = 352.0
 	setExitH    = 392.0
 )
 
@@ -408,6 +408,11 @@ func (u *natUI) paintSetRouting(c *walk.Canvas, x, y, w float64) {
 	cy := u.card(c, x, y, w, setRoutingH, tr("分流规则"))
 	s := u.m.set
 	u.presetRow(c, x, cy, w)
+	// WARP endpoint scan ranks by latency by default; speed-first measures the
+	// top candidates and picks the faster exit. It costs a few extra seconds
+	// per scan, which is the trade this row exposes.
+	u.rowToggle(c, x, cy+52, w, "set:rank", tr("节点排序"),
+		tr("速度优先：多花几秒测速，换取更快的出口"), s.EndpointRank == rankSpeed, true)
 
 	// The WARP endpoint pin means nothing in subscription mode — the front node
 	// is picked on the mode page — so the field is inert there instead of
@@ -417,15 +422,15 @@ func (u *natUI) paintSetRouting(c *walk.Canvas, x, y, w float64) {
 	if subMode {
 		nodeVal, nodePh = "", tr("订阅模式：前置节点在模式页选择")
 	}
-	u.rowEditState(c, x, cy+52, w, "set:picknode", tr("默认节点"), nodeVal, nodePh, !subMode)
+	u.rowEditState(c, x, cy+104, w, "set:picknode", tr("默认节点"), nodeVal, nodePh, !subMode)
 
 	listsOn := s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect
-	u.rowEditState(c, x, cy+104, w, "set:domdirect", tr("直连域名"),
+	u.rowEditState(c, x, cy+156, w, "set:domdirect", tr("直连域名"),
 		s.DomainDirect, tr("域名后缀，如 example.com"), listsOn && s.ProxyMode != modeBlacklist)
-	u.rowEditState(c, x, cy+156, w, "set:domproxy", tr("代理域名"),
+	u.rowEditState(c, x, cy+208, w, "set:domproxy", tr("代理域名"),
 		s.DomainProxy, tr("域名后缀，如 example.com"), listsOn)
 
-	u.txt(c, x+16, cy+204, w-32, 36, presetHint(s.ProxyMode), u.f.f8, th.faint)
+	u.txt(c, x+16, cy+256, w-32, 36, presetHint(s.ProxyMode), u.f.f8, th.faint)
 }
 
 // presetRow is the routing-preset dropdown, laid out like the other rows.
@@ -534,10 +539,8 @@ func (u *natUI) paintSetExit(c *walk.Canvas, x, y, w float64) {
 	v6OK := u.exitV6OK()
 	psiOK := u.exitOK() && v6OK
 	psiSub := tr("先连基础协议，再叠加 Psiphon 出口")
-	if !v6OK {
-		psiSub = tr("仅 IPv6 下不可用：Psiphon 服务器经 IPv4 出网")
-	} else if !u.exitOK() {
-		psiSub = tr("链式协议（双层隧道）下不可叠加 Psiphon")
+	if r := u.exitBlockReason("psiphon"); r != "" {
+		psiSub = r
 	}
 	u.rowToggle(c, x, cy, w, "psiphon", tr("Psiphon 出口"), psiSub, u.m.psiphon, psiOK)
 	u.txt(c, x+16, cy+56, 120, 20, tr("出口地区"), u.f.f10, th.text)
@@ -549,15 +552,8 @@ func (u *natUI) paintSetExit(c *walk.Canvas, x, y, w float64) {
 	// tunnel disables it outright.
 	ovpnOK := psiOK && u.protoOK(probeOpenVPNProto)
 	ovpnSub := tr("经 VPN Gate 公共节点出站（仅 IPv4）")
-	if !ovpnOK {
-		switch {
-		case !v6OK:
-			ovpnSub = tr("仅 IPv6 下不可用：VPN Gate 中继只有 IPv4")
-		case !u.exitOK():
-			ovpnSub = tr("链式协议（双层隧道）下不可叠加 OpenVPN")
-		default:
-			ovpnSub = tr("当前核心不支持 OpenVPN 出站")
-		}
+	if r := u.exitBlockReason("openvpn"); r != "" {
+		ovpnSub = r
 	}
 	u.rowToggle(c, x, cy+104, w, "openvpn", tr("OpenVPN 出口"), ovpnSub, u.m.openvpn, ovpnOK)
 	u.txt(c, x+16, cy+160, 120, 20, tr("出口地区"), u.f.f10, th.text)
@@ -727,7 +723,7 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 		{tr("内核来源"), shortURL(coreRepoURL + "/releases")},
 	},
 		aboutAct{"upd:refresh", tr("重新探测内核"), false, !u.m.coreBusy},
-		aboutAct{"upd:core", tr("检查/下载内核"), true, !u.m.coreBusy},
+		aboutAct{"upd:core", tr("检查/升级内核"), true, !u.m.coreBusy},
 	)
 
 	updID, updLabel := "upd:check", tr("检查更新")

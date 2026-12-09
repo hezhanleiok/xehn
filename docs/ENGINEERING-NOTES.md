@@ -365,7 +365,105 @@ v2rayN / FlClash 会按自己的节奏重写 WinINET。检测到后：
 | `ProxyEnable=1` 但服务器是别人 | 被抢占 | 结束会话 |
 | `ProxyEnable=0` | 用户自己关的 | 只告警，保留会话 |
 
-### 4.4 Android 的对应问题
+### 4.4 清理清单：哪条退出路径撤掉哪一层
+
+「退出后整机没网」的排查成本极高——用户看到的是浏览器超时，不是我们的日志。
+所以每加一条**改机器状态**的代码，都要回答：谁撤它？
+
+这台机器上我们只动三样东西，**后两样是全局的**：
+
+| 层 | 作用域 | 谁改 | 撤掉的方式 |
+|---|---|---|---|
+| 系统代理（WinINET / HKCU） | 当前用户 | `SetSystemProxy` | 还原快照 → 仍指向我们则强清 |
+| 适配器 DNS（`netsh`） | **整机** | `guardHostDNS`（仅 TUN） | `restoreHostDNS` |
+| TUN 虚拟网卡（wintun 设备） | **整机设备树** | mihomo / sing-tun | `reapOwnTunAdapters`（1.1.51 起） |
+
+> ⚠️ **第三行以前写的是「核心退出即消失」，那是错的。** 实测：创建一个 wintun 适配器、
+> 正常 `Close()` 后退出，设备仍然留在系统里（`Status=Disconnected`）。
+> 关句柄不等于删设备。1.1.51 之前没有任何代码删它，于是每连一次就永久多一个
+> 「本地连接 N」——详见 4.6。
+
+不改 hosts、不改系统路由表、防火墙规则**只有 allow**（拦不住流量），
+所以「没网」只可能来自上面这张表。
+
+每一层必须被**所有**退出路径覆盖，漏一条就是一台断网的机器：
+
+| 退出路径 | 系统代理 | DNS guard | TUN 网卡 | 备注 |
+|---|---|---|---|---|
+| `runDisconnectCmd`（正常断开 / 关闭 GUI / `reconnect`） | ✓ | ✓ | ✓ | 先还原再杀核心，最后删网卡 |
+| GUI 窗口关闭 | ✓ `clearProxyIfOurs` | ✓ `restoreHostDNS` | ✓ | 10s 超时后仍执行，三处都幂等 |
+| `watchdog`（客户端被强杀） | ✓ | ✓ | — | 经由 `runDisconnectCmd` |
+| `runNativeGUI` 启动 | ✓ `healStaleProxy` | ✓ `restoreHostDNS` | ✓ `reapStaleWintun` | 自愈上一次的残留 |
+| `reapStaleSession`（每次订阅连接） | ✓ | ✓ | ✓ | 高频路径，见下 |
+| **`giveUp`（所有端点都失败）** | ✓ | ✓ | — | 曾经整段跳过 TUN 会话 |
+| `healProxyIfStale` | ✓ | — | — | 只关代理 |
+
+**曾经的三个缺口**（1.1.48 修）：`giveUp` 的代理分支是
+`if !prev.TUN && len(prev.ProxySnap) > 0`，而 DNS guard 恰恰是 **TUN-only** ——
+所以「所有端点都失败」这条路上两层一个都没撤；`reapStaleSession` 只处理代理快照，
+不碰适配器；GUI 关闭的 10s 超时分支只调 `clearProxyIfOurs`，而
+`runDisconnectCmd` 被超时放弃时跳过的正是 DNS 那一步。
+
+**提权不对称**（第四个缺口）：`guardHostDNS` 在 `!core.IsElevated()` 时直接返回，
+`netsh` 的**设与撤都要管理员**。于是提权会话能留下一个非提权启动**永远撤不掉**的
+guard——`restoreHostDNS` 打印失败、`dns-guard.json` 留在盘上、适配器一直指向
+已经消失的隧道，下次非提权启动撞同一堵墙。现在失败时走
+`RestoreSystemDNSElevated`（`proxy-helper dns-restore`，daemon 与 one-shot 两条路径），
+复用代理那边已有的单次 UAC 提示。
+
+**两条不能动的前提**：
+
+1. `dnsGuardResolvers` 必须是**真实可用的公共解析器**（`223.5.5.5` / `119.29.29.29`）。
+   这样即使客户端崩在还原之前，机器也只是「DNS 不走隧道」，不是「解析不了任何域名」。
+   **不要改成内网或已下线的地址**——那就把「慢」升级成「瘫」。
+2. `dns-guard.json` 在写第一个适配器**之前**落盘，且**只有还原成功才删**。
+   还原失败留着，下次启动重试；解析不出来的才删（否则永远卡住）。
+
+### 4.5 wintun 网卡：为什么必须删，以及怎么只删自己的
+
+**事实一：正常退出也会留下设备。** 探针实测（创建 `XEHNPROBE` → `Close()` → 退出）：
+
+```
+pnputil → SWD\Wintun\{BEBC8731-…}  Status=Disconnected  Desc="sing-tun Tunnel"
+注册表  → …\Control\Network\{类GUID}\{BEBC8731-…}\Connection\Name = "XEHNPROBE"
+```
+
+**事实二：设备名不在 `DeviceDescription` 里。** 所有 wintun 适配器的描述都是
+`sing-tun Tunnel`（那是 sing-tun 的 `TunnelType` 常量）。**按描述匹配归属永远失败**，
+而且失败得很安静：清理会报「已清理干净」，实际一个都没找到。
+
+**正确的归属来源**是注册表里的连接名：
+
+```
+HKLM\SYSTEM\CurrentControlSet\Control\Network\{4d36e972-e325-11ce-bfc1-08002be10318}
+  \{设备GUID}\Connection\Name          ← 适配器名（XEHN / 本地连接 5 / Tailscale）
+  \{设备GUID}\Connection\PnpInstanceID ← 反查 SWD\Wintun\{GUID}
+```
+
+对 `SWD\Wintun\{GUID}` 形态，GUID 就在实例 ID 里，直接读；对 `ROOT\WINTUN\NNNN`
+形态没有 GUID，只能扫 class key 用 `PnpInstanceID` 反查。
+
+**删除规则（`deletable`），两条同时满足：**
+
+1. `Started == false` —— 正在使用的**永远不删**。可能是我们自己的活隧道，
+   也可能是别人的（删了就是把别人的连接撕了）。
+2. 名字是 `XEHN` 或 `XEHN-*` —— Tailscale / WireGuard for Windows / 别人的 mihomo
+   描述完全一样，靠名字才分得清。
+
+名字解析不出来（注册表项缺失）的设备**也不删**：无法证明归属就不动。
+
+**稳定名字 + 前后清理，三处配套：**
+
+| 时机 | 做什么 | 为什么 |
+|---|---|---|
+| 连接前 | `CleanStaleWintun` | 固定名字会被上次的幽灵设备占住（`0xC0000035`），先清再复用 |
+| 退出时 | `reapOwnTunAdapters` | Close 不删设备，必须显式删 |
+| 启动时 | `reapStaleWintun` | 清理老版本 `XEHN-xxxxxx` 留下的历史残留 |
+
+**别把 `newTunDeviceName()` 改回随机名。** 它现在返回常量 `XEHN`。随机名能绕开
+`0xC0000035`，但代价是**每个会话永久多一个设备**——这正是 25 个「本地连接 N」的来源。
+
+### 4.6 Android 的对应问题
 
 Android 没有"系统代理"，但有类似残留：
 
@@ -400,6 +498,100 @@ Android 没有"系统代理"，但有类似残留：
 6. **防火墙 `program=` 没加引号** → 路径含空格（`C:\Program Files\...`）时规则静默失败
 7. **`proxy-server-nameserver:` 以 `nameserver:` 结尾** → 子串检查误判（写测试时踩到）
 8. **`mode: direct` 下用 `/proxies/{name}/delay`** → 仍然能测（API 显式指定代理，不受 mode 影响），但 `MATCH,DIRECT` 会让真实流量直连
+9. **提权重启的新副本继承了老进程的单实例互斥量** → 新副本判定"已在运行"，只把老窗口提到前台就退出。日志里表现为连着的几段 `=== startup diagnostics ===` 之后什么都没有。见第 8 节
+10. **把单实例互斥量一直握到退出清理结束** → 就是第 9 条的成因：退出路径的 `runDisconnectCmd` 最长 10s，期间互斥量还在手上
+11. **TUN 权限只在设置页拦一次** → 用户点了"连接"只看到一行红字，界面上没有任何可点的下一步
+12. **出口模式（Psiphon / OpenVPN）的连接入口漏掉了 TUN 权限检查** → 会话正常建立、验证通过、报"已连接"，然后 mihomo 才因为无权限创建设备失败，日志里只剩核心侧驱动错误
+
+---
+
+## 8. TUN 提权链路（Windows）
+
+TUN 的网卡由 core 用**本进程的令牌**创建，所以 `IsElevated()` 为假时 TUN 一定不可用。
+这条链路上有三处必须同时正确，缺一处就表现为"点了连接只有红字"：
+
+**① 新副本必须能接班。** `relaunchElevated` 用 `ShellExecuteExW` +
+`-successor-pid=<pid>` 启动镜像，旧进程随后 `quitNow()`。
+接手方在 `claimSingleInstance` 里用 `WaitForSingleObject` 等前任进程退出，
+而不是一见 `ERROR_ALREADY_EXISTS` 就放弃。
+
+**② 退出路径必须先放锁再慢慢清理。** `releaseSingleInstance()` 在
+`runDisconnectCmd` **之前**调用。反过来的话，最长 10s 的清理期间互斥量仍在手里，
+接手方一直等到超时，又退回"已在运行"。
+
+**③ 每个连接入口都要拦。** `runConnectInner`、`runConnectSubscription`、
+`runConnectPsiphon`、`runConnectOpenVPN` 四处，都在做完任何网络工作**之前**
+返回同一个错误。GUI 侧 `doConnect` 把这个错误变成"现在以管理员身份重启？"的确认框，
+并且**只有确认新副本真的起来了才退出自己**（`relaunchElevated` 会等 3s，
+新副本秒退就报错并把控制权留在当前进程，否则用户会得到一个空桌面）。
+
+诊断：`xehn.log` 的 startup diagnostics 里有一行
+`elevated=false pid=... successor=...`，先看它，别再从三步之后的失败倒推。
+
+---
+
+## 9. TUN 幽灵网卡与「绕过大陆」的两个坑
+
+### 9.1 同名网卡会撞 GUID
+
+sing-tun 在 Windows 上用
+`MD5("wintun" + deviceName)` 直接派生 wintun 设备 GUID。同一个名字永远是同一个
+GUID；会话崩溃后设备节点会以 **phantom** 形式留在
+`HKLM\SYSTEM\CurrentControlSet\Enum\SWD\WINTUN`，下一次
+`WintunCreateAdapter` 报 `0xC0000035`（"Cannot create a file when that file
+already exists"），而 `WintunOpenAdapter` 又打不开一个不存在的设备。
+
+实测：`MD5("wintun" + "Meta")` = `{0AFD3ED9-02C8-0811-124D-1682118B6574}`，
+与机器上幽灵设备 `Meta Tunnel` 的 InstanceId 完全一致。mihomo 的默认
+`device` 是 `Meta`，所以每次都会撞上它。
+
+**1.1.37–1.1.50 的做法**：每次连接生成 `tun.device: XEHN-xxxxxx`（`newTunDeviceName`）。
+名字变 → GUID 变 → 绕开幽灵设备。
+
+> 🚨 **这个做法已被推翻，不要再改回去。** 它绕开幽灵设备的代价是：
+> 旧设备从此**没有任何代码会再打开它，也就永远不会被删除**。
+> 而实测证明关句柄不删设备（见 4.5），所以**每连一次就永久多一个「本地连接 N」**。
+> 一位用户因此攒了 25 个 wintun 设备。
+>
+> **现在的做法（1.1.51+）**：固定名字 `XEHN`，靠**连接前清理**（`CleanStaleWintun`）
+> 解决同名撞车，靠**退出时删除**（`reapOwnTunAdapters`）解决残留。
+> 只有清理失败（设备删不掉、名字仍被占）时才回退到随机名 —— 宁可多一个网卡，
+> 也不能连不上网。
+
+**另一个坑**：mihomo 把 TUN 创建失败当**非致命**错误——日志里一行
+`Start TUN listening error`，进程继续提供 mixed 端口。于是 `WaitReady`
+和隧道验证都通过，客户端报"已连接"，但系统流量根本没被接管。现在 GUI
+通过 `coreTap` 抓这一行，在连接结果里单独报错；同时 `xehn.log` 会记录
+`[core] ... level=error ...`，下次不用再靠猜。
+
+### 9.2 预设只在重连时生效
+
+`proxy_mode` 是渲染期参数：改了设置但不断开重连，运行中的 core 仍用旧配置。
+设置页的 `setDirty` 只显示一行小字，很容易被忽略。
+
+现在 `pickpreset:` 会：
+1. 把 `规则预设已切换为「…」` 写进日志面板；
+2. 如果当前已连接，弹确认框"需要重新连接才能生效。现在重连？"，确认后
+   走 `reconnectForPreset()`（断开 → 重连）。
+
+`xehn.log` 里每个会话有一行
+`[connect] preset=bypass tun=true device=XEHN-xxxxxx`，排查"分流没生效"
+先看它，而不是看设置页显示什么。
+
+### 9.3 Geo 数据：大小不等于完整
+
+`GeoDataReady` 只查文件大小；一个被截断的 `geosite.dat` 仍然能过 512KB 下限，
+但 mihomo 在加载 `geolocation-!cn` 时会 fatal（`invalid wire-format data`）。
+「绕过大陆」恰好要用这个分类，于是表现为"选了绕过大陆就连不上/TUN 起不来"。
+
+现在：
+- `core.GeoDataValid` 用 `mihomo -t -d <dir> -f <probe>` 真正解析
+  `geosite:cn` + `geosite:geolocation-!cn` + `geoip:cn`，结果按文件
+  size+mtime 缓存；
+- `DownloadGeoData` 发现现有文件解析失败会**重新下载覆盖**，不再因为
+  "大小够了"就跳过；
+- `pack.ps1` 在打包时跑同一个探针，坏数据直接中止打包；
+- startup diagnostics 多两行 `geodataValid=...` 和 `proxyMode=...`。
 
 ---
 
@@ -418,3 +610,18 @@ gofmt -l .              # 期望：无输出
 3. 强杀进程 → 重启 → 检查代理**是否被自愈**
 4. 订阅测速 → 看日志里 `probe group ok: N/M` 和每个失败节点的原因
 5. DNS 检测站 → 对照 2.5 判断真假泄露
+6. TUN + 开了 DNS 保护 → 连接后**强杀客户端和核心**，然后看两件事：
+   - `Get-DnsClientServerAddress` 里物理网卡是否还指向隧道 DNS（`dns-guard.json` 还在？）
+   - `Get-NetAdapter | ? Name -like 'XEHN*'` 是否为 0
+   > 这两项是「退出后整机没网」的唯一真实来源，见 4.4。
+7. 系统代理模式连一次 → 断开 → 换 TUN 模式连 → 断开 → **代理必须干净**
+   （混合会话最容易漏，`giveUp` / `reapStaleSession` 都是为它补的）
+8. **TUN 连一次 → 正常 `disconnect` → wintun 设备必须归零**（1.1.51 起）：
+
+   ```powershell
+   (pnputil /enum-devices /class Net /format xml |
+     Select-String 'WINTUN').Count      # 期望 0
+   ```
+
+   连**三次**再断开，仍然要是 0。设备名必须始终是 `XEHN`，不能出现 `XEHN-xxxxxx`
+   —— 出现就说明「连接前清理」没生效，退化成了每次新建。见 4.5。

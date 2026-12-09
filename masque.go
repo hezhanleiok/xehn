@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -415,7 +416,12 @@ func (t *masqueTunnel) samePeer(endpoint string) bool {
 var muteLibLog sync.Once
 
 func newMasqueTunnel(h2 bool) (*masqueTunnel, error) {
-	muteLibLog.Do(func() { log.SetOutput(io.Discard) })
+	muteLibLog.Do(func() {
+		// Only mute stderr in CLI/TUI runs so GUI file logging stays intact.
+		if log.Writer() == os.Stderr {
+			log.SetOutput(io.Discard)
+		}
+	})
 	if masqueAcct == nil {
 		return nil, fmt.Errorf("no MASQUE device in the account file: run \"xehn register\" again")
 	}

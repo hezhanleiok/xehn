@@ -156,9 +156,26 @@ var commands = []command{
 		run:   runStatusCmd,
 	},
 	{
-		name:  "list",
-		brief: "show cached scan results",
+		name:  "fix-tun",
+		brief: "remove leftover wintun adapters from crashed TUN sessions",
 		intro: []string{
+			"Every TUN session creates a wintun adapter with a fresh random name,",
+			"so a session that dies without cleanup leaves its adapter behind and",
+			"nothing ever removes it. They accumulate as 本地连接 N in the Windows",
+			"Network Connections window and, at enough of them, the list is unusable",
+			"and new sessions slow down.",
+			"",
+			"Lists them first and removes them only with -y. Refuses to run while a",
+			"session is connected: removing a device a live core holds open would",
+			"tear the interface out from under it. Needs administrator rights.",
+		},
+		groups: []flagGroup{connectGroup},
+		setup:  setupFixTunFlags,
+		run:    runFixTunCmd,
+	},
+	{
+		name:  "list",
+		brief: "show cached scan results",		intro: []string{
 			"Lists every cached endpoint from the last scan of this protocol,",
 			"newest scan first. Use -p to pick the protocol.",
 		},
@@ -205,6 +222,12 @@ func main() {
 	// directory to the folder the executable lives in so account, cache, core
 	// and config stay self-contained in the extracted ZIP.
 	ensurePortableHome()
+
+	// An elevated relaunch carries -successor-pid=<pid>. It is consumed here,
+	// before the subcommand dispatch, because it is a flag on a no-subcommand
+	// launch and would otherwise be read as a command name ("unknown command
+	// \"-successor-pid=1234\"").
+	stripSuccessorArg()
 
 	if len(os.Args) < 2 {
 		// No subcommand = double-click launch → GUI dashboard.

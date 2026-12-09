@@ -236,6 +236,13 @@ func mihomoAddr(v4, v6, family string) []kv {
 	}
 }
 
+func ipVersionForFamily(family string) string {
+	if family != famV4 {
+		return "ipv6-prefer"
+	}
+	return ""
+}
+
 // mihomo lists proxies by name, so several warpscout configs pasted into one
 // file have to differ by protocol. The endpoint address stays out of it: the run
 // already picked the single best one, and the name would go stale on the next scan.
@@ -356,12 +363,26 @@ func mihomoOpenVPNProxy(p ovpnProfile, capMTU int) []kv {
 	if p.MTU > 0 {
 		out = append(out, kv{k: "mtu", v: p.MTU})
 	}
-	if p.Ping > 0 {
-		out = append(out, kv{k: "ping", v: p.Ping})
+	// Keepalive is what turns a silent relay into a visible failure. VPN Gate
+	// profiles ship neither of these (all 97 cached nodes were checked), and
+	// mihomo only spawns its watchdog goroutines when they are non-zero — so
+	// without this the exit can go quiet and stay "connected" until the client's
+	// own probe gives up. A profile that does carry them wins.
+	ping := p.Ping
+	if ping <= 0 {
+		ping = openvpnPingInterval
 	}
-	if p.PingRestart > 0 {
-		out = append(out, kv{k: "ping-restart", v: p.PingRestart})
+	restart := p.PingRestart
+	if restart <= 0 {
+		restart = openvpnPingRestart
 	}
+	if restart <= ping {
+		// mihomo's watchdog compares SinceReceive against PingRestart only, so
+		// a restart window at or below the ping interval fires between two
+		// healthy pings and kills a working relay.
+		restart = ping * 6
+	}
+	out = append(out, kv{k: "ping", v: ping}, kv{k: "ping-restart", v: restart})
 	// udp: true advertises the outbound's UDP relay capability to mihomo; it is
 	// not the transport (proto is). handshake-timeout is the outbound's own
 	// ceiling, detached from the inbound's 5s dial timeout.
@@ -414,6 +435,29 @@ const (
 	// protocol — instead of relying on process detection — is what makes the
 	// loop guard deterministic (Psiphon never reaches itself).
 	psiphonUnderlayPortGap = 1
+	// openvpnPingInterval / openvpnPingRestart give the outbound the liveness
+	// watchdog VPN Gate profiles never ship.
+	//
+	// Every VPN Gate profile this client parses contains no `ping` and no
+	// `ping-restart` line (checked against all 97 cached nodes). mihomo only
+	// starts its two keepalive goroutines when those options are non-zero:
+	//
+	//	if o.config.PingRestart > 0 { go func(){ ... SinceReceive() ... } }
+	//
+	// so with the profile as-is there is NO dead-peer detection at all. The
+	// symptom is exactly the reported one: the relay goes silent a while after
+	// connecting, mihomo keeps the tunnel object alive because nothing ever
+	// reads a deadline, the health guard sees api.ipify.org time out three
+	// times, and only then does it rotate. Until that fires the window still
+	// says "已连接" over a dead exit.
+	//
+	// 10s / 60s is OpenVPN's own default pair (--ping 10 --ping-restart 120 is
+	// the usual server-side value; 60s is six missed pings, which tolerates a
+	// stalled volunteer line without waiting two minutes). PingRestart must be
+	// comfortably larger than PingInterval or the client declares itself dead
+	// between its own pings.
+	openvpnPingInterval = 10
+	openvpnPingRestart  = 60
 )
 
 // underlaySocksPort is the localhost SOCKS port reserved for Psiphon's upstream.
@@ -607,6 +651,21 @@ func nestedMTU(mtu int) int {
 	return mtu - nestedOverhead
 }
 
+// OpenVPN over UDP adds framing, crypto/HMAC and UDP/IP overhead on top of the
+// outer tunnel; 120 bytes below the base MTU avoids silent fragmentation over
+// a 1280 MASQUE or nested WireGuard carrier (1160 on the 1280 default).
+const openvpnNestedOverhead = 120
+
+func nestedOpenVPNMTU(mtu int) int {
+	if mtu <= 0 {
+		mtu = tunnelMTU
+	}
+	if m := mtu - openvpnNestedOverhead; m >= 576 {
+		return m
+	}
+	return nestedMTU(mtu)
+}
+
 func mihomoProxy(o options, name, endpoint string, run protoRun, mtu int, dns []string) ([]kv, error) {
 	host, portStr, err := net.SplitHostPort(endpoint)
 	if err != nil {
@@ -617,7 +676,15 @@ func mihomoProxy(o options, name, endpoint string, run protoRun, mtu int, dns []
 		return nil, fmt.Errorf("endpoint %q: %w", endpoint, err)
 	}
 
-	p, err := mihomoPeer(run, o.ipFamily(), host, port, effectiveStack(o), effectiveCC(o))
+	stack, cc := effectiveStack(o), effectiveCC(o)
+	if !run.isMASQUE() {
+		if o.wgStackOK {
+			stack = effectiveWGStack(o)
+		} else {
+			stack, cc = "", ""
+		}
+	}
+	p, err := mihomoPeer(run, o.ipFamily(), host, port, stack, cc)
 	if err != nil {
 		return nil, err
 	}
@@ -678,6 +745,7 @@ func mihomoPeer(run protoRun, family string, host string, port int, stack, cc st
 		// defaults are bbr/gvisor, and the connect's capability gate falls
 		// back to them when the running core rejects an override.
 		return append(p,
+			kv{"ip-version", ipVersionForFamily(family)},
 			kv{"congestion-controller", cc},
 			kv{"ip-stack", []kv{{"mode", stack}}},
 			kv{"handshake-timeout", 5},
@@ -698,7 +766,17 @@ func mihomoPeer(run protoRun, family string, host string, port int, stack, cc st
 		{"private-key", warpPrivateKey},
 	}
 	p = append(p, mihomoAddr(warpAddress, warpAddressV6, family)...)
+	if v := ipVersionForFamily(family); v != "" {
+		p = append(p, kv{"ip-version", v})
+	}
 	p = append(p, kv{"peers", [][]kv{peer}})
+	if stack != "" {
+		ipStack := []kv{{"mode", stack}}
+		if cc != "" && stack != "gvisor" {
+			ipStack = append(ipStack, kv{"congestion-controller", cc})
+		}
+		p = append(p, kv{"ip-stack", ipStack})
+	}
 	if !run.isAWG() {
 		return p, nil
 	}

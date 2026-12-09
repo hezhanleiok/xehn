@@ -67,6 +67,12 @@ const (
 	// enough that a transient outage does not blacklist a node for the session.
 	vpnGateFailTTL  = 10 * time.Minute
 	vpnGateFailName = "vpngate-failed.json"
+	// vpnGateStaleTTL is how long a relay that stopped appearing in fresh
+	// fetches stays in the merged pool. VPN Gate's list rotates: a relay that is
+	// absent from one snapshot often returns later, so dropping it on the first
+	// miss wastes a perfectly usable node. Six hours is long enough to bridge
+	// those gaps and short enough that the pool does not accumulate corpses.
+	vpnGateStaleTTL = 6 * time.Hour
 	// vpnGateLastTTL bounds the last known-good relay hint. Long enough to make
 	// a reconnect fast, short enough that a relay that disappeared from the pool
 	// is not chased after the cache has refreshed several times.
@@ -114,6 +120,10 @@ type vpnGateNode struct {
 	// ProbeErr is the short reason a row failed (端口不可达 / 握手超时 / 下载中断).
 	// A bare 「失败」 left the user unable to tell a dead relay from a slow one.
 	ProbeErr string `json:"-"`
+	// SeenAt is when this relay last appeared in a fresh fetch. It is persisted
+	// so the merged pool can age out relays that stopped showing up; a node that
+	// is only ever carried over does not get its age refreshed.
+	SeenAt *time.Time `json:"seen_at,omitempty"`
 }
 
 func (n vpnGateNode) endpoint() string { return net.JoinHostPort(n.IP, strconv.Itoa(n.Port)) }
@@ -146,6 +156,24 @@ func (n vpnGateNode) classTag() string {
 		return tr("机房")
 	}
 	return tr("家宽")
+}
+
+// transport is the protocol this relay's profile dials, as the picker shows it.
+//
+// It is not cosmetic: VPN Gate ships both, and they behave differently in
+// exactly the situation where a picker helps — udp relays are generally faster
+// but are the first thing a throttling middlebox drops, while tcp/443 gets
+// through. A user whose connection dies needs to see which one they picked, and
+// until this field existed the only way to tell was to open the raw profile.
+//
+// Unknown or empty collapses to tcp because that is what parseOVPNProfile
+// assumes for a profile with no proto field (see vpngate.go:560): reporting
+// "udp" from a guess would be worse than reporting the default it will dial.
+func (n vpnGateNode) transport() string {
+	if strings.EqualFold(strings.TrimSpace(n.Proto), "udp") {
+		return "udp"
+	}
+	return "tcp"
 }
 
 // classRank is the display order: the residential block first, the datacenter
@@ -623,6 +651,72 @@ func saveVPNGateCache(nodes []vpnGateNode) {
 	_ = os.WriteFile(p, raw, 0o600)
 }
 
+// mergeVPNGateCache folds a freshly fetched list into the pool already on disk
+// instead of replacing it.
+//
+// Why this is the real "more nodes" fix: the API is not truncated and it is not
+// paginated — it returns the whole aggregate list. What it returns *changes* by
+// the hour, because VPN Gate volunteers come and go, and every refresh used to
+// overwrite the cache with the current snapshot. A relay that dropped out of one
+// snapshot but still works was then gone for good, and the pool could never grow
+// past what a single fetch happened to contain.
+//
+// Merging keeps the union, with per-relay provenance so an old entry cannot
+// outlive its usefulness:
+//   - the fresh list always wins on every field (its score/ping/sessions are
+//     current, the cached copy's are not);
+//   - a relay present only in the cache is kept for vpnGateStaleTTL since it was
+//     last *seen in a fetch*, and dropped after that — otherwise the pool fills
+//     with relays that died weeks ago;
+//   - the cap is applied after the sort, so it evicts the worst rather than the
+//     oldest.
+//
+// The returned slice is what should be saved and shown.
+func mergeVPNGateCache(fresh, cached []vpnGateNode, now time.Time) []vpnGateNode {
+	if len(cached) == 0 && len(fresh) == 0 {
+		return nil
+	}
+	// Stamp the fresh list before any early return: the cap below has to apply
+	// to a first fetch too, and the previous early return let a 250-node first
+	// snapshot through uncapped.
+	seen := make(map[string]time.Time, len(cached))
+	for _, n := range cached {
+		if n.SeenAt != nil {
+			seen[n.id()] = *n.SeenAt
+		}
+	}
+	out := make([]vpnGateNode, 0, len(fresh)+len(cached))
+	have := make(map[string]bool, len(fresh))
+	for _, n := range fresh {
+		have[n.id()] = true
+		n.SeenAt = &now
+		out = append(out, n)
+	}
+	for _, n := range cached {
+		if have[n.id()] {
+			continue
+		}
+		at, ok := seen[n.id()]
+		if !ok {
+			// An entry from a cache written before SeenAt existed. Give it the
+			// file's age by treating it as just-seen: dropping it immediately
+			// would empty the pool for every existing install on upgrade.
+			at = now
+		}
+		if now.Sub(at) > vpnGateStaleTTL {
+			continue
+		}
+		kept := n
+		kept.SeenAt = &at
+		out = append(out, kept)
+	}
+	sortVPNGateNodesByLatency(out)
+	if len(out) > vpnGateMaxNodes {
+		out = out[:vpnGateMaxNodes]
+	}
+	return out
+}
+
 // vpnGateUnderlayFile is the last endpoint that carried a successful WARP
 // fetch. It is deliberately independent of the scan cache's TTL: VPN Gate is
 // blocked on exactly the networks where a fetch matters, and reusing a known
@@ -719,6 +813,9 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 		}
 		return nil, err
 	}
+	// Merge rather than replace: the API's list rotates, so a relay that is
+	// missing from this snapshot but still alive was previously lost on save.
+	fresh = mergeVPNGateCache(fresh, nodes, time.Now())
 	saveVPNGateCache(fresh)
 	return fresh, nil
 }

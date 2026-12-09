@@ -12,6 +12,10 @@ func SetSystemProxy(port int) (*ProxySnapshot, error) {
 
 func UnsetSystemProxy(*ProxySnapshot) error { return nil }
 
+// ReadProxySnapshot has nothing to read off Windows, and returning nil is the
+// honest answer: callers treat nil as "there was no proxy to preserve".
+func ReadProxySnapshot() *ProxySnapshot { return nil }
+
 func SystemProxyEnabledAt(port int) bool { return false }
 
 func SystemProxyPointsElsewhere(port int) bool { return false }

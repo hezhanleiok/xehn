@@ -108,7 +108,13 @@ func saveAccount(path string, a account) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0600)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		return err
+	}
+	// Keep the version-independent copy in step, so the next upgrade into a new
+	// folder still finds this identity instead of registering a new device.
+	mirrorAccount(path)
+	return nil
 }
 
 func applyAccount(a account) {
@@ -435,30 +441,47 @@ func obtainAccount(ctx context.Context, o options, ips []netip.Addr, timeout tim
 
 	fmt.Fprintln(os.Stderr, errPal.dim("Checking Cloudflare API availability..."))
 	direct := &http.Client{Timeout: registerTimeout, Transport: regTransport(nil)}
-	if apiReachable(direct) {
-		return mintAccount(ctx, direct, existing)
+	// The reachability probe is advisory, never a verdict. It spends
+	// apiReachTimeout on one GET while a real registration gets registerTimeout,
+	// and a cold TLS handshake to Cloudflare routinely outlives the probe on a
+	// censored link. Treating its negative as final is what pushed users onto
+	// two fallbacks that cannot work and reported a plain network error for an
+	// account that was merely in the wrong folder.
+	if !apiReachable(direct) {
+		fmt.Fprintln(os.Stderr, errPal.dim("API did not answer the reachability probe; trying registration anyway..."))
 	}
-
-	fmt.Fprintf(os.Stderr, "\n%s\n\n", errPal.fail("API unreachable directly"))
+	a, lastErr := mintAccount(ctx, direct, existing)
+	if lastErr == nil {
+		return a, nil
+	}
+	fmt.Fprintf(os.Stderr, "\n%s\n\n", errPal.fail(fmt.Sprintf("direct registration failed: %v", lastErr)))
 
 	if o.relay != "" {
 		fmt.Fprintln(os.Stderr, errPal.dim(fmt.Sprintf("Registering through the relay (%s)...", o.relay)))
-		c, err := relayClient(o.relay)
-		if err != nil {
-			return account{}, err
-		}
-		a, err := mintAccount(ctx, c, existing)
-		if err == nil {
+		if c, err := relayClient(o.relay); err != nil {
+			fmt.Fprintln(os.Stderr, errPal.fail(fmt.Sprintf("  relay: %v", err)))
+		} else if a, err := mintAccount(ctx, c, existing); err == nil {
 			return a, nil
+		} else {
+			fmt.Fprintln(os.Stderr, errPal.fail(fmt.Sprintf("  relay: %v", err)))
+			lastErr = err
 		}
-		fmt.Fprintln(os.Stderr, errPal.fail(fmt.Sprintf("  relay: %v", err)))
+	}
+
+	// Registering through a WARP tunnel needs an already-registered private key
+	// to build the tunnel it registers through - newTunnel -> baseUAPI refuses to
+	// run without one. With no account on disk this branch can never succeed, so
+	// saying so once beats six identical "not registered yet" lines that read
+	// like real attempts.
+	if warpPrivateKey == "" {
+		fmt.Fprintln(os.Stderr, errPal.dim("Skipping the WARP-tunnel fallback: it needs an existing private key to build the tunnel, and there is no account yet"))
+		return account{}, lastErr
 	}
 
 	fmt.Fprintln(os.Stderr, errPal.dim("Registering through a WARP tunnel (pass -proxy to use a proxy instead)"))
 
 	sampled := sampleAddrs(ips, tunnelDiscoverySample)
 	origI1, origLabel := awgI1, genI1Label
-	var lastErr error
 	for _, p := range []protoRun{{kindAWG, protoAWG}, {kindWG, protoWG}} {
 		for _, c := range regI1Candidates(p, o, origI1, origLabel) {
 			// newTunnel bakes the globals into the UAPI config, so set them first.

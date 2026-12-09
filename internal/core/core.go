@@ -183,6 +183,9 @@ func (c *Core) Start() error {
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, c.cfg.BinaryPath, "-d", c.cfg.WorkDir)
 	cmd.Dir = c.cfg.WorkDir
+	// Keep TUN IPv6 enabled whenever the rendered config sets ipv6: true, even
+	// if the physical host interface currently lacks a global IPv6 address.
+	cmd.Env = append(os.Environ(), "SKIP_SYSTEM_IPV6_CHECK=1")
 	// The core logs to stdout/stderr. With a GUI LogWriter attached it is the
 	// ONLY sink: os.Stdout may be a dead handle in the windowsgui build, and
 	// one failing writer in a MultiWriter stops the exec copier goroutine,
@@ -410,9 +413,42 @@ func SelectProxy(apiPort int, group, name string) error {
 	return nil
 }
 
-// Traffic samples the core's live throughput counters once. The /traffic
-// endpoint streams one {"up":..,"down":..} object per second (bytes/sec), so
-// a GET that decodes a single JSON value and hangs up yields one rate sample.
+// TrafficTotals reads the core's cumulative byte counters (one snapshot, not a
+// rate). /traffic is a server-sent event stream that emits one object per
+// second; decoding just the first object and hanging up is the whole read.
+//
+// The per-event "up"/"down" fields are NOT a usable rate: measured against a
+// 400 MB download through the tunnel they stay in the few-KB range (and drop to
+// 0 between events), because mihomo emits the delta of the last accounting
+// window rather than the throughput of the transfer in flight. A caller that
+// paints "up"/"down" as the live speed therefore shows noise — the panel did
+// exactly that, and it is why a 12 MB/s session displayed "20-30 Mbps down,
+// 120+ up". Rate must be derived from the totals across two samples.
+func TrafficTotals(apiPort int) (upTotal, downTotal int64, err error) {
+	u := "http://127.0.0.1:" + strconv.Itoa(apiPort) + "/traffic"
+	client := httpClient(3 * time.Second)
+	resp, err := client.Get(u)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, 0, fmt.Errorf("core: traffic %d", resp.StatusCode)
+	}
+	var body struct {
+		UpTotal   int64 `json:"upTotal"`
+		DownTotal int64 `json:"downTotal"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return 0, 0, err
+	}
+	return body.UpTotal, body.DownTotal, nil
+}
+
+// Traffic keeps the old signature for the liveness check it is used for: it
+// reports whether the core answers at all. The byte values it returns are the
+// per-event deltas and must not be shown to a user as a rate — use
+// TrafficTotals and difference it instead.
 func Traffic(apiPort int) (up, down int64, err error) {
 	u := "http://127.0.0.1:" + strconv.Itoa(apiPort) + "/traffic"
 	client := httpClient(3 * time.Second)

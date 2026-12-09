@@ -310,11 +310,14 @@ func TestRenderBypassSplitsDNS(t *testing.T) {
 	cfg := render("223.5.5.5, 1.1.1.1")
 	for _, want := range []string{
 		"GEOSITE,cn,DIRECT",
-		"GEOIP,CN,DIRECT,no-resolve",         // never resolve just to test GeoIP
-		"IP-CIDR,223.5.5.5/32,DIRECT",        // domestic resolver stays off the tunnel
-		"IP-CIDR,1.1.1.1/32,WARP",            // foreign resolver still follows it
-		`"geosite:cn": 223.5.5.5`,            // CN domains resolved domestically
-		`"geosite:geolocation-!cn": 1.1.1.1`, // foreign domains resolved abroad
+		"GEOIP,CN,DIRECT,no-resolve",  // never resolve just to test GeoIP
+		"IP-CIDR,223.5.5.5/32,DIRECT", // domestic resolver stays off the tunnel
+		"IP-CIDR,1.1.1.1/32,WARP",     // foreign resolver still follows it
+		`"geosite:cn": 223.5.5.5`,     // CN domains resolved domestically
+		// Foreign domains are resolved abroad AND from abroad: the resolver is
+		// pinned to the exit group, because an untagged one is dialled from this
+		// machine — which is the leak a DNS test reports.
+		`"geosite:geolocation-!cn": "https://1.1.1.1/dns-query#WARP"`,
 		// The whitelist v2rayN ships, ported: QUIC dropped everywhere but CN,
 		// Google always proxied, the CN DNS endpoints reached directly.
 		"AND,(AND,(DST-PORT,443),(NETWORK,UDP)),(NOT,((GEOSITE,cn))),REJECT",
@@ -330,11 +333,11 @@ func TestRenderBypassSplitsDNS(t *testing.T) {
 		}
 	}
 
-	// Foreign-only resolvers: the CN half of the split has nothing to use, so
-	// only the foreign half is emitted — silently inventing a domestic resolver
-	// would override the user's choice.
+	// Foreign-only resolvers: the user chose them, so they stay the default
+	// resolver and no CN policy is invented — but the foreign half is still
+	// pinned to the exit, because an untagged lookup is dialled from here.
 	foreign := render("1.1.1.1, 8.8.8.8")
-	if !strings.Contains(foreign, `"geosite:geolocation-!cn": 1.1.1.1`) {
+	if !strings.Contains(foreign, `"geosite:geolocation-!cn": "https://1.1.1.1/dns-query#WARP"`) {
 		t.Errorf("foreign policy missing\n%s", foreign)
 	}
 	if strings.Contains(foreign, `"geosite:cn"`) {

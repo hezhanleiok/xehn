@@ -152,9 +152,10 @@ func lostHealthOwner(pid int) bool {
 
 // healthResult is one check's outcome.
 type healthResult struct {
-	OK     bool
-	ExitIP string
-	Err    error
+	OK       bool
+	ExitIP   string
+	ExitIPv6 string
+	Err      error
 }
 
 // healthVerdict is what one data-plane check means for the session: how many
@@ -197,22 +198,24 @@ func checkDataPlane(mixedPort int, family string) healthResult {
 		return healthResult{Err: fmt.Errorf("no mixed port in state")}
 	}
 	if family == famV6 {
-		ip, err := fetchV6Probe(mixedPort)
+		v6st, err := fetchV6State(mixedPort)
 		if err != nil {
 			return healthResult{Err: err}
 		}
-		return healthResult{OK: true, ExitIP: ip}
+		return healthResult{OK: true, ExitIP: v6st.ExitIPv6, ExitIPv6: v6st.ExitIPv6}
 	}
 	probe, err := fetchSessionProbe(mixedPort, family)
 	if err != nil {
 		return healthResult{Err: err}
 	}
-	if family == famBoth {
-		if _, err := fetchV6Probe(mixedPort); err != nil {
+	if family == famBoth && probe.ExitIPv6 == "" {
+		v6st, err := fetchV6State(mixedPort)
+		if err != nil {
 			return healthResult{Err: fmt.Errorf("IPv6: %w", err)}
 		}
+		probe.ExitIPv6 = v6st.ExitIPv6
 	}
-	return healthResult{OK: true, ExitIP: probe.ExitIP}
+	return healthResult{OK: true, ExitIP: probe.ExitIP, ExitIPv6: probe.ExitIPv6}
 }
 
 // optionsFromState rebuilds connect options from a persisted session, so a
@@ -604,6 +607,16 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, logf func(string)) (
 	}
 	opts := optionsFromState(st)
 	opts.openvpnNode = nil
+	// Same requirement as repairOnce: a repair can be the first thing this
+	// process does (the guard is a detached child, and auto-repair after a
+	// restart runs before any connect), and a warm scan cache skips the account
+	// load that doScan performs. Without it the underlay renders with no device
+	// identity and every relay fails with "尚未注册 WARP 账号" — the whole repair
+	// dies on a session that was connected a minute ago.
+	if err := ensureAccount(ctx, opts); err != nil {
+		logf(fmt.Sprintf("修复失败：%v", err))
+		return clientState{}, false
+	}
 	bin, err := core.EnsureBinary(cDir, opts.corePath)
 	if err != nil {
 		logf(fmt.Sprintf("修复失败：核心不可用：%v", err))
@@ -759,6 +772,24 @@ func giveUp(logf func(string)) {
 				if err := core.UnsetSystemProxy(&snap); err != nil {
 					logf(fmt.Sprintf("恢复系统代理失败: %v", err))
 				}
+			}
+		}
+		// The resolver guard is a TUN-only mutation, and every other teardown
+		// path (runDisconnectCmd, the watchdog, the next GUI start) undoes it.
+		// A giveUp that did not left the physical adapters pointing at a tunnel
+		// that had just disappeared — the machine resolves nothing until either
+		// the client starts again or the user repairs DNS by hand. That is the
+		// "no internet after it gave up" state, so undo it here too.
+		restoreHostDNS()
+		// TUN mode never touches WinINET, so the branch above cannot help a
+		// session that was ALSO left a host proxy by an earlier system-proxy
+		// run. Clear one that still names our port: it points at a mixed port
+		// whose core this function just killed.
+		if prev.MixedPort > 0 && core.SystemProxyEnabledAt(prev.MixedPort) {
+			if cerr := core.ClearSystemProxy(); cerr != nil {
+				logf(fmt.Sprintf("清理残留系统代理失败: %v", cerr))
+			} else {
+				logf(fmt.Sprintf("已清理残留系统代理（127.0.0.1:%d）", prev.MixedPort))
 			}
 		}
 		prev.Connected = false

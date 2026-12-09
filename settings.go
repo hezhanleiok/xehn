@@ -196,19 +196,20 @@ const settingsName = "settings.json"
 
 func defaultSettings() clientSettings {
 	return clientSettings{
-		Theme:       themeLight,
-		Lang:        langZH,
-		Proto:       protoAWG,
-		OuterProto:  protoWG,
-		InnerProto:  protoWG,
-		AutoRepair:  true,
-		MixedPort:   core.DefaultMixedPort,
-		APIPort:     core.DefaultAPIPort,
-		CaptureMode: captureProxy,
-		IPFamily:    famV4,
-		TimeoutSec:  2,
-		DNSLeak:     true,
-		ProxyMode:   modeCustom,
+		Theme:        themeLight,
+		Lang:         langZH,
+		Proto:        protoAWG,
+		OuterProto:   protoWG,
+		InnerProto:   protoWG,
+		AutoRepair:   true,
+		MixedPort:    core.DefaultMixedPort,
+		APIPort:      core.DefaultAPIPort,
+		CaptureMode:  captureProxy,
+		IPFamily:     famV4,
+		TimeoutSec:   2,
+		DNSLeak:      true,
+		ProxyMode:    modeCustom,
+		EndpointRank: rankSpeed,
 	}
 }
 
