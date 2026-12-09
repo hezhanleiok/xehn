@@ -16,7 +16,19 @@ on:
   schedule:
     # Every 20 minutes. VPN Gate's list churns on a scale of minutes, and the
     # client caches for 3 hours, so a tighter cadence buys nothing.
+    #
+    # GitHub delays scheduled runs under load — expect the real cadence to drift
+    # by minutes, and do not treat a late run as a broken pipeline. Nothing
+    # depends on it being on time: the client accepts a snapshot up to 6 hours
+    # old and races it against its own direct fetch.
     - cron: "*/20 * * * *"
+  # Refresh immediately when the aggregator itself changes, so a fix to the tool
+  # is reflected in the published pool without waiting for the next tick.
+  push:
+    branches: [main]
+    paths:
+      - "tools/vpnpool/**"
+      - ".github/workflows/vpnpool.yml"
   workflow_dispatch:
 
 permissions:
