@@ -3,6 +3,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -205,13 +206,16 @@ func (u *natUI) startGeoDownload() {
 	u.addLog(tr("缺少 Geo 数据，开始下载（约 13 MB）…"), false)
 	u.invalidate()
 	go func() {
-		derr := core.DownloadGeoData(u.ctx, dir, func(line string) {
+		derr := core.DownloadGeoDataVia(u.ctx, dir, geoProxyAddr(), func(line string) {
 			u.sync(func() { u.addLog(line, false) })
 		})
 		u.sync(func() {
 			u.m.geoBusy = false
 			if derr != nil {
 				u.addLog(tr("Geo 数据下载失败: ")+derr.Error(), true)
+				if errors.Is(derr, core.ErrGeoNoRoute) {
+					u.confirm(tr("规则数据下载失败"), tr(geoNeedConnectionHint))
+				}
 				u.invalidate()
 				return
 			}

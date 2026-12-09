@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -65,6 +63,11 @@ type ProbeOutcome struct {
 	Bytes       int64
 	Stage       string
 	Err         error
+	// HandshakeOnly marks a relay that linked and carried bytes but whose
+	// download sample did not reach the floor. It is USABLE — the handshake is
+	// the expensive proof — and the old code reported it as 超时, which is the
+	// single biggest reason a healthy list collapsed to "less than half usable".
+	HandshakeOnly bool
 }
 
 // ProbeConfig 是 RunOpenVPNProbe 的参数。MixedPort/APIPort/WorkDir 必须与线上
@@ -97,10 +100,11 @@ const (
 	// 默认独立端口，刻意远离线上的 7890 / 9090；并发 slot 在此基础上 +slot。
 	defaultProbeMixedPort = 47890
 	defaultProbeAPIPort   = 49090
-	// 单次握手探测请求的超时。必须大于 openvpn 出站自身的建链时间（实测
-	// 直连 2s 左右，被隧道承载时 5-8s），否则每次请求都在握手途中被取消，
-	// 重试还会把已经开始的握手打断——这正是「全部节点测速失败」的根因。
-	probeHandshakeAttempt = 9 * time.Second
+	// 单次握手探测的超时。现在这个值是「一次 /proxies/delay 调用允许跑多久」，
+	// 而不是「一次 HTTP 请求等多久」：delay 接口直接跑出站自己的握手，不会被
+	// inbound 的 5 秒上限掐断，所以必须给足冷握手时间——实测家宽中继 10-16s，
+	// 被隧道承载时 20-28s。9 秒只够直连快节点，会把握手慢但健康的节点判死。
+	probeHandshakeAttempt = 20 * time.Second
 	// 端口可达性预检：连不上 TCP 的中继不可能握手成功，但也别判太早——
 	// VPN Gate 的日本家宽节点从国内经 WARP 底座建 TCP 常要 3-5 秒，2 秒窗口
 	// 会把大量本来能握手的节点直接标成「端口不可达」。用户实测同一批节点
@@ -113,11 +117,18 @@ const (
 	// 11.6 KB/s 的家宽节点（4 秒收到 46,480 字节）会被判成「失败」——它其实
 	// 能用，只是慢。慢节点该以低速率排在队尾，而不是从列表里消失。
 	// 8 KiB 只是过滤噪声（<2 KB/s），不是可用性门槛。
+	//
+	// 现在它连「失败」都不再产生：低于下限只意味着速率测不出来，握手已经
+	// 证明节点可用（见 ProbeOutcome.HandshakeOnly）。
 	probeMinSampleBytes = 8 << 10
 	// probeDownloadWindow is how long one relay's downlink is measured. Time
 	// based, not byte based: a byte-count sample small enough to fit a slow relay
 	// finishes inside TCP slow start and reports a burst as the sustained rate.
-	probeDownloadWindow = 4 * time.Second
+	//
+	// 6s, not 4s: a volunteer home line needs a few seconds of slow start before
+	// its rate is meaningful, and 4s measured 11.6 KB/s on links that settle at
+	// 30+. The extra 2s comes out of the node budget, not out of the handshake.
+	probeDownloadWindow = 6 * time.Second
 	// 明文 HTTP 即可证明出口转发了字节，避免高延迟链路上反复做 TLS 握手。
 	probeHandshakeURL = "http://www.gstatic.com/generate_204"
 	// probeTotalBytesCeiling bounds the download budget no matter how many nodes
@@ -152,17 +163,14 @@ func DefaultProbeConfig() ProbeConfig {
 		// list therefore costs ~25 MB instead of ~50 MB.
 		BytesPerNode: 256 << 10,
 		TotalBytes:   16 << 20,
-		// 42s = 6s 端口预检 + 30s 握手窗口（openvpnHandshakeTimeout）+ 4s 下载采样
-		// + 2s 余量。预检从 2s 提到 6s 后，原来的 35s 会把握手窗口挤到 25s，
-		// 预检放过的节点又会在握手中途被 nodeCtx 截断——等于换个地方误杀。
-		PerNodeTimeout: 42 * time.Second,
-		// 14 rather than 10: a probe core costs ~26 MB resident and every relay
-		// is mostly waiting on its own handshake, so extra slots cost almost no
-		// bandwidth. A 99-node list drops from ten rounds to eight, which is
-		// ~4.3 minutes at the 36s per-node budget used when the reach check is
-		// skipped. Higher would start to compete for the uplink the 4s download
-		// windows are measuring.
-		Concurrency: 14,
+		// 36s = 核心启动 2–5s + 20s 握手（probeHandshakeAttempt，一次 delay
+		// 调用吃满）+ 6s 下载采样 + 余量。32s 太紧：核心启动慢一点就把握手
+		// 窗口挤到 15s 以下，20–28s 的家宽中继又被判死——等于换个地方误杀。
+		PerNodeTimeout: 36 * time.Second,
+		// 10：订阅模式下每个探针内核都经同一个前置节点拨号，14 路并发会把前置
+		// 节点打到限流，后面批次失败与中继质量无关。10 路 ≈ 260 MB 常驻，仍在
+		// 预算内；握手不再空转 30s 后，96 个节点约 10 轮、4 分钟内跑完。
+		Concurrency: 10,
 		MixedPort:   defaultProbeMixedPort,
 		APIPort:     defaultProbeAPIPort,
 	}
@@ -434,7 +442,7 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 	// 3) 真实握手：请求经该独立 mixed 端口穿过 mihomo 的 openvpn 出站，
 	//    反复 GET 直到 generate_204 首次返回 2xx/3xx，记录耗时。
 	out.Stage = "handshake"
-	hsMS, err := probeHandshake(nodeCtx, mixedPort, readyAt)
+	hsMS, err := probeHandshake(nodeCtx, mixedPort, apiPort, readyAt)
 	if err != nil {
 		out.Err = fmt.Errorf("OpenVPN 握手未完成: %w", err)
 		return out
@@ -488,7 +496,18 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 		return out
 	case r := <-dlCh:
 		if r.err != nil {
-			out.Err = fmt.Errorf("下载测速失败: %w", r.err)
+			// The handshake already proved this relay links and forwards bytes;
+			// a short/slow download sample only means the RATE is unknown. The
+			// old code set Err here, the list painted 超时, and a volunteer home
+			// line that answers in 12s but trickles for the first four seconds
+			// was thrown away — measured as most of a 96-node sweep.
+			out.Bytes = r.got
+			out.Bps = 0
+			out.Stage = "handshake-only"
+			out.HandshakeOnly = true
+			out.Err = nil
+			cfg.Log(fmt.Sprintf("[probe] %s 握手成功（%dms），下载采样不足（%d 字节），按可用记录",
+				node.ID, hsMS, r.got))
 			return out
 		}
 		// A partial transfer still yields a real rate; Bytes records what was
@@ -529,59 +548,41 @@ func probeAttemptBudget(left, cap, floor time.Duration) time.Duration {
 	return left
 }
 
-// probeHandshake 是 warmupOpenVPN 的无全局状态等价实现：所有 HTTP 都经该节点
-// 专属的独立 mixed 端口，拿到 2xx/3xx 即视为 openvpn 出站已真正承载请求。
-// 首个请求通常被 inbound 的 dial 超时丢弃、由出站继续握手，故短间隔重试直到
-// nodeCtx（PerNodeTimeout / 取消）到期。进度不写 stageMsg，避免并发串扰。
-func probeHandshake(ctx context.Context, mixedPort int, readyAt time.Time) (int64, error) {
-	proxyURL, err := url.Parse("http://127.0.0.1:" + strconv.Itoa(mixedPort))
-	if err != nil {
-		return 0, err
-	}
-	// One attempt has to outlast the outbound's own handshake. mihomo's inbound
-	// drops a dial after 5s while the openvpn outbound keeps handshaking for
-	// handshake-timeout seconds, and a relay needs 2-8s to link (more when it
-	// is carried by another tunnel). The old 4s timeout + 300ms retry aborted
-	// every attempt mid-handshake AND restarted it on each retry, so a healthy
-	// relay could never link: the whole list reported 0/N.
-	//
-	// A single attempt is not allowed to eat the whole budget. That is what made
-	// a slow-but-alive relay indistinguishable from a dead one: the port check
-	// and the core start consume part of nodeCtx, the first attempt then runs to
-	// the remaining deadline, and there is no second try — one unlucky SYN loss
-	// during the WINDDOW is reported as 握手超时, indistinguishable from a relay
-	// that never answered. Cap each attempt so at least two fit, which is what
-	// turns a transient miss into a retry instead of a verdict.
-	minAttempt := 3 * time.Second
+// probeHandshake 判定该节点的 openvpn 出站是否已真正承载请求。
+//
+// 走核心自己的 /proxies/{name}/delay 而不是经 mixed 端口发 HTTP：inbound 对
+// 任何拨号 5 秒就放弃，而冷 OpenVPN 中继要 7-20 秒才能建链，于是每次请求都
+// 在握手做到一半时被掐断、重试又从零开始——健康的节点也会被记成「握手未完成」。
+// 这正是「测速把节点测没了」的机制：不是节点死，是探针不等它活。
+// delay 接口直接跑该出站自己的握手，超时由调用方给，一次调用就能等到结果。
+func probeHandshake(ctx context.Context, mixedPort, apiPort int, readyAt time.Time) (int64, error) {
+	_ = mixedPort // 保留形参：调用方与测试仍按原签名传，实际不再经 inbound
+	deadline := time.Now().Add(probeHandshakeAttempt)
 	for {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		attempt := probeHandshakeAttempt
+		remain := time.Until(deadline)
+		// Never outlive the node budget.
 		if d, ok := ctx.Deadline(); ok {
-			attempt = probeAttemptBudget(time.Until(d), probeHandshakeAttempt, minAttempt)
-		}
-		if attempt <= 0 {
-			return 0, ctx.Err()
-		}
-		client := &http.Client{
-			Timeout: attempt,
-			// A kept-alive connection would be reused by a *previous* attempt's
-			// dial; a fresh one per attempt is what makes the retry meaningful.
-			Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL), DisableKeepAlives: true},
-		}
-		resp, err := client.Get(probeHandshakeURL)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= 200 && resp.StatusCode < 400 { // 含 204
-				return time.Since(readyAt).Milliseconds(), nil
+			if left := time.Until(d); left < remain {
+				remain = left
 			}
+		}
+		if remain <= 0 {
+			return 0, fmt.Errorf("握手超时（%s 内未建链）", probeHandshakeAttempt)
+		}
+		// The whole remaining budget goes to ONE delay call. Splitting it was
+		// the old HTTP design's compromise (a cancelled request restarted the
+		// handshake); a delay call does not restart anything, and halving 32s to
+		// 16s is exactly what made 20-28s relays look dead.
+		if ms, err := proxyDelayMS(ctx, apiPort, mihomoOpenVPNName, remain); err == nil && ms > 0 {
+			return time.Since(readyAt).Milliseconds(), nil
 		}
 		select {
 		case <-ctx.Done():
 			return 0, ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(300 * time.Millisecond):
 		}
 	}
 }
@@ -674,6 +675,10 @@ func (o ProbeOutcome) BudgetSkipped() bool {
 
 // Summary 给 UI 一行展示用：成功显示握手耗时 + 真实下载速率，失败显示阶段与原因。
 func (o ProbeOutcome) Summary() string {
+	if o.HandshakeOnly {
+		return fmt.Sprintf("握手 %.1fs · 可用（下载采样 %d 字节，速率未测出）",
+			float64(o.HandshakeMS)/1000, o.Bytes)
+	}
 	if errors.Is(o.Err, errProbeBudget) {
 		// Handshake succeeded: the relay works, only the speed sample was
 		// skipped. Say so instead of reporting a failure.

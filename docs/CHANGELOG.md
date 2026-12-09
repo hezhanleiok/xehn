@@ -4,7 +4,7 @@
 > 逐版本的原始发布说明在 `release/release-notes-*.md`，两者互为索引：
 > 这份讲「为什么改、改完怎么验证」，发布说明讲「当时怎么跟用户解释」。
 >
-> 最后更新：2026-12-09（1.1.51）
+> 最后更新：2026-12-10（1.1.58）
 
 ---
 
@@ -22,6 +22,17 @@
 
 | 你看到的 | 大概率是 | 版本 |
 |---|---|---|
+| 规则自动更新总是失败、只能停在旧库 | 下载走 GitHub 直连，且 Go 不读系统代理 | **1.1.58** |
+| 国内站点延迟高、出口是境外 IP（分流只坏一半） | geoip.metadb 被截断，GEOIP 静默失效 | **1.1.57** |
+| 首页国家/地区显示「—」 | 出口是 Cloudflare anycast，所有外部查询都失败 | **1.1.57** |
+| speedtest 报 ERR_CONNECTION_CLOSED | QUIC 被 REJECT，Chrome 把 RST 当页面错误 | **1.1.57** |
+| 有延迟的节点被判超时 | 握手成功但下载采样不足被当成失败 | **1.1.57** |
+| 连上后数据面抖一下、像自动重连 | 会话中替换了 geosite/geoip | **1.1.57** |
+| TUN 下 DNS 仍报泄漏，解析器是 ISP（出口在境外） | Windows DNS 客户端把 UDP/53 绑到物理网卡，查询没进 TUN | **1.1.56** |
+| 谷歌能开，speedtest/fast.com 打不开 | Windows 11 把 223.5.5.5 升 DoH，被自己的规则永久 REJECT | **1.1.56** |
+| OpenVPN 连接要 2–3 分钟 | 握手经 inbound，5 秒被掐断，32 秒窗口空转 | **1.1.56** |
+| 测速把大半节点测成失败 | probe 同样被 5 秒掐断；中途取消被画成「失败」 | **1.1.56** |
+| TUN 下点连接/断开黑框一闪 | `RemoveWintunDevice` 漏了 `CREATE_NO_WINDOW` | **1.1.56** |
 | 固定了节点却连到别的节点 | 固定只存 id，列表刷新就丢；且失败后会换节点 | **1.1.55** |
 | OpenVPN 连接要几分钟 / 最后报全部失败 | 底座自检用 5s HTTP 判冷隧道，健康端点被判死 | **1.1.55** |
 | 固定了 UDP 节点，一直握手超时 | 内核 openvpn 出站只能走 TCP | **1.1.55** |
@@ -286,6 +297,204 @@ AWG/WG 握手，单次短超时直接判失败）；且没有按实测速度排�
 
 无独立发布说明。1.1.50 是当前用户手上最新的包（`2026-12-09 16:39` 构建），
 **不含** wintun 的根治修复。
+
+---
+
+### 1.1.58 — 规则下载改走 CDN 镜像，不再依赖 GitHub 直连
+
+| 文件 | SHA256 |
+|---|---|
+| `XEHN.1.1.58.zip` | `7B971DA0…5496C02` |
+| `xehn.exe` | `4C15D8D9…869B9059` |
+
+**症状** 规则自动更新几乎每次都失败（`规则自动更新：检查失败`），用户只能停在旧库上。
+
+**根因**
+
+`geoDataTagURL` 是 `https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/`，
+**GitHub 直连**。而且 `http.Client{Timeout}` 没有 Transport，Go 只读环境变量里的
+`HTTP_PROXY`，**不读系统代理** —— 即使客户端已经连着，下载也不走隧道。
+
+**修复**
+
+1. **多源列表，CDN 优先**（实测结果）：
+
+   | 源 | 结果 |
+   |---|---|
+   | `cdn.jsdelivr.net/gh/<repo>@release/` | **两个文件各 ~1s 下完（4.4 MB / 8.5 MB）** |
+   | `fastly.jsdelivr.net/...` | 可用 |
+   | `ghproxy.net` | 206 + 真实字节 |
+   | `gh-proxy.com` | 206 + 真实字节 |
+   | `github.com` 直连 | 最后兜底 |
+   | `ghfast.top` / `gh.llkk.cc` / 其余 8 个 | **实测不可用，已剔除** |
+
+   jsDelivr 直接服务仓库的 `release` 分支，**请求路径里没有 github.com**，
+   所以国内直连就能下。
+
+2. **已连接时走代理**：`GeoHTTPClient(proxyAddr)` 把 mixed port 设为 Transport 的
+   Proxy。这才是「连接后就能更新」成立的前提 —— 之前 Go 根本没看系统代理。
+
+3. **全部失败时弹框**：`ErrGeoNoRoute` 由 GUI 转成一条明确指令 ——
+   先连接任意协议，再回「设置 → 分流」重选一次「绕过大陆」，下载会走当前代理。
+
+4. **版本比较改用 Content-Length**：jsDelivr 的 HEAD 只给 `Content-Length`，
+   没有 ETag/Last-Modified。原来的 `remote.empty()` 会把它判成「未提供版本标识」
+   然后永远跳过检查 —— 等于没有更新器。现在 Size 是主键，ETag 有则再比一次。
+
+5. **记录下载源**（`geo-auto.json` 的 `mirror`）：不同 CDN 对同一对象的校验值不同，
+   不记录来源会导致每次启动都「发现新版本」并重下 13 MB。
+
+---
+
+### 1.1.57 — geoip 被截断导致分流半失效、国家不识别、QUIC 误伤、测速误杀
+
+| 文件 | SHA256 |
+|---|---|
+| `XEHN.1.1.57.zip` | `AE0149F7…E25D95` |
+| `xehn.exe` | `2CEB61B6…3428CF23` |
+
+**症状**（1.1.56 实测）
+
+1. 分流测试里**国内站点延迟 200–500ms，出口 IP 是境外 CDN** —— 分流「只坏了一半」。
+2. 首页「国家/地区」一直是 `—`，转圈出不来。
+3. `www.speedtest.net` 报 `ERR_CONNECTION_CLOSED`，谷歌正常。
+4. 96 个节点测完剩不到一半可用。
+5. 日志 `规则自动更新失败…: geoip.metadb: unexpected EOF`。
+6. 会话进行中数据面探测失败一次（1/3），10 秒后恢复，看起来像「自动断开重连」。
+
+**根因与修复**
+
+**① geoip.metadb 被截断后写进了正式位置**
+
+`fetchToFile` 只校验「最小字节数」（512 KB），而 geoip.metadb 约 8 MB。TCP 半关闭时
+`io.Copy` 可能返回 nil，于是一个 2 MB 的截断文件通过了门槛、被 rename 到正式路径。
+
+修复：加 `Content-Length` 校验（服务端声明多少就必须收到多少）；下载前备份旧文件，
+校验失败自动回滚；成功才删备份。
+
+**② 截断的 metadb 能加载，但 GEOIP,CN 什么都匹配不到**
+
+mihomo 不会因为尾部截断就拒绝启动，`GEOIP,CN` 静默失效 —— 域名级分流（GEOSITE）
+照常工作，所以「一半好一半坏」。这就是症状 1。
+
+修复：启动时解析一次数据库（`validateGeoOnStart`），失败则
+**本次分流只用域名规则**（丢掉 GEOIP 规则，而不是带着坏数据跑），并自动重新下载。
+
+**③ 国家识别全靠外部 API，Cloudflare anycast 出口全部失败**
+
+出口 IP 是 `104.28.x.x` 时，`cdn-cgi/trace` 走不通、`ipify`/`ip-api` 也 EOF，
+国家就空着。修复：订阅模式下用**导入节点自带的 cc**（`HK-trojan 3` → HK）兜底。
+
+**④ QUIC 用 REJECT，Chrome 把 RST 当成页面错误**
+
+`www.speedtest.net` 用 Alt-Svc 声明 h3。UDP/443 被 REJECT 后 Chrome 直接报
+`ERR_CONNECTION_CLOSED`，而不是安静地回退 TCP。改成 **REJECT-DROP**：数据报静默丢弃，
+Chrome 的 QUIC 探测约 300ms 超时后走 TCP。
+
+**⑤ 有延迟、没速度的节点被判成超时（用户明确指出的问题）**
+
+握手成功但下载采样不足（4 秒内 < 8 KB）时，旧代码设 `Err`，列表画「超时」。
+一条 12 秒握手、前几秒慢启动的家宽线路就此被丢掉 —— 这是 96 个节点剩不到一半的
+主要原因。
+
+修复：握手成功即视为**可用**，只标记「速率未测出」（`HandshakeOnly`），保留延迟、
+计入成功数；下载窗口 4 → 6 秒。
+
+**⑥ 握手预算被折半，20–28 秒的中继必然判死**
+
+`probeAttemptBudget` 为了「留第二次机会」把 32 秒折成 16 秒，而实测中继需要 20–28 秒。
+改成**一次 delay 调用用满 20 秒**（delay 不会「重头开始」，折半的理由已不存在），
+单节点预算 32 → 36 秒。
+
+**⑦ 会话进行中替换 geosite/geoip**
+
+mihomo 把数据库读进内存后一直用着，运行中替换文件正是「连上后数据面抖一下」的来源。
+现在**已连接时只检查不替换**。
+
+---
+
+### 1.1.56 — TUN 下 DNS 真泄漏、OpenVPN 握手被 5s 掐断、TUN 黑框
+
+| 文件 | SHA256 |
+|---|---|
+| `XEHN.1.1.56.zip` | `C7D61ACB…007C7C74` |
+| `xehn.exe` | `B8B7DF79…9D5677B1` |
+
+**症状**（用户 1.1.55 实测，全部在订阅模式 + TUN + 绕过大陆下）
+
+1. 不开出口：第一次连接很快，但 `speedtest.net` / `fast.com` 打不开，谷歌正常。
+2. 断开重连同一节点明显更久。
+3. OpenVPN 出口：刷新节点很快，但延迟/速度测试把大半节点测成失败（96 个只剩 14 个有速度）。
+4. OpenVPN 连接要 2–3 分钟才成功。
+5. DNS 泄漏：OpenVPN 出口报中国电信解析器；纯订阅也报；Psiphon 报「未泄漏」但解析器全是国内 ISP。
+6. TUN 模式点连接/断开，黑框一闪。
+
+**根因与修复**
+
+**① DNS 泄漏是真的，根因是 Windows DNS 客户端按网卡绑定（不是 mihomo 配置）**
+
+guard 把网卡解析器设成 `223.5.5.5 / 119.29.29.29`，理由是「公网地址会走默认路由进隧道」。
+这对 TCP 成立，对 **Windows DNS 客户端的 UDP/53 不成立**：它用 `IP_UNICAST_IF` 把套接字
+绑到**拥有该解析器的网卡**，源地址是 WLAN 的，路由查找因此选中物理网卡 —— 查询从头到尾
+没进过 TUN，ISP 的透明 :53 劫持直接应答。
+
+同一份 ipspot 报告里既有 Cloudflare/Google（TCP DoH，进隧道）又有 China Telecom
+（UDP 明文，出网），就是这条路径分裂的签名。
+
+修复：guard 指向 **TUN /30 的对端地址 `198.18.0.2`**。不是 `.1` —— 那是本机接口地址，
+Windows 会内核环回，包不进 wintun。`.2` 在网段内但不是本机地址，路由只有 TUN 一条，
+`dns-hijack: any:53` 直接应答。设置后立刻解析一次国内域名，失败就还原快照
+（宁可泄漏也不要断网）。
+
+**② 网站打不开：Windows 11 的 DoH 自动升级被我们自己的规则永久 REJECT**
+
+`223.5.5.5` 是「已知公网解析器」，Windows 11 会自动把它升级成 DoH，而
+`dnsGuardDoHBlockRules` 把 `223.5.5.5:443` REJECT 掉。core.log 里每 **2 秒**一条
+`--> 223.5.5.5:443 ... using REJECT`，从连接一直持续到断开。DNS 客户端卡在 DoH 探测，
+部分域名解析超时 → 页面打不开；谷歌因为走 Chrome 自己的 Secure DNS 反而正常。
+
+换成 benchmark 网段地址后，它不再是 DoH 候选，循环从根上消失。
+
+**③ QUIC 规则误伤国内**
+
+`AND,(DST-PORT,443),(NETWORK,UDP)),(NOT,(GEOSITE,cn)),REJECT` 在没有 QUIC sniffer 时
+拿不到域名，`NOT GEOSITE,cn` 恒真 —— core.log 实证 `220.181.174.98:443`（百度）也被
+REJECT。修复：sniffer 增加 `QUIC: ports: [443]`，规则才能真正只拦境外 QUIC。
+
+**④ OpenVPN 连接 2–3 分钟：握手被 inbound 的 5 秒上限掐断**
+
+预热经 mixed-port 发 HTTP，mihomo inbound 5 秒就放弃拨号，而冷中继要 7–28 秒。
+于是每次请求 5 秒收 502、重试从头开始，32 秒窗口纯空转；6 个候选 × 32 秒。
+日志实证：`03:11:03 → 03:13:22`（139 秒），5 个节点各 32 秒超时。
+
+修复：改用核心自己的 `/proxies/OpenVPN Exit/delay` —— 它跑**出站自己的握手**，超时由
+调用方给，完全不经过 inbound。窗口对齐 `handshake-timeout`，候选 6 → 4。
+
+**⑤ 测速误杀同源**
+
+`probeHandshake` 也经 mixed-port（同样 5 秒上限），且 `probeHandshakeAttempt` 只有 9 秒，
+冷中继根本握不上 —— 这不是节点死，是探针不等它活。
+
+修复：同样走 delay 接口，单次 20 秒；`PerNodeTimeout` 42 → 32 秒；并发 14 → 10
+（14 路并发把同一个前置节点打到限流，后面批次失败与中继质量无关）；
+**取消不再标失败** —— 之前中途取消会把没测到的节点画成「失败」，看起来就是「节点被测没了」。
+
+**⑥ TUN 黑框**
+
+`RemoveWintunDevice` 直接 `exec.Command("pnputil", ...).Run()`，**没设**
+`CREATE_NO_WINDOW`。同文件的 `runPnputil` 有，这个函数漏了。它每次连接（清理残留）
+和每次断开（删自己的网卡）都会被调用 —— 正好是用户说的「点连接或断开都闪一下」。
+
+修复：改用 `runPnputil`。
+
+**待真机验证**
+
+| 检查 | 通过标准 |
+|---|---|
+| 三种出口的 ipspot DNS 检测 | 解析器全部在出口侧，无国内 ISP |
+| OpenVPN 连接耗时 | 首个候选成功时 < 15s |
+| 96 节点测速 | 成功率显著高于 14/96，且中途取消不产生「失败」 |
+| 连接/断开 | 无黑框闪烁 |
 
 ---
 

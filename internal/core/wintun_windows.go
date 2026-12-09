@@ -148,7 +148,13 @@ func RemoveWintunDevice(instanceID string) error {
 	if strings.TrimSpace(instanceID) == "" {
 		return nil
 	}
-	return exec.Command("pnputil", "/remove-device", instanceID).Run()
+	// runPnputil, NOT exec.Command: this is the delete half of the sweep and it
+	// runs on every connect (stale orphan) and every disconnect (our own
+	// adapter), so an unhidden child here is the black console window that
+	// flashes over the screen on each click. The enumeration half already used
+	// runPnputil; this one was left on the bare exec and was the whole report.
+	_, err := runPnputil("/remove-device", instanceID)
+	return err
 }
 
 // CleanStaleWintun removes orphaned adapters of ours and reports how many went,

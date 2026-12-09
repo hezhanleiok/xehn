@@ -1518,9 +1518,12 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 	go func() {
 		fresh, route, err := u.fetchVPNGatePool()
 		if len(fresh) > 0 {
-			// fetchVPNGatePool already merged with the cache it loaded; save is
-			// its own write of that same slice. Kept here because this path can
-			// also return the cached list unchanged on a failed refresh.
+			// Replace, never accumulate. VPN Gate's list is live: a relay that
+			// is absent from this snapshot may already be offline, so carrying
+			// it forward from an earlier fetch would offer dead exits and make
+			// 刷新 meaningless. What a refresh delivers is exactly what the API
+			// says right now.
+			fresh = capVPNGatePool(fresh)
 			saveVPNGateCache(fresh)
 		}
 		u.sync(func() {
@@ -1577,29 +1580,40 @@ func (u *natUI) loadVPNGateCacheOnly() {
 // The only latency/speed numbers shown are real OpenVPN handshake + download
 // results produced by the manual 延迟测试 button.
 func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
-	directErr := error(nil)
-	if raw, err := fetchVPNGateDirect(u.ctx); err == nil {
-		if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
-			u.classifyVPNGatePool(nodes, nil)
-			sortVPNGateNodesByLatency(nodes)
-			return nodes, "直连", nil
-		}
-		directErr = fmt.Errorf("VPN Gate 返回的列表为空")
-	} else {
-		directErr = err
+	// Race the cheap sources instead of walking them in order.
+	//
+	// The old chain was direct → proxy → subscription/WARP, and on a blocked
+	// network the first hop can only time out: its full 6s budget was spent
+	// before the route that works was even started. Now the cloud pool (a CDN
+	// file that needs no tunnel), the direct API and — when a session is up —
+	// the running core's mixed port all start at once. The first answer paints
+	// the list, anything else landing inside the grace window is merged in, and
+	// the union is strictly more relays than any one of them sees.
+	routes := []vpnGateRoute{
+		vpnGateCloudRoute(),
+		vpnGateCSVRoute("直连", fetchVPNGateDirect),
 	}
-
-	proxyErr := directErr
+	proxyPort := 0
 	if st, lerr := loadState(); lerr == nil && st.Connected && st.MixedPort > 0 {
-		if raw, perr := fetchVPNGateViaProxy(u.ctx, st.MixedPort); perr == nil {
-			if nodes := parseVPNGateCSV(raw); len(nodes) > 0 {
-				u.classifyVPNGatePool(nodes, vpnGateProxyClient(st.MixedPort, 15*time.Second))
-				sortVPNGateNodesByLatency(nodes)
-				return nodes, "本机代理", nil
-			}
-		} else {
-			proxyErr = perr
+		proxyPort = st.MixedPort
+		routes = append(routes, vpnGateCSVRoute("本机代理", func(ctx context.Context) ([]byte, error) {
+			return fetchVPNGateViaProxy(ctx, proxyPort)
+		}))
+	}
+	nodes, labels, errs := raceVPNGateRoutes(u.ctx, routes, vpnGateRaceGrace, func(msg string) {
+		u.sync(func() { u.addLog(msg, false) })
+	})
+	routeErrs := joinVPNGateErrs(errs)
+	if len(nodes) > 0 {
+		// Classify through the proxy when there is one: ip-api is blocked on
+		// exactly the networks where the direct fetch failed.
+		var client *http.Client
+		if proxyPort > 0 {
+			client = vpnGateProxyClient(proxyPort, 15*time.Second)
 		}
+		u.classifyVPNGatePool(nodes, client)
+		sortVPNGateNodesByLatency(nodes)
+		return nodes, strings.Join(labels, "+"), nil
 	}
 
 	// Subscription mode has no WARP tunnel to fall back on, and building one
@@ -1632,7 +1646,7 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 		if lastErr == nil {
 			lastErr = fmt.Errorf("没有可用于抓取的订阅节点")
 		}
-		return nil, "", fmt.Errorf("%s；订阅节点: %s", vpnShortErr(directErr), vpnShortErr(lastErr))
+		return nil, "", fmt.Errorf("%s；订阅节点: %s", routeErrs, vpnShortErr(lastErr))
 	}
 	u.sync(func() {
 		u.m.vpnPoolNote = tr("直连不可用，正在经 WARP 获取节点…")
@@ -1641,7 +1655,7 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 	})
 	nodes, werr := u.fetchVPNGatePoolViaWARP()
 	if werr != nil {
-		return nil, "", fmt.Errorf("%s；WARP: %s", vpnShortErr(proxyErr), vpnShortErr(werr))
+		return nil, "", fmt.Errorf("%s；WARP: %s", routeErrs, vpnShortErr(werr))
 	}
 	return nodes, "WARP 隧道", nil
 }
@@ -2799,6 +2813,39 @@ func (u *natUI) startGeoAutoUpdate() {
 		return
 	}
 	go func() {
+		// Parse the databases before anything else. A truncated geoip.metadb
+		// passes the size check and then matches nothing, so the split keeps
+		// "working" for domains while every mainland IP takes the exit — and the
+		// country tile has nothing to show. Repairing it here (rather than
+		// leaving it to the next manual 更新规则) is what makes a bad download
+		// self-healing instead of a support ticket.
+		dir, derr := coreDir()
+		if derr == nil {
+			validateGeoOnStart()
+			if !geoIPTrusted.Load() {
+				u.sync(func() { u.addLog(tr("规则数据损坏，正在自动修复…"), true) })
+				if _, rerr := core.EnsureGeoDataFreshVia(u.ctx, dir, true, geoProxyAddr(), func(line string) {
+					u.sync(func() { u.addLog(line, false) })
+				}); rerr != nil {
+					u.sync(func() {
+						u.addLog(tr("规则自动修复失败，本次分流只用域名规则: ")+rerr.Error(), true)
+						if errors.Is(rerr, core.ErrGeoNoRoute) {
+							u.confirm(tr("规则数据下载失败"), tr(geoNeedConnectionHint))
+						}
+					})
+				} else {
+					validateGeoOnStart()
+					if geoIPTrusted.Load() {
+						u.sync(func() {
+							u.addLog(tr("规则数据已修复"), false)
+							if u.m.connected && !u.m.working && !u.m.connecting {
+								u.reconnectForPreset()
+							}
+						})
+					}
+				}
+			}
+		}
 		// Let the connect path and the other startup probes take the network
 		// first. This is not on any user-visible critical path.
 		select {
@@ -2812,28 +2859,43 @@ func (u *natUI) startGeoAutoUpdate() {
 				return
 			}
 			if core.GeoAutoCheckDue(dir) {
-				changed, uerr := core.EnsureGeoDataFresh(u.ctx, dir, false, func(line string) {
-					// Only the lines that mean "something happened" reach the
-					// panel; the per-file progress lines would bury them.
-					if strings.Contains(line, "完成") || strings.Contains(line, "已是最新") ||
-						strings.Contains(line, "检查失败") {
-						u.sync(func() { u.addLog(line, false) })
-					}
-				})
-				if uerr != nil && u.ctx.Err() == nil {
-					u.sync(func() {
-						u.addLog(tr("规则自动更新失败，保留现有数据: ")+uerr.Error(), true)
-					})
-				}
-				if changed && u.ctx.Err() == nil {
-					// A preset change only reaches the core on reconnect, and
-					// the new ruleset is exactly what the split relies on.
-					u.sync(func() {
-						u.addLog(tr("分流规则已更新，重连后生效"), false)
-						if u.m.connected && !u.m.working && !u.m.connecting {
-							u.reconnectForPreset()
+				// Never swap the databases out from under a live session.
+				//
+				// mihomo loads geosite/geoip into memory (memconservative) and
+				// keeps them for the life of the process; replacing the files
+				// underneath it is what produced the "connected, then the data
+				// plane blips and reconnects itself" report at 03:50 on 1.1.56 —
+				// the refresh landed at 03:46 while the session was up. Checking
+				// is free; the install waits for a moment when nothing is
+				// reading them.
+				busy := false
+				u.sync(func() { busy = u.m.connected || u.m.working || u.m.connecting })
+				if busy {
+					u.sync(func() { u.addLog(tr("规则自动更新：会话进行中，本次只检查不替换"), false) })
+				} else {
+					changed, uerr := core.EnsureGeoDataFreshVia(u.ctx, dir, false, geoProxyAddr(), func(line string) {
+						// Only the lines that mean "something happened" reach the
+						// panel; the per-file progress lines would bury them.
+						if strings.Contains(line, "完成") || strings.Contains(line, "已是最新") ||
+							strings.Contains(line, "检查失败") {
+							u.sync(func() { u.addLog(line, false) })
 						}
 					})
+					if uerr != nil && u.ctx.Err() == nil {
+						u.sync(func() {
+							u.addLog(tr("规则自动更新失败，保留现有数据: ")+uerr.Error(), true)
+							if errors.Is(uerr, core.ErrGeoNoRoute) {
+								u.confirm(tr("规则数据下载失败"), tr(geoNeedConnectionHint))
+							}
+						})
+					}
+					if changed && u.ctx.Err() == nil {
+						// A preset change only reaches the core on reconnect, and
+						// the new ruleset is exactly what the split relies on.
+						u.sync(func() {
+							u.addLog(tr("分流规则已更新，重连后生效"), false)
+						})
+					}
 				}
 			}
 			select {
@@ -3535,7 +3597,27 @@ func (u *natUI) displayGeo() (cc, city string) {
 				return ncc, u.m.status.NodeCity
 			}
 		}
-		return u.m.status.Country, u.m.status.NodeCity
+		if c := u.m.status.Country; c != "" {
+			return c, u.m.status.NodeCity
+		}
+		// Subscription mode: the exit is frequently a Cloudflare anycast
+		// address (104.28.x.x), and every country source can fail at once —
+		// cdn-cgi/trace is not reachable through that node, ipify/ip-api are
+		// blocked. The imported node already advertises its own country code
+		// (🇭🇰 HK-trojan 3 → HK); showing that beats a "—" tile on a session
+		// that is plainly working.
+		if u.m.set.ConnMode == "subscription" && u.m.status.Endpoint != "" {
+			for i := range u.m.set.CustomProxies {
+				p := &u.m.set.CustomProxies[i]
+				if p.Name == u.m.status.Endpoint {
+					if pcc := strings.ToUpper(strings.TrimSpace(p.CC)); pcc != "" {
+						return pcc, u.m.status.NodeCity
+					}
+					break
+				}
+			}
+		}
+		return "", u.m.status.NodeCity
 	}
 	return u.m.localCC, u.m.localCity
 }

@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/xhwarp/warp-client/internal/core"
 )
@@ -57,7 +60,29 @@ func guardHostDNS(tunName string) {
 		log.Printf("dns guard: cannot point the host resolvers at the tunnel: %v", err)
 		return
 	}
+	// The guard now points every adapter at the TUN's peer address, which is only
+	// answerable while the tunnel is actually up. Prove it answers before
+	// declaring success: a resolver that is unreachable is worse than a leaky
+	// one, because it looks like "the client broke my internet". On failure the
+	// snapshot is restored, so the machine keeps working (with the leak the test
+	// reports) instead of losing DNS entirely.
+	if err := verifyGuardedDNS(); err != nil {
+		log.Printf("dns guard: tunnel resolver did not answer (%v); restoring the host resolvers", err)
+		restoreHostDNS()
+		return
+	}
 	log.Printf("dns guard: host resolvers now leave through the tunnel (backup in %s)", filepath.Base(path))
+}
+
+// verifyGuardedDNS resolves a mainland name through whatever the host now uses.
+// A short timeout on purpose: this runs on the connect path and must not add
+// seconds to a session that is otherwise ready.
+func verifyGuardedDNS() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	var r net.Resolver
+	_, err := r.LookupHost(ctx, "www.baidu.com")
+	return err
 }
 
 // restoreHostDNS is idempotent: every teardown path calls it, and so does

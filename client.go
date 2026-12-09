@@ -16,11 +16,23 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xhwarp/warp-client/internal/cache"
 	"github.com/xhwarp/warp-client/internal/core"
 )
+
+// geoIPTrusted records whether geoip.metadb could actually be parsed.
+//
+// It starts true on purpose: every shipped package carries databases that were
+// validated at build time, and assuming "broken" before any check would drop
+// GEOIP rules for everybody. validateGeoOnStart flips it to false only when the
+// core itself refuses the file — the state that produces "分流只坏了一半"
+// (GEOSITE keeps working, GEOIP matches nothing, mainland IPs get proxied).
+var geoIPTrusted atomic.Bool
+
+func init() { geoIPTrusted.Store(true) }
 
 // ---------------------------------------------------------------------------
 // The client layer: a thin state machine on top of the warpscout engine
@@ -283,6 +295,30 @@ type clientState struct {
 	// read, and the cross-connect speed memory lives in vpngate-speeds.json.
 	MeasuredBps int64 `json:"-"`
 }
+
+// geoProxyAddr returns the live session's mixed port as "127.0.0.1:PORT", or ""
+// when nothing is connected.
+//
+// Geo downloads ride it whenever it exists. This is the whole reason the UI can
+// say "connect first, then update": github.com is unreachable from many
+// mainland links, and a windowsgui process has no HTTP_PROXY in its environment,
+// so without this the download ignored the running tunnel entirely and failed
+// while the browser was working fine.
+func geoProxyAddr() string {
+	st, err := loadState()
+	if err != nil || !st.Connected || st.MixedPort == 0 {
+		return ""
+	}
+	return "127.0.0.1:" + strconv.Itoa(st.MixedPort)
+}
+
+// geoNeedConnectionHint is the one instruction that helps when every download
+// route failed. Any protocol works — the point is only to have a tunnel.
+const geoNeedConnectionHint = "规则数据下载失败：所有下载源都不可达。\n\n" +
+	"请先连接任意协议（WARP / 订阅 / Psiphon 均可），连接成功后回到\n" +
+	"「设置 → 分流」，重新选择一次「绕过大陆」——下载会自动走当前代理完成。\n\n" +
+	"（已内置 jsDelivr 等 CDN 镜像，通常不需要这一步；出现这个提示说明\n" +
+	"当前网络对全部下载源都不通。）"
 
 func loadState() (clientState, error) {
 	var s clientState
@@ -1016,7 +1052,13 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 		if opts.proxyMode != modeDirect {
 			// Reclaim domain metadata for cached/DoH-resolved TCP TLS/HTTP
 			// flows entering TUN while preserving the original destination IP.
-			b.WriteString("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: false\n  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n    TLS:\n      ports: [443, 8443]\n")
+			// QUIC is sniffed too, and it is not cosmetic. The bypass preset
+			// blocks UDP/443 for every name that is NOT geosite:cn, so a QUIC
+			// flow with no domain attached falls into `NOT GEOSITE,cn` and gets
+			// rejected even when the destination is mainland — the core log
+			// shows 220.181.174.98:443 (Baidu) REJECTed. Adding the sniffer lets
+			// the rule see the SNI and leave domestic QUIC alone.
+			b.WriteString("sniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: false\n  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n    TLS:\n      ports: [443, 8443]\n    QUIC:\n      ports: [443]\n")
 		}
 	}
 }
@@ -1146,12 +1188,19 @@ func egressCarriesUDP(o options) bool {
 // HTTP/3 working for the sites where it is actually an improvement (Bilibili
 // and friends). This is the rule the community configs ship, and v2rayN blocks
 // udp/443 in every preset.
-const quicBlockRule = "AND,(AND,(DST-PORT,443),(NETWORK,UDP)),(NOT,((GEOSITE,cn))),REJECT"
+//
+// REJECT-DROP, not REJECT. A plain REJECT answers the QUIC attempt with an
+// ICMP/RST-style failure, and Chrome surfaces that to the page as
+// ERR_CONNECTION_CLOSED instead of quietly falling back — measured on
+// www.speedtest.net (which advertises h3 via Alt-Svc). Dropping the datagram
+// silently lets Chrome's QUIC probe time out in ~300ms and retry over TCP,
+// which is the behaviour this rule was always meant to produce.
+const quicBlockRule = "AND,(AND,(DST-PORT,443),(NETWORK,UDP)),(NOT,((GEOSITE,cn))),REJECT-DROP"
 
 // quicBlockRuleAll is the version without the CN exclusion, for global mode:
 // there is no geo rule set to ask, and everything not local belongs in the
 // tunnel anyway.
-const quicBlockRuleAll = "AND,(AND,(DST-PORT,443),(NETWORK,UDP)),REJECT"
+const quicBlockRuleAll = "AND,(AND,(DST-PORT,443),(NETWORK,UDP)),REJECT-DROP"
 
 // privateRules keep the LAN local. A router page, a NAS or a printer does not
 // exist at the exit, and routing them through it is the difference between
@@ -1184,6 +1233,12 @@ func routeRules(o options, egress string) []string {
 		return nil
 	}
 	geo := geoDataReady()
+	// GEOIP needs a database the core can actually parse. A truncated
+	// geoip.metadb passes the size floor, loads without error, and then matches
+	// NOTHING — every mainland IP falls through to the exit while GEOSITE keeps
+	// working, which reads as "分流只坏了一半". The startup check records the
+	// verdict (see validateGeoOnStart); until it runs, trust the files.
+	geoIP := geo && geoIPTrusted.Load()
 	var rules []string
 	if o.proxyMode == modeGlobal {
 		// Global keeps the LAN, guarded DoH block and the QUIC block; the MATCH
@@ -1226,13 +1281,16 @@ func routeRules(o options, egress string) []string {
 			rules = append(rules, "DOMAIN-SUFFIX,"+d+",DIRECT")
 		}
 		rules = append(rules,
-			"GEOSITE,cn,DIRECT",
-			// no-resolve: without it mihomo resolves the target just to test
-			// GeoIP, and that lookup travels through the tunnel — the exact
-			// per-domain round trip this preset is supposed to avoid. GEOSITE
-			// already covers CN domains; this rule is for literal IPs.
-			"GEOIP,CN,DIRECT,no-resolve",
-			"GEOSITE,geolocation-!cn,"+egress)
+			"GEOSITE,cn,DIRECT")
+		if geoIP {
+			rules = append(rules,
+				// no-resolve: without it mihomo resolves the target just to test
+				// GeoIP, and that lookup travels through the tunnel — the exact
+				// per-domain round trip this preset is supposed to avoid.
+				// GEOSITE already covers CN domains; this rule is for literal IPs.
+				"GEOIP,CN,DIRECT,no-resolve")
+		}
+		rules = append(rules, "GEOSITE,geolocation-!cn,"+egress)
 	}
 	return rules
 }
@@ -1580,6 +1638,29 @@ func geoDataReady() bool {
 		return err == nil && fi.Size() >= floor
 	}
 	return bigEnough("geosite.dat") && bigEnough("geoip.dat")
+}
+
+// validateGeoOnStart parses the databases once, off the connect path, and
+// records the verdict for routeRules.
+//
+// Why it is needed at all: GeoDataReady only checks size, and a truncated
+// geoip.metadb passes that floor. mihomo then loads it without complaining and
+// GEOIP,CN silently matches nothing — the split still "works" for domains
+// (GEOSITE) while every mainland IP takes the exit, and the home page's country
+// tile falls back to "—" because nothing resolves the exit IP either. That is
+// exactly the 1.1.56 report. Dropping the GEOIP rule is a graceful half-split;
+// keeping it against broken data is a silent total failure.
+func validateGeoOnStart() {
+	dir, err := coreDir()
+	if err != nil || !core.GeoDataReady(dir) {
+		return
+	}
+	if verr := core.GeoDataValidCached(dir); verr != nil {
+		geoIPTrusted.Store(false)
+		log.Printf("geo: geoip.metadb 无法被内核解析（%v），本次分流只用域名规则，并安排重新下载", verr)
+		return
+	}
+	geoIPTrusted.Store(true)
 }
 
 // dataPlaneSources are the URLs a data-plane probe proves itself with, tried in

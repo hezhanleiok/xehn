@@ -56,15 +56,44 @@ const (
 type geoRemoteRev struct {
 	ETag         string `json:"etag"`
 	LastModified string `json:"last_modified"`
+	// Size is the Content-Length of the published asset.
+	//
+	// It exists because jsDelivr — the first source, and the only one that works
+	// without a tunnel — answers HEAD with Content-Length but no ETag and no
+	// Last-Modified. Without a size the revision looked "unidentified" and the
+	// periodic check skipped forever, which is the same as having no updater.
+	Size int64 `json:"size,omitempty"`
 	// CheckedAt is when this revision was written into geo-auto.json; it is what
 	// GeoAutoCheckDue reads, so the interval survives a restart.
 	CheckedAt time.Time `json:"checked_at"`
 	// Version is the size of the bytes installed. It answers "did the file
 	// actually change on disk" without trusting a truncated write.
 	Version map[string]int64 `json:"version"`
+	// Mirror is the source label that produced the installed bytes.
+	//
+	// It is recorded because different sources answer with different validators
+	// for the same object. Comparing today's ETag (from whichever source
+	// answered first) against yesterday's (from another source) would look like
+	// "a new revision is published" on every launch and re-download 13 MB each
+	// time. Reusing the source that worked keeps the comparison meaningful.
+	Mirror string `json:"mirror,omitempty"`
 }
 
-func (r geoRemoteRev) empty() bool { return r.ETag == "" && r.LastModified == "" }
+func (r geoRemoteRev) empty() bool { return r.ETag == "" && r.LastModified == "" && r.Size == 0 }
+
+// revLabel is what the log calls this revision.
+func revLabel(r geoRemoteRev) string {
+	if r.LastModified != "" {
+		return r.LastModified
+	}
+	if r.ETag != "" {
+		return r.ETag
+	}
+	if r.Size > 0 {
+		return fmt.Sprintf("%d 字节", r.Size)
+	}
+	return "未知版本"
+}
 
 // GeoAutoCheckDue reports whether the periodic check should run now.
 //
@@ -106,8 +135,42 @@ func saveGeoAutoState(dir string, rev geoRemoteRev) error {
 // Both validator headers are sent back because either can be missing: a CDN
 // edge may drop Last-Modified, and the redirect from /releases/download/latest
 // is not cacheable, so the answer is per-request rather than per-replica.
-func geoRemoteRevision(ctx context.Context, client *http.Client, asset string) (geoRemoteRev, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, geoDataTagURL+asset, nil)
+//
+// Mirrors are tried in order, preferring the one that produced the installed
+// copy (see geoRemoteRev.Mirror). github.com is unreachable from many mainland
+// links, so a direct-only HEAD is what made the periodic check report
+// "检查失败" forever while the user's split quietly aged.
+func geoRemoteRevision(ctx context.Context, client *http.Client, asset, preferred string) (geoRemoteRev, string, error) {
+	order := make([]geoSource, 0, len(geoDataSources))
+	if preferred != "" {
+		for _, s := range geoDataSources {
+			if s.Label == preferred {
+				order = append(order, s)
+			}
+		}
+	}
+	for _, s := range geoDataSources {
+		if s.Label != preferred {
+			order = append(order, s)
+		}
+	}
+	var lastErr error
+	for _, src := range order {
+		rev, err := geoRevisionAt(ctx, client, src.URL(asset))
+		if err == nil {
+			return rev, src.Label, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = ErrGeoNoRoute
+	}
+	return geoRemoteRev{}, "", lastErr
+}
+
+// geoRevisionAt performs the HEAD against one resolved URL.
+func geoRevisionAt(ctx context.Context, client *http.Client, url string) (geoRemoteRev, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, url, nil)
 	if err != nil {
 		return geoRemoteRev{}, err
 	}
@@ -118,12 +181,40 @@ func geoRemoteRevision(ctx context.Context, client *http.Client, asset string) (
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return geoRemoteRev{}, fmt.Errorf("HEAD %s: HTTP %d", asset, resp.StatusCode)
+		return geoRemoteRev{}, fmt.Errorf("HEAD %s: HTTP %d", url, resp.StatusCode)
 	}
 	return geoRemoteRev{
 		ETag:         resp.Header.Get("ETag"),
 		LastModified: resp.Header.Get("Last-Modified"),
+		Size:         resp.ContentLength,
 	}, nil
+}
+
+// sameRevision reports whether the published asset matches what is installed.
+//
+// Size is the primary key: it is the one validator every source answers
+// (jsDelivr sends only Content-Length). ETag/Last-Modified are compared when
+// both sides have them, so a same-size re-publish is still caught on the
+// sources that expose them.
+func (r geoRemoteRev) sameRevision(installed geoRemoteRev) bool {
+	if installed.Mirror != r.Mirror {
+		return false
+	}
+	if len(installed.Version) != len(geoAssets) {
+		return false
+	}
+	if r.Size > 0 && installed.Size > 0 {
+		if r.Size != installed.Size {
+			return false
+		}
+		// Same size and at least one strong validator on both sides: use it.
+		if r.ETag != "" && installed.ETag != "" {
+			return r.ETag == installed.ETag
+		}
+		return true
+	}
+	return r.ETag != "" && r.ETag == installed.ETag &&
+		r.LastModified == installed.LastModified
 }
 
 // geoSetVersion describes the files currently on disk, for the state file.
@@ -154,23 +245,36 @@ func geoSetVersion(dir string) map[string]int64 {
 // needs it for one decision — a refreshed ruleset only reaches a running session
 // on reconnect — and returning it is better than inferring it from log text.
 func EnsureGeoDataFresh(ctx context.Context, dir string, forced bool, logf func(string)) (changed bool, err error) {
+	return EnsureGeoDataFreshVia(ctx, dir, forced, "", logf)
+}
+
+// EnsureGeoDataFreshVia is EnsureGeoDataFresh with an optional proxy.
+//
+// proxyAddr is the live session's mixed port. Passing it is what makes the
+// recovery instruction ("connect first, then update") actually work: the
+// windowsgui process has no HTTP_PROXY in its environment, so a direct attempt
+// ignores the system proxy entirely.
+func EnsureGeoDataFreshVia(ctx context.Context, dir string, forced bool, proxyAddr string, logf func(string)) (changed bool, err error) {
 	if logf == nil {
 		logf = func(string) {}
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return false, err
 	}
-	client := &http.Client{Timeout: 5 * time.Minute}
+	client := GeoHTTPClient(proxyAddr)
+	if proxyAddr != "" {
+		logf("规则下载经当前代理 " + proxyAddr + "（连接中）")
+	}
 
 	if !forced {
+		installed, _ := loadGeoAutoState(dir)
 		headCtx, cancel := context.WithTimeout(ctx, geoHeadTimeout)
-		remote, herr := geoRemoteRevision(headCtx, client, geoAssets[0].Name)
+		remote, mirror, herr := geoRemoteRevision(headCtx, client, geoAssets[0].Name, installed.Mirror)
 		cancel()
 		if herr != nil {
-			// A blocked GitHub is the normal state on some networks. Leave the
-			// databases alone and try again next interval — do NOT treat this as
-			// "rules are broken", which is what an error return here would do if
-			// the caller acted on it.
+			// Every mirror and the direct URL failed. That is a routing problem,
+			// not a broken publisher: the caller offers "connect first", and the
+			// same check succeeds through the tunnel.
 			logf(fmt.Sprintf("规则自动更新：检查失败（%v），保留现有数据", herr))
 			return false, nil
 		}
@@ -178,13 +282,16 @@ func EnsureGeoDataFresh(ctx context.Context, dir string, forced bool, logf func(
 			logf("规则自动更新：发布端未提供版本标识，跳过本次检查")
 			return false, nil
 		}
-		installed, _ := loadGeoAutoState(dir)
-		if installed.ETag == remote.ETag && installed.LastModified == remote.LastModified &&
-			installed.ETag != "" && len(installed.Version) == len(geoAssets) {
-			logf(fmt.Sprintf("规则自动更新：已是最新（%s），无需下载", remote.LastModified))
+		// Same source AND same validators means "already current". The source
+		// has to match: two CDNs answer with different validators for the same
+		// object, so comparing across them would look like a new revision on
+		// every launch.
+		if remote.sameRevision(installed) {
+			logf(fmt.Sprintf("规则自动更新：已是最新（%s），无需下载", revLabel(remote)))
 			if err := saveGeoAutoState(dir, geoRemoteRev{
 				ETag: remote.ETag, LastModified: remote.LastModified,
-				CheckedAt: time.Now(), Version: installed.Version,
+				Size: remote.Size, CheckedAt: time.Now(),
+				Version: installed.Version, Mirror: mirror,
 			}); err != nil {
 				return false, err
 			}
@@ -202,16 +309,16 @@ func EnsureGeoDataFresh(ctx context.Context, dir string, forced bool, logf func(
 			return false, nil
 		}
 		// A newer revision is published.
-		if err := downloadGeoAssets(ctx, client, dir, logf); err != nil {
+		if err := downloadGeoAssetsFrom(ctx, client, dir, mirror, logf); err != nil {
 			return false, err
 		}
 		return true, saveGeoAutoState(dir, geoRemoteRev{
-			ETag: remote.ETag, LastModified: remote.LastModified,
-			CheckedAt: time.Now(), Version: geoSetVersion(dir),
+			ETag: remote.ETag, LastModified: remote.LastModified, Size: remote.Size,
+			CheckedAt: time.Now(), Version: geoSetVersion(dir), Mirror: mirror,
 		})
 	}
 
-	if err := downloadGeoAssets(ctx, client, dir, logf); err != nil {
+	if err := downloadGeoAssetsFrom(ctx, client, dir, "", logf); err != nil {
 		return false, err
 	}
 	// The forced path has no HEAD to copy, so record what is installed and let

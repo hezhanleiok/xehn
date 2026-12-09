@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,9 +26,67 @@ import (
 // floor but makes mihomo abort at rule-load time with "invalid wire-format
 // data". Every file is therefore parsed by the core before it is accepted.
 const (
-	geoDataRepo   = "MetaCubeX/meta-rules-dat"
-	geoDataTagURL = "https://github.com/" + geoDataRepo + "/releases/download/latest/"
+	geoDataRepo = "MetaCubeX/meta-rules-dat"
+	// geoDataPath is the release path on github.com. Mirrors prefix it with their
+	// own host, so the same path is reused verbatim.
+	geoDataPath   = "https://github.com/" + geoDataRepo + "/releases/download/latest/"
+	geoDataTagURL = geoDataPath
 )
+
+// geoSource is one way to fetch an asset. Two shapes exist and both are used:
+//
+//   - CDN-of-the-repo (jsDelivr serves the repo's `release` branch directly).
+//     This never touches github.com at all, which is why it is first: measured
+//     from a mainland link, both databases came down in ~1s each.
+//   - GitHub-proxy prefix (the proxy fetches github.com on our behalf).
+//
+// A plain "prefix + URL" list could not express the first shape, which is the
+// one that actually works without a tunnel.
+type geoSource struct {
+	Label string
+	URL   func(asset string) string
+}
+
+const geoDataReleaseRef = "release"
+
+var geoDataSources = []geoSource{
+	// Pure CDN, no github.com in the request path. Verified: geosite.dat
+	// (4.4 MB) and geoip.metadb (8.5 MB) both 200 in ~1s.
+	{"jsDelivr", func(a string) string {
+		return "https://cdn.jsdelivr.net/gh/" + geoDataRepo + "@" + geoDataReleaseRef + "/" + a
+	}},
+	{"Fastly", func(a string) string {
+		return "https://fastly.jsdelivr.net/gh/" + geoDataRepo + "@" + geoDataReleaseRef + "/" + a
+	}},
+	// GitHub proxies behind Cloudflare. Verified 206 + real bytes.
+	{"ghproxy.net", func(a string) string {
+		return "https://ghproxy.net/" + geoDataPath + a
+	}},
+	{"gh-proxy.com", func(a string) string {
+		return "https://gh-proxy.com/" + geoDataPath + a
+	}},
+	// Direct. Last resort, and the only one that needs no third party.
+	{"github.com", func(a string) string {
+		return geoDataPath + a
+	}},
+}
+
+// geoSourceURL renders one source's URL for an asset.
+func geoSourceURL(label, asset string) string {
+	for _, s := range geoDataSources {
+		if s.Label == label {
+			return s.URL(asset)
+		}
+	}
+	return geoDataSources[0].URL(asset)
+}
+
+// ErrGeoNoRoute reports that every source failed.
+//
+// The caller turns this into one specific instruction: connect first, then
+// update. With a live session the same request goes through the tunnel's mixed
+// port and succeeds, so this is a routing problem, not a broken publisher.
+var ErrGeoNoRoute = errors.New("规则数据下载失败：所有下载源都不可达")
 
 // geoAssets are the files mihomo needs, in download order.
 var geoAssets = []struct {
@@ -161,12 +220,40 @@ func GeoDataValidCached(dir string) error {
 	return err
 }
 
+// GeoHTTPClient builds the client used for database downloads.
+//
+// proxyAddr is the live session's mixed port ("127.0.0.1:7890"), or empty for a
+// direct attempt. Passing it is what makes "connect first, then update" true:
+// Go's default transport only reads HTTP_PROXY from the environment, so a
+// windowsgui process with the system proxy set still dialled github.com
+// directly and failed. With the tunnel up, the same request rides the exit.
+func GeoHTTPClient(proxyAddr string) *http.Client {
+	tr := &http.Transport{
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 45 * time.Second,
+	}
+	if proxyAddr != "" {
+		if u, err := url.Parse("http://" + proxyAddr); err == nil {
+			tr.Proxy = http.ProxyURL(u)
+		}
+	}
+	return &http.Client{Transport: tr, Timeout: 5 * time.Minute}
+}
+
 // DownloadGeoData fetches the databases into dir. A present-but-corrupt set is
 // re-downloaded rather than trusted: the old implementation skipped any file
 // above the size floor, which made a truncated geosite.dat impossible to repair
 // from the UI.
 // logf receives one line per file, suitable for the GUI log panel.
 func DownloadGeoData(ctx context.Context, dir string, logf func(string)) error {
+	return DownloadGeoDataVia(ctx, dir, "", logf)
+}
+
+// DownloadGeoDataVia is DownloadGeoData with an optional proxy.
+func DownloadGeoDataVia(ctx context.Context, dir, proxyAddr string, logf func(string)) error {
 	if logf == nil {
 		logf = func(string) {}
 	}
@@ -178,29 +265,94 @@ func DownloadGeoData(ctx context.Context, dir string, logf func(string)) error {
 		return nil
 	}
 	logf("Geo 数据无法被内核解析，重新下载覆盖…")
-	return downloadGeoAssets(ctx, &http.Client{Timeout: 5 * time.Minute}, dir, logf)
+	return downloadGeoAssets(ctx, GeoHTTPClient(proxyAddr), dir, logf)
 }
 
 // downloadGeoAssets fetches every database and validates the set. It is the one
 // install path shared by the manual button and the periodic refresh, so the two
 // cannot drift on validation.
 func downloadGeoAssets(ctx context.Context, client *http.Client, dir string, logf func(string)) error {
+	return downloadGeoAssetsFrom(ctx, client, dir, "", logf)
+}
+
+// downloadGeoAssetsFrom is downloadGeoAssets with a preferred mirror prefix.
+func downloadGeoAssetsFrom(ctx context.Context, client *http.Client, dir, preferred string, logf func(string)) error {
+	// A refresh replaces live databases that a running session is using. If the
+	// new set does not parse, the old one has to come back — otherwise the very
+	// act of updating is what breaks the split, and the damage survives until
+	// someone notices GEOIP,CN matching nothing.
+	backups := make(map[string]string, len(geoAssets))
+	restore := func() {
+		for dst, bak := range backups {
+			if _, err := os.Stat(bak); err == nil {
+				_ = os.Rename(bak, dst)
+			}
+		}
+	}
+	dropBackups := func() {
+		for _, bak := range backups {
+			_ = os.Remove(bak)
+		}
+	}
 	for _, a := range geoAssets {
 		dst := filepath.Join(dir, a.Name)
-		logf(fmt.Sprintf("下载 %s（%s）…", a.Name, geoDataTagURL+a.Name))
-		n, err := fetchToFile(ctx, client, geoDataTagURL+a.Name, dst, a.Min)
-		if err != nil {
-			return fmt.Errorf("%s: %w", a.Name, err)
+		if data, err := os.ReadFile(dst); err == nil {
+			bak := dst + ".bak"
+			if werr := os.WriteFile(bak, data, 0o644); werr == nil {
+				backups[dst] = bak
+			}
 		}
-		logf(fmt.Sprintf("%s 完成（%.1f MB）", a.Name, float64(n)/(1024*1024)))
 	}
-	// Validation must run against the files that actually landed. A set the
-	// core cannot parse is worse than a stale one, so this is fatal here and
-	// the caller reports it instead of starting a session on broken data.
-	if err := GeoDataValidCached(dir); err != nil {
-		return fmt.Errorf("下载的 Geo 数据仍无法被内核解析: %w", err)
+	// Every mirror is tried in order. github.com is unreachable from plenty of
+	// mainland links, and the release download adds a redirect to a second host,
+	// so a direct-only attempt fails often enough to be the normal outcome. The
+	// first mirror that delivers a set the core can parse wins.
+	var lastErr error
+	order := make([]geoSource, 0, len(geoDataSources))
+	if preferred != "" {
+		for _, s := range geoDataSources {
+			if s.Label == preferred {
+				order = append(order, s)
+			}
+		}
 	}
-	return nil
+	for _, s := range geoDataSources {
+		if s.Label != preferred {
+			order = append(order, s)
+		}
+	}
+	for _, src := range order {
+		ok := true
+		for _, a := range geoAssets {
+			dst := filepath.Join(dir, a.Name)
+			logf(fmt.Sprintf("下载 %s（%s）…", a.Name, src.Label))
+			n, err := fetchToFile(ctx, client, src.URL(a.Name), dst, a.Min)
+			if err != nil {
+				lastErr = fmt.Errorf("%s 经 %s: %w", a.Name, src.Label, err)
+				ok = false
+				break
+			}
+			logf(fmt.Sprintf("%s 完成（%.1f MB，%s）", a.Name, float64(n)/(1024*1024), src.Label))
+		}
+		if !ok {
+			continue
+		}
+		// Validation must run against the files that actually landed. A set the
+		// core cannot parse is worse than a stale one.
+		if verr := GeoDataValidCached(dir); verr != nil {
+			lastErr = fmt.Errorf("%s 提供的数据无法被内核解析: %w", src.Label, verr)
+			continue
+		}
+		dropBackups()
+		return nil
+	}
+	// Nothing worked. Put the old set back and let the caller say what to do —
+	// the answer is "connect first": through the tunnel the same request works.
+	restore()
+	if lastErr == nil {
+		lastErr = errors.New("没有可用的下载源")
+	}
+	return fmt.Errorf("%w（最后一次错误: %v）", ErrGeoNoRoute, lastErr)
 }
 
 // fetchToFile streams url into dst through a .part file, so an interrupted
@@ -241,6 +393,20 @@ func fetchToFile(ctx context.Context, client *http.Client, url, dst string, min 
 	if n < min {
 		os.Remove(tmp)
 		return n, fmt.Errorf("下载内容异常（只有 %d 字节）", n)
+	}
+	// The floor alone is not integrity. A TCP connection that dies mid-body can
+	// still end io.Copy with a nil error (half-close), and geoip.metadb is ~8 MB
+	// with a 512 KB floor — so a 2 MB truncation passes the floor, gets renamed
+	// into place, and mihomo then loads a protobuf that ends in the middle of a
+	// record. Measured on 1.1.56: `geoip.metadb: unexpected EOF` in the client
+	// log, after which GEOIP,CN matched nothing and every mainland site was
+	// proxied while the country tile showed "—".
+	//
+	// Content-Length is the cheap ground truth when the server sends it; when it
+	// does not, the set-level validation in downloadGeoAssets is the backstop.
+	if resp.ContentLength > 0 && n != resp.ContentLength {
+		os.Remove(tmp)
+		return n, fmt.Errorf("下载不完整：声明 %d 字节，实际 %d 字节", resp.ContentLength, n)
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		os.Remove(tmp)

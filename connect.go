@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -110,23 +111,22 @@ const (
 	verifyRetryDelay = 2 * time.Second
 	// openvpnMaxAttempts caps base-endpoint × relay combinations in one connect.
 	// A VPN Gate relay that cannot handshake is common; the candidates arrive
-	// already ordered (residential block first, then the datacenter fleet), so six
-	// attempts give the failover chain room without turning one connect into a
-	// multi-minute walk through dead nodes.
-	openvpnMaxAttempts = 6
+	// already ordered (residential block first, then the datacenter fleet), so
+	// four attempts give the failover chain room without turning one connect
+	// into a multi-minute walk through dead nodes. It was six, which at 32s a
+	// relay is the 3-minute connect users reported.
+	openvpnMaxAttempts = 4
 	// openvpnWarmupWindow is how long one relay gets to complete its OpenVPN
 	// handshake. mihomo detaches the handshake from the inbound dial (see
-	// openvpnHandshakeTimeout), so the first client request necessarily fails;
-	// repeated requests keep the outbound dialling until the tunnel is up. The
-	// outbound itself gives up after openvpnHandshakeTimeout seconds, so waiting
-	// longer than that only delays the next candidate.
+	// openvpnHandshakeTimeout), so the outbound itself is the thing being
+	// waited on; the window follows that ceiling automatically.
 	openvpnWarmupWindow = time.Duration(openvpnHandshakeTimeout+2) * time.Second
-	// openvpnWarmupReqTimeout bounds one warm-up request. It has to outlast the
-	// outbound's own handshake (2s direct, 5-8s when the relay is carried by a
-	// tunnel): at 4s every request was cancelled mid-handshake and the retry
-	// restarted it, so a healthy relay never linked and the connect rotated
-	// through the whole candidate list reporting "handshake timeout".
-	openvpnWarmupReqTimeout = 12 * time.Second
+	// openvpnWarmupProbeTimeout bounds ONE /proxies/delay call. It is the whole
+	// handshake budget, not a per-request slice: the delay endpoint runs the
+	// outbound's own dial, so giving it the full ceiling is what lets a relay
+	// that needs 20-28s actually finish. The old code capped each request at 12s
+	// through an inbound that had already given up at 5s, so nothing could link.
+	openvpnWarmupProbeTimeout = time.Duration(openvpnHandshakeTimeout) * time.Second
 	// openvpnSpeedProbeBytes / openvpnSpeedProbeTimeout are the verification
 	// transfer for an OpenVPN exit. Larger than the generic 128 KiB gate
 	// because the same transfer also feeds the speed ranking: 128 KiB is
@@ -1248,22 +1248,69 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	return fmt.Errorf("connect failed: OpenVPN 出口在 %d 个组合上均未通过验证: %w", tried, lastErr)
 }
 
-// warmupOpenVPN keeps triggering the chained openvpn outbound until it really
-// carries a request. mihomo's inbound gives up on a dial after 5s while the
-// outbound keeps its handshake alive for handshake-timeout seconds, so the
-// first requests through a fresh session are expected to fail; verifyTunnel
-// would otherwise see a dead-looking tunnel on a perfectly healthy relay.
-func warmupOpenVPN(ctx context.Context, mixedPort int, label string) error {
-	proxyURL := mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))
-	client := &http.Client{
-		Timeout: openvpnWarmupReqTimeout,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(proxyURL),
-		},
+// proxyDelayMS asks the core to dial through one named outbound and report the
+// round-trip in milliseconds.
+//
+// This is the fix for "OpenVPN 连接要几分钟". The previous warm-up sent plain
+// HTTP through the mixed port, and mihomo's inbound aborts a dial after 5s no
+// matter what the outbound is doing. A cold VPN Gate relay needs 7-20s, so
+// every request died at 5s with an opaque 502, the retry started a fresh dial,
+// and the relay could never finish a handshake it was already most of the way
+// through. Six candidates × 32s of that is the 2-3 minute connect measured on
+// 1.1.55 (xehn.log: 03:11:03 → 03:13:22).
+//
+// /proxies/{name}/delay runs the outbound's OWN handshake with the timeout the
+// caller passes — it does not go through an inbound at all — so one call is
+// enough for the relay to link, and the answer is the real latency when it
+// does.
+func proxyDelayMS(ctx context.Context, apiPort int, name string, timeout time.Duration) (int, error) {
+	if apiPort == 0 {
+		return 0, fmt.Errorf("核心 API 端口未知")
 	}
-	// Plain HTTP on purpose: the exit only has to prove it forwards bytes, and
-	// a TLS handshake through a 1s-RTT relay adds time to every attempt.
-	target := "http://www.gstatic.com/generate_204"
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	q := url.Values{}
+	q.Set("timeout", strconv.FormatInt(timeout.Milliseconds(), 10))
+	q.Set("url", "http://www.gstatic.com/generate_204")
+	u := fmt.Sprintf("http://127.0.0.1:%d/proxies/%s/delay?%s",
+		apiPort, url.PathEscape(name), q.Encode())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return 0, err
+	}
+	client := &http.Client{Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true}}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var out struct {
+		Delay   int    `json:"delay"`
+		Message string `json:"message"`
+	}
+	if jerr := json.Unmarshal(body, &out); jerr != nil {
+		return 0, fmt.Errorf("核心返回无法解析: %s", strings.TrimSpace(string(body)))
+	}
+	if resp.StatusCode != http.StatusOK || out.Delay <= 0 {
+		msg := strings.TrimSpace(out.Message)
+		if msg == "" {
+			msg = strings.TrimSpace(string(body))
+		}
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return 0, fmt.Errorf("%s", msg)
+	}
+	return out.Delay, nil
+}
+
+// warmupOpenVPN keeps triggering the chained openvpn outbound until it really
+// carries a request. A relay that cannot link within the window is a dead
+// candidate, not a slow one.
+func warmupOpenVPN(ctx context.Context, mixedPort, apiPort int, label string) error {
+	_ = mixedPort // kept for callers/tests; the probe no longer dials the mixed port
 	deadline := time.Now().Add(openvpnWarmupWindow)
 	started := time.Now()
 	attempts := 0
@@ -1273,24 +1320,24 @@ func warmupOpenVPN(ctx context.Context, mixedPort int, label string) error {
 			return err
 		}
 		attempts++
-		resp, err := client.Get(target)
-		if err == nil {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusNoContent || (resp.StatusCode >= 200 && resp.StatusCode < 400) {
-				stageMsg(fmt.Sprintf("[%s] OpenVPN 中继握手完成（第 %d 次探测，%ds）", label, attempts, int(time.Since(started).Seconds())))
-				return nil
-			}
-			err = fmt.Errorf("HTTP %d", resp.StatusCode)
+		remain := time.Until(deadline)
+		if remain > openvpnWarmupProbeTimeout {
+			remain = openvpnWarmupProbeTimeout
+		}
+		ms, err := proxyDelayMS(ctx, apiPort, mihomoOpenVPNName, remain)
+		if err == nil && ms > 0 {
+			stageMsg(fmt.Sprintf("[%s] OpenVPN 中继握手完成（第 %d 次探测，%ds，%dms）",
+				label, attempts, int(time.Since(started).Seconds()), ms))
+			return nil
 		}
 		lastErr = err
-		if attempts%3 == 0 {
+		if attempts%2 == 0 {
 			stageMsg(fmt.Sprintf("[%s] OpenVPN 中继握手中…（%ds）", label, int(time.Since(started).Seconds())))
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(500 * time.Millisecond):
 		}
 	}
 	if lastErr == nil {
@@ -1717,7 +1764,7 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 		defer cancelWarm()
 		fatalCh, stopWatch := watchOpenVPNLogs(warmCtx, opts.apiPort)
 		warmDone := make(chan error, 1)
-		go func() { warmDone <- warmupOpenVPN(warmCtx, opts.mixedPort, label) }()
+		go func() { warmDone <- warmupOpenVPN(warmCtx, opts.mixedPort, opts.apiPort, label) }()
 		select {
 		case werr := <-warmDone:
 			stopWatch()

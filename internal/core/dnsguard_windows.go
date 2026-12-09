@@ -12,22 +12,55 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// The resolvers the host is pointed at while a TUN session is up.
+// tunGatewayIPv4 is the peer address of the TUN adapter's /30 — NOT the
+// adapter's own address. mihomo assigns 198.18.0.1/30 to the wintun device and
+// the core log states it on every start:
+// `[TUN] Tun adapter listening at: XEHN([198.18.0.1/30],[])`.
 //
-// They have to be non-LAN addresses, because that is the whole point: a LAN
-// resolver (the router) is reached over its own /24 route, which is more
-// specific than the tunnel's default route, so those queries never enter the
-// tunnel and mihomo's dns-hijack cannot answer them. A public address goes out
-// the default route, into the tunnel, and is answered by mihomo like any other
-// hijacked query.
+// 198.18.0.2 and not 198.18.0.1: Windows treats a packet addressed to a local
+// interface address as loopback and delivers it to itself, so a resolver
+// pointed at .1 is answered by the kernel and never reaches the userspace
+// stack. .2 is inside the /30 (on-link, so the route can only be the TUN) but
+// is not owned by this host, so the packet is handed to the wintun device,
+// where mihomo's dns-hijack (any:53) picks it up.
 //
-// They also have to be real resolvers, so a client that dies before restoring
-// leaves a working machine instead of a broken one.
-var dnsGuardResolvers = []string{"223.5.5.5", "119.29.29.29"}
+// This is the ONLY address that reliably drags the host's DNS into the tunnel.
+//
+// The previous pair (223.5.5.5 / 119.29.29.29) was chosen because it is
+// "public, so it goes out the default route into the tunnel". That reasoning
+// holds for TCP and for sockets the proxy stack owns, and it is wrong for the
+// Windows DNS client: for a UDP/53 query it binds the socket to the adapter
+// that owns the resolver (IP_UNICAST_IF), so the packet's source address is the
+// WLAN's, route lookup then picks the physical interface, and the query leaves
+// the machine without ever entering the TUN. The ISP's transparent :53 hijack
+// answers it — measured on 1.1.55: ipspot.org reported China Telecom
+// 123.161.62.177 for a session whose exit was Singapore, while the same session
+// also showed Cloudflare/Google resolvers for the queries that DID go through
+// (TCP DoH). Mixed results in one report is the signature of this split.
+//
+// Pointing the adapter into the TUN's own /30 fixes it by construction: there
+// is no other route the packet could take, the source address belongs to the
+// TUN, and mihomo answers it. It also removes the 2-second retry storm seen in
+// the core log — Windows 11 auto-upgrades a *known public* resolver to DoH, and
+// 223.5.5.5:443 was REJECTed by dnsGuardDoHBlockRules forever. A benchmark-net
+// gateway is never a DoH candidate, so that loop cannot start.
+var tunGatewayIPv4 = "198.18.0.2"
+
+// Both ends of the TUN's /30 are listed. Windows 10+ queries a resolver list in
+// parallel, so a dead entry costs nothing and the pair covers both possible
+// behaviours of the userspace stack: .2 is "on-link but not local" (always
+// forwarded into the wintun device), .1 is the interface's own address (some
+// builds of the stack answer it, some let the kernel loop it back). Whichever
+// one mihomo actually picks up, the query is answered through the tunnel.
+var dnsGuardResolvers = []string{tunGatewayIPv4, "198.18.0.1"}
 
 // dnsGuardResolversV6 is only installed when an adapter is IPv6-only (no IPv4
 // resolvers to carry DNS into the tunnel); dual-stack adapters clear IPv6 DNS so
 // link-local RDNSS (fe80::...) and native IPv6 bypass cannot leak queries.
+//
+// The TUN has no IPv6 address in v4 sessions, so this list keeps public
+// resolvers: an IPv6-only adapter still needs a working resolver, and the
+// alternative (leaving it empty) strands the machine when the session ends.
 var dnsGuardResolversV6 = []string{"2400:3200::1", "2402:4e00::"}
 
 // DNSGuardResolvers exposes the pair for the connect log line.

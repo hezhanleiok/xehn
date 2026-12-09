@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -2047,6 +2048,17 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].LatencyMS = o.HandshakeMS
 						u.m.vpnNodes[i].MeasuredBps = o.Bps
 						u.m.vpnNodes[i].ProbeErr = ""
+					} else if o.HandshakeOnly {
+						// Linked and forwarded bytes, but the rate sample did not
+						// reach the floor. Usable: count it, keep its latency,
+						// and show "partial" rather than painting it 超时.
+						okN++
+						u.m.probeResults[o.NodeID] = probeResult{State: "partial", MS: o.HandshakeMS}
+						u.m.vpnNodes[i].ProbeState = "partial"
+						u.m.vpnNodes[i].ProbeMS = o.HandshakeMS
+						u.m.vpnNodes[i].LatencyMS = o.HandshakeMS
+						u.m.vpnNodes[i].MeasuredBps = 0
+						u.m.vpnNodes[i].ProbeErr = ""
 					} else if o.BudgetSkipped() {
 						// The handshake completed, so the relay demonstrably
 						// works; only the speed sample was skipped because the
@@ -2059,6 +2071,15 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].ProbeMS = o.HandshakeMS
 						u.m.vpnNodes[i].LatencyMS = o.HandshakeMS
 						u.m.vpnNodes[i].MeasuredBps = 0
+						u.m.vpnNodes[i].ProbeErr = ""
+					} else if errors.Is(o.Err, context.Canceled) {
+						// The sweep was stopped (window closed, the button
+						// pressed again, mode switched). That says nothing
+						// about the relay, so it must not be painted 失败 —
+						// a half-finished sweep that marks every unvisited
+						// node dead is exactly the "测速把节点测没了" report.
+						u.m.probeResults[o.NodeID] = probeResult{State: "skip"}
+						u.m.vpnNodes[i].ProbeState = ""
 						u.m.vpnNodes[i].ProbeErr = ""
 					} else {
 						failN++

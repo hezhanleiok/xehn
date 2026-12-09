@@ -1,9 +1,11 @@
 package core
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // GeoDataReady is the gate the settings page uses to offer the "bypass
@@ -47,5 +49,29 @@ func TestGeoDataReady(t *testing.T) {
 	}
 	if GeoDataReady(dir) {
 		t.Fatal("missing geoip.metadb reported ready")
+	}
+}
+
+// TestGeoPrimarySourceServesBothAssets is the one live check that the first
+// entry in geoDataSources actually delivers both databases from a mainland
+// link. It is skipped in -short mode (no network) but kept because the whole
+// point of the source list is that "the first source works without a tunnel".
+func TestGeoPrimarySourceServesBothAssets(t *testing.T) {
+	if testing.Short() {
+		t.Skip("network test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	client := GeoHTTPClient("")
+	for _, a := range geoAssets {
+		dst := filepath.Join(dir, a.Name)
+		n, err := fetchToFile(ctx, client, geoDataSources[0].URL(a.Name), dst, a.Min)
+		if err != nil {
+			t.Fatalf("%s from %s: %v", a.Name, geoDataSources[0].Label, err)
+		}
+		if n < a.Min {
+			t.Fatalf("%s: got %d bytes, below floor %d", a.Name, n, a.Min)
+		}
 	}
 }
