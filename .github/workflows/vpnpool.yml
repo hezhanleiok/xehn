@@ -70,3 +70,13 @@ jobs:
           TREE=$(printf '100644 blob %s\tnodes.json\n' "$BLOB" | git mktree)
           COMMIT=$(git commit-tree "$TREE" -m "pool: $(date -u +%Y-%m-%dT%H:%M:%SZ)")
           git push --force origin "$COMMIT:refs/heads/pool"
+
+      - name: Purge the jsDelivr cache
+        run: |
+          # jsDelivr caches branch aliases; without a purge it kept serving a
+          # snapshot from minutes earlier even when the branch had moved on.
+          # The client reads ghproxy first for exactly that reason, so this is
+          # best effort — a failed purge must not fail the run.
+          curl -sS --max-time 20 \
+            "https://purge.jsdelivr.net/gh/hezhanleiok/xehn@pool/nodes.json" \
+            || echo "purge failed, ghproxy still serves the fresh copy"

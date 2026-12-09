@@ -35,22 +35,31 @@ const (
 	// small JSON file on a CDN; if it is not here in five seconds it is not
 	// coming, and the direct fetch is already running in parallel.
 	vpnGateCloudTimeout = 5 * time.Second
-	// vpnGateCloudMaxAge is how old a cloud snapshot may be before it is only
-	// used as a fallback. The aggregator refreshes every 20 minutes, so a
-	// day-old file means the pipeline is broken, not that the relays are gone.
-	vpnGateCloudMaxAge = 12 * time.Hour
+	// vpnGateCloudMaxAge bounds how old a cloud snapshot may be and still be
+	// used. The aggregator refreshes every 20 minutes, so anything approaching
+	// this age means the pipeline is broken rather than that the relays are
+	// gone. Six hours, not twelve: VPN Gate's list churns hard enough that a
+	// half-day-old snapshot is mostly relays that have already left.
+	vpnGateCloudMaxAge = 6 * time.Hour
 )
 
-// vpnGatePoolURLs are the pre-aggregated pool mirrors, fastest first.
+// vpnGatePoolURLs are the pool mirrors, freshest first.
 //
-// jsDelivr serves the repository's `pool` branch directly and the request path
-// contains no github.com, which is what makes it reachable from a network that
-// blocks GitHub — the same property that made it the primary geo-data mirror in
-// 1.1.58. fastly is the second jsDelivr edge, then GitHub raw as the last
-// resort (it only ever works when the tunnel is already up).
+// Order is by freshness, not by speed, because freshness decides whether the
+// pool is worth anything: measured 2026-12-10, jsDelivr kept serving a branch
+// snapshot from four minutes earlier even after an explicit purge, while
+// ghproxy re-read raw.githubusercontent immediately.
+//
+// ghproxy.net proxies raw.githubusercontent.com and was one of the four mirrors
+// that survived the 1.1.58 measurements. jsDelivr stays second: it is the most
+// reliable of the group (it serves the repository with no github.com in the
+// path, which is why it leads the geo-data list) but its branch alias is cached,
+// so it is the "reachable but possibly minutes old" fallback. raw.githubusercontent
+// is last because it is blocked on exactly the networks this route exists to
+// serve — it only works once the tunnel is already up.
 var vpnGatePoolURLs = []string{
+	"https://ghproxy.net/https://raw.githubusercontent.com/hezhanleiok/xehn/pool/nodes.json",
 	"https://cdn.jsdelivr.net/gh/hezhanleiok/xehn@pool/nodes.json",
-	"https://fastly.jsdelivr.net/gh/hezhanleiok/xehn@pool/nodes.json",
 	"https://raw.githubusercontent.com/hezhanleiok/xehn/pool/nodes.json",
 }
 
