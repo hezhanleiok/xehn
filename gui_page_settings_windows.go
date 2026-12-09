@@ -180,7 +180,10 @@ func lanAuthHint(s clientSettings) string {
 	case s.LanUser == "" && s.LanPass == "":
 		return tr("留空表示不验证，局域网内任何人都能用")
 	case s.LanUser == "" || s.LanPass == "":
-		return tr("用户名和密码需同时填写才生效")
+		// Half a pair does not authenticate anything, and publishing an open
+		// proxy is the opposite of what the user typed a password for. The
+		// render treats it as disabled (settings.apply), so say that plainly.
+		return tr("用户名和密码需同时填写才会开启共享（现在未开启）")
 	default:
 		return trf("已启用：其它设备需输入用户名 %s 与密码", s.LanUser)
 	}

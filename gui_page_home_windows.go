@@ -1571,6 +1571,10 @@ func vpnNodeLatencyLabel(n vpnGateNode) string {
 		return tr("超时")
 	case "ok":
 		return trf("%s·%dms·%s", n.classTag(), n.ProbeMS, vpnProbeSpeedText(n.MeasuredBps))
+	case "partial":
+		// Handshake proved the relay works; only the speed sample was skipped.
+		// Show the latency it did measure rather than a red 超时.
+		return trf("%s·%dms·%s", n.classTag(), n.ProbeMS, tr("未测速"))
 	default:
 		return tr("未检测")
 	}
@@ -1581,7 +1585,9 @@ func vpnNodeLatencyText(n vpnGateNode) string {
 	switch n.ProbeState {
 	case "fail":
 		return tr("超时")
-	case "ok":
+	case "ok", "partial":
+		// "partial" measured a handshake but skipped the speed sample; the
+		// latency is real, so it belongs in this column.
 		return trf("%dms", n.ProbeMS)
 	default:
 		return tr("未检测")
@@ -2041,6 +2047,19 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].LatencyMS = o.HandshakeMS
 						u.m.vpnNodes[i].MeasuredBps = o.Bps
 						u.m.vpnNodes[i].ProbeErr = ""
+					} else if o.BudgetSkipped() {
+						// The handshake completed, so the relay demonstrably
+						// works; only the speed sample was skipped because the
+						// shared download budget ran out. Count it as usable and
+						// show its handshake latency — painting it 超时 is what
+						// made a 99-node list report 20-30 usable.
+						okN++
+						u.m.probeResults[o.NodeID] = probeResult{State: "partial", MS: o.HandshakeMS}
+						u.m.vpnNodes[i].ProbeState = "partial"
+						u.m.vpnNodes[i].ProbeMS = o.HandshakeMS
+						u.m.vpnNodes[i].LatencyMS = o.HandshakeMS
+						u.m.vpnNodes[i].MeasuredBps = 0
+						u.m.vpnNodes[i].ProbeErr = ""
 					} else {
 						failN++
 						u.m.probeResults[o.NodeID] = probeResult{State: "fail", Err: probeFailReason(o)}
@@ -2189,6 +2208,10 @@ func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNod
 	switch n.ProbeState {
 	case "ok":
 		latCol = th.ok
+	case "partial":
+		// Usable, just not speed-ranked: the neutral colour, never the red
+		// that means "this relay did not answer".
+		latCol = th.dim
 	case "fail":
 		latCol = rx(214, 69, 69)
 	}

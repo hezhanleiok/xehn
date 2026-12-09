@@ -580,9 +580,18 @@ func (s clientSettings) apply(o *options) {
 	if s.APIPort > 0 {
 		o.apiPort = s.APIPort
 	}
-	o.allowLan = s.AllowLan
-	// Only a complete pair becomes an authentication entry; normalize already
-	// cleared half-filled ones.
+	// LAN sharing has three states, and the middle one used to be a hole.
+	//
+	//   - both fields empty  → open proxy, which the settings page states
+	//     outright ("留空表示不验证，局域网内任何人都能用"). The user chose it.
+	//   - exactly one filled → the user clearly meant to require a password.
+	//     Rendering an OPEN proxy here is the opposite of what they asked for,
+	//     and it is silent: the hint says the pair "won't take effect", which
+	//     reads as "LAN sharing is off" rather than "your proxy is unauthenticated".
+	//     Treat it as off so a half-typed password can never publish the tunnel.
+	//   - both filled        → authenticated, as configured.
+	halfFilled := (s.LanUser == "") != (s.LanPass == "")
+	o.allowLan = s.AllowLan && !halfFilled
 	if s.AllowLan && s.LanUser != "" && s.LanPass != "" {
 		o.lanAuth = s.LanUser + ":" + s.LanPass
 	}

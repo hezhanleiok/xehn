@@ -1544,6 +1544,16 @@ var dataPlaneSources = []string{
 	// an anycast endpoint with no China presence to speak of, so it is a
 	// genuinely independent fourth opinion rather than another Cloudflare path.
 	"https://checkip.amazonaws.com",
+	// A source that carries NO exit IP on purpose, as a reachability backstop.
+	//
+	// Measured on 1.1.52: a subscription exit that sustained 364 KB/s answered
+	// speed.cloudflare.com with a 2xx and an empty body, and timed out on the
+	// three IP echoes. Every source that could name the exit failed while the
+	// tunnel forwarded bytes perfectly — the probe declared a working session
+	// dead and the guard restarted it. A static CDN object proves the one thing
+	// that matters here (bytes cross the tunnel) and is served from infrastructure
+	// the exits above do not share.
+	"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js",
 }
 
 // probeTimeout bounds one source's round-trip. Deliberately short: with a dead
@@ -1609,11 +1619,87 @@ func exitProbeClient(mixedPort int) *http.Client {
 	return c
 }
 
+// probeSourceResult is one source's answer to "does a request complete?".
+type probeSourceResult struct {
+	state clientState
+	code  int
+	err   error
+	// reachable is true for any 2xx, even one that carries no exit IP (a static
+	// CDN object). It proves the tunnel forwards bytes, which is the question.
+	reachable bool
+}
+
+// probeOneSource asks a single URL through the proxy and classifies the answer.
+func probeOneSource(client *http.Client, u string, timeout time.Duration) probeSourceResult {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return probeSourceResult{err: err}
+	}
+	// speed.cloudflare.com/meta answers 403 (or an empty {}) without a Referer;
+	// every other /meta caller (fetchMeta, the speed test) sets metaReferer.
+	// Without it the primary source always refuses, so the probe could never
+	// populate colo/country/city from a live tunnel.
+	if strings.HasPrefix(u, "https://speed.cloudflare.com") {
+		req.Header.Set("Referer", metaReferer)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return probeSourceResult{err: err}
+	}
+	body := make([]byte, 4096)
+	n, _ := resp.Body.Read(body)
+	resp.Body.Close()
+	raw := string(body[:n])
+	var out clientState
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Not evidence. 502/504 is mihomo reporting that its own dial through
+		// the tunnel timed out — the canonical dark tunnel — and a 4xx is an
+		// edge refusing this exit.
+		return probeSourceResult{code: resp.StatusCode}
+	}
+	m := parseMeta(raw)
+	if m.colo != "" {
+		out.Country, out.Colo, out.NodeCity = m.loc, m.colo, m.coloCity
+	}
+	if m.ip != "" {
+		out.ExitIP = m.ip
+	}
+	if out.ExitIP == "" {
+		if ip := traceField(raw, "ip"); ip != "" {
+			out.ExitIP = ip
+		}
+	}
+	if out.ExitIP == "" {
+		// ipify answers with the bare address as the whole body.
+		if ip := strings.TrimSpace(raw); net.ParseIP(ip) != nil {
+			out.ExitIP = ip
+		}
+	}
+	return probeSourceResult{state: out, code: resp.StatusCode, reachable: true}
+}
+
 // fetchExitProbe answers "does a real request complete through this proxy?".
 // A zero sourceTimeout/budget means the steady-state values (probeTimeout,
 // probeBudget); the connect gate passes a wider pair for its first probe on a
 // lazily-dialled protocol, where the very request it sends is also the one that
 // triggers the tunnel's dial.
+//
+// All sources are asked AT ONCE, first success wins.
+//
+// They used to be walked in sequence under a shared budget, which made the
+// verdict depend on which source happened to be slow rather than on whether the
+// tunnel worked. Measured on 1.1.52 against a subscription exit that carries
+// 364 KB/s perfectly well: speed.cloudflare.com returned a 2xx with an EMPTY
+// body (its /__down is throttled for some exits), the request still burned the
+// per-source ceiling, and the probe spent its whole budget before reaching the
+// sources that would have answered. The health guard then saw three consecutive
+// failures and tore a working session down — the "connects, then drops and
+// reconnects" report.
+//
+// Racing them fixes both halves: a slow source no longer spends the budget the
+// others needed, and every source gets a chance on every probe.
 func fetchExitProbe(mixedPort int, sourceTimeout, budget time.Duration) (clientState, error) {
 	if sourceTimeout <= 0 {
 		sourceTimeout = probeTimeout
@@ -1621,99 +1707,64 @@ func fetchExitProbe(mixedPort int, sourceTimeout, budget time.Duration) (clientS
 	if budget <= 0 {
 		budget = probeBudget
 	}
-	var out clientState
 	client := exitProbeClient(mixedPort)
+
+	// Per-source ceiling is capped by the whole-probe budget, so one source can
+	// never outlive the probe.
+	timeout := sourceTimeout
+	if budget < timeout {
+		timeout = budget
+	}
+
+	results := make(chan probeSourceResult, len(dataPlaneSources))
+	for _, u := range dataPlaneSources {
+		go func(u string) {
+			results <- probeOneSource(client, u, timeout)
+		}(u)
+	}
+
 	var (
+		out      clientState
+		proven   bool
 		lastErr  error
 		lastCode int
-		proven   bool
 	)
-	started := time.Now()
-	for _, u := range dataPlaneSources {
-		remaining := budget - time.Since(started)
-		if remaining <= 0 {
-			// Out of budget: whatever else the sources might have said, the
-			// answer a user waiting for the internet can use is already no.
-			if lastErr == nil && lastCode == 0 {
-				lastErr = fmt.Errorf("probe via tunnel: no source answered within %s", budget)
+	// Collect every answer. Return early only on a 2xx that also identified the
+	// exit, because that is the one result the UI can show in full.
+	for range dataPlaneSources {
+		r := <-results
+		if r.reachable {
+			if !proven {
+				proven = true
+				out = r.state
 			}
-			break
-		}
-		// Bound this request by the remaining budget, not just by the
-		// per-source ceiling: checking the budget only before each source let
-		// the last one run its full ceiling past the whole-probe deadline.
-		reqTimeout := sourceTimeout
-		if remaining < reqTimeout {
-			reqTimeout = remaining
-		}
-		reqCtx, cancelReq := context.WithTimeout(context.Background(), reqTimeout)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
-		if err != nil {
-			cancelReq()
-			lastErr = err
+			if r.state.ExitIP != "" {
+				// Prefer an answer that carries the exit address; it also
+				// carries colo/country when it came from Cloudflare's meta.
+				out = r.state
+				return out, nil
+			}
 			continue
 		}
-		// speed.cloudflare.com/meta answers 403 (or an empty {}) without a
-		// Referer; every other /meta caller (fetchMeta, the speed test) sets
-		// metaReferer. Without it the primary source always refuses, so the
-		// probe could never populate colo/country/city from a live tunnel.
-		if strings.HasPrefix(u, "https://speed.cloudflare.com") {
-			req.Header.Set("Referer", metaReferer)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			cancelReq()
-			lastErr = err
-			continue
-		}
-		body := make([]byte, 4096)
-		n, _ := resp.Body.Read(body)
-		resp.Body.Close()
-		cancelReq()
-		raw := string(body[:n])
-		code := resp.StatusCode
-		if code < 200 || code >= 300 {
-			// Not evidence. 502/504 is mihomo reporting that its own dial
-			// through the tunnel timed out - the canonical dark tunnel - and
-			// a 4xx is an edge refusing this exit. Try the next source
-			// instead of either trusting or dooming the tunnel on it.
+		if r.err != nil {
 			if lastErr == nil {
-				lastCode = code
+				lastErr = r.err
 			}
 			continue
 		}
-		proven = true
-		m := parseMeta(raw)
-		if m.colo != "" {
-			out.Country, out.Colo, out.NodeCity = m.loc, m.colo, m.coloCity
-		}
-		if m.ip != "" {
-			// Cloudflare's meta body carries clientIp, so the primary source
-			// alone answers IP + colo + country and we can stop here.
-			out.ExitIP = m.ip
-		}
-		if out.ExitIP == "" {
-			if ip := traceField(raw, "ip"); ip != "" {
-				out.ExitIP = ip
-			}
-		}
-		if out.ExitIP == "" {
-			// ipify answers with the bare address as the whole body.
-			if ip := strings.TrimSpace(raw); net.ParseIP(ip) != nil {
-				out.ExitIP = ip
-			}
-		}
-		if out.ExitIP != "" {
-			break
+		if lastCode == 0 {
+			lastCode = r.code
 		}
 	}
-	if !proven {
-		if lastErr != nil {
-			return out, lastErr
-		}
-		return out, fmt.Errorf("probe via tunnel: HTTP %d", lastCode)
+	if proven {
+		// The tunnel forwards bytes but no source identified the exit. That is
+		// still a live tunnel: reporting it dead is what tears sessions down.
+		return out, nil
 	}
-	return out, nil
+	if lastErr != nil {
+		return out, lastErr
+	}
+	return out, fmt.Errorf("probe via tunnel: HTTP %d", lastCode)
 }
 
 // traceField pulls one "key=value" line out of Cloudflare's /cdn-cgi/trace body.
@@ -1732,13 +1783,19 @@ func traceField(body, key string) string {
 // explicitly separates the two, because DNS failing while TCP still connects
 // has a different fix (the resolver list) from the tunnel being torn down.
 func probeDNSTunnel(mixedPort int) error {
-	client := &http.Client{
-		Timeout: probeTimeout,
-		Transport: &http.Transport{
-			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
-		},
+	// Same cached client as the exit probe: this runs on every connect and on
+	// every retry, and a fresh Transport per call leaks its pool. That client
+	// carries no Timeout on purpose (fetchExitProbe supplies a per-request
+	// deadline), so the deadline is attached here.
+	client := exitProbeClient(mixedPort)
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		"https://dns.google/resolve?name=cloudflare.com&type=A", nil)
+	if err != nil {
+		return err
 	}
-	resp, err := client.Get("https://dns.google/resolve?name=cloudflare.com&type=A")
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -1754,17 +1811,40 @@ func probeDNSTunnel(mixedPort int) error {
 	return nil
 }
 
-// fetchV6State proves the tunnel carries IPv6 by fetching Cloudflare's trace
-// from a v6-only literal address through the proxy (and falling back to
-// api6.ipify.org if the Cloudflare literal refuses). Trace also carries country
-// and colo so v6-only sessions populate the Home geo tile.
-func fetchV6State(mixedPort int) (clientState, error) {
-	client := &http.Client{
+// v6ProbeClients caches one client per mixed port for the IPv6 probe.
+//
+// fetchV6State runs inside checkDataPlane, which the health guard calls every
+// 10 seconds. Building a fresh Transport on each call leaked a connection pool
+// and its reader goroutines per poll — the same handle/working-set climb
+// documented for the exit probe (see exitProbeClient). The transport is
+// identical for a given port, so one client serves every call.
+var (
+	v6ProbeMu      sync.Mutex
+	v6ProbeClients = map[int]*http.Client{}
+)
+
+func v6ProbeClient(mixedPort int) *http.Client {
+	v6ProbeMu.Lock()
+	defer v6ProbeMu.Unlock()
+	if c, ok := v6ProbeClients[mixedPort]; ok {
+		return c
+	}
+	c := &http.Client{
 		Timeout: 6 * time.Second,
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(mustParseURL("http://127.0.0.1:" + strconv.Itoa(mixedPort))),
 		},
 	}
+	v6ProbeClients[mixedPort] = c
+	return c
+}
+
+// fetchV6State proves the tunnel carries IPv6 by fetching Cloudflare's trace
+// from a v6-only literal address through the proxy (and falling back to
+// api6.ipify.org if the Cloudflare literal refuses). Trace also carries country
+// and colo so v6-only sessions populate the Home geo tile.
+func fetchV6State(mixedPort int) (clientState, error) {
+	client := v6ProbeClient(mixedPort)
 	var lastErr error
 	if resp, err := client.Get("https://[2606:4700:4700::1111]/cdn-cgi/trace"); err == nil {
 		body := make([]byte, 4096)

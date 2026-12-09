@@ -42,39 +42,39 @@ type options struct {
 	// but the mainland half of the split still has to exist, and domesticDNSList
 	// only supplies it when the list is a default rather than a user choice.
 	dnsForeignDefault string
-	proxy          string
-	relay          string
-	freshAccount   bool
-	iface          string
-	accountPath    string
-	genI1          string
-	i1Host         string
-	target         string
-	through        string
-	innerProto     string
-	outerProto     string
-	node           string
-	country        string
-	excludeNode    string
-	excludeCountry string
-	targets        []netip.Prefix
-	colos          []string
-	countries      []string
-	dropColos      []string
-	dropCountries  []string
-	best           bool
-	noReport       bool
-	tableOff       bool
-	noDNS          bool
-	i1Explicit     bool
-	tunPingCheck   bool
-	speed          bool
-	genJunk        bool
-	wantMeta       bool
-	ipv6           bool
-	full           bool
-	plain          bool
-	emoji          bool
+	proxy             string
+	relay             string
+	freshAccount      bool
+	iface             string
+	accountPath       string
+	genI1             string
+	i1Host            string
+	target            string
+	through           string
+	innerProto        string
+	outerProto        string
+	node              string
+	country           string
+	excludeNode       string
+	excludeCountry    string
+	targets           []netip.Prefix
+	colos             []string
+	countries         []string
+	dropColos         []string
+	dropCountries     []string
+	best              bool
+	noReport          bool
+	tableOff          bool
+	noDNS             bool
+	i1Explicit        bool
+	tunPingCheck      bool
+	speed             bool
+	genJunk           bool
+	wantMeta          bool
+	ipv6              bool
+	full              bool
+	plain             bool
+	emoji             bool
 
 	// Client-core settings (connect / disconnect / status).
 	tunMode bool
@@ -529,7 +529,12 @@ func setupConnectFlags(fs *flag.FlagSet, o *options) {
 	// only. It never writes settings.json, so a headless test cannot leave a
 	// user's GUI install pointing at a test subscription.
 	fs.StringVar(&o.subURL, "sub", "", "")
-	fs.BoolVar(&o.dnsLeak, "dns-leak", false, "")
+	// DNS-leak protection defaults ON, matching the GUI (clientSettings.DNSLeak
+	// defaults true). It used to default off here, so a headless `xehn connect`
+	// rendered the plaintext resolver list with no respect-rules and no
+	// proxy-server-nameserver — a different, weaker config than the one the same
+	// settings produce in the window. Pass -dns-leak=false to opt out.
+	fs.BoolVar(&o.dnsLeak, "dns-leak", true, "")
 	// Routing preset. The GUI sets this from the settings page and there was no
 	// flag for it, which mattered for headless tests: without bypass the render
 	// drops the region split and GEOSITE rule set, so the config under test is

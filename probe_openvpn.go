@@ -120,6 +120,11 @@ const (
 	probeDownloadWindow = 4 * time.Second
 	// 明文 HTTP 即可证明出口转发了字节，避免高延迟链路上反复做 TLS 握手。
 	probeHandshakeURL = "http://www.gstatic.com/generate_204"
+	// probeTotalBytesCeiling bounds the download budget no matter how many nodes
+	// arrive. The budget is scaled to the list (see RunOpenVPNProbe) so that it
+	// can never decide a node's verdict; this is the "don't download a gigabyte"
+	// backstop, not a ranking input.
+	probeTotalBytesCeiling = 96 << 20
 )
 
 // errProbeBudget 表示全局下载预算耗尽、该节点跳过下载（并非节点本身故障）。
@@ -139,19 +144,25 @@ func DefaultProbeConfig() ProbeConfig {
 	return ProbeConfig{
 		// TopN 0 = 测调用方给的全部节点。「全部」就该是全部：只测前 12 个时，
 		// 用户看到的列表里其余节点仍是「未检测」，看上去就像整批失败。
-		TopN:         0,
-		BytesPerNode: 512 << 10,
+		TopN: 0,
+		// 256 KiB, not 512: the budget is now scaled to the node list, so this
+		// number decides how much traffic a full sweep costs. A 4s window still
+		// measures the rate properly; the byte cap only stops a fast relay early,
+		// and 256 KiB is already 64 KB/s sustained over that window. A 99-node
+		// list therefore costs ~25 MB instead of ~50 MB.
+		BytesPerNode: 256 << 10,
 		TotalBytes:   16 << 20,
 		// 42s = 6s 端口预检 + 30s 握手窗口（openvpnHandshakeTimeout）+ 4s 下载采样
 		// + 2s 余量。预检从 2s 提到 6s 后，原来的 35s 会把握手窗口挤到 25s，
 		// 预检放过的节点又会在握手中途被 nodeCtx 截断——等于换个地方误杀。
 		PerNodeTimeout: 42 * time.Second,
-		// 10 rather than 6: every relay is mostly waiting on its own OpenVPN
-		// handshake (5-17s), so extra slots cost no bandwidth and cut a 46-node
-		// run from ~8 rounds to ~5. The 4s download window still measures each
-		// node on its own connection; ten concurrent 48KiB samples do not
-		// meaningfully compete for the uplink.
-		Concurrency: 10,
+		// 14 rather than 10: a probe core costs ~26 MB resident and every relay
+		// is mostly waiting on its own handshake, so extra slots cost almost no
+		// bandwidth. A 99-node list drops from ten rounds to eight, which is
+		// ~4.3 minutes at the 36s per-node budget used when the reach check is
+		// skipped. Higher would start to compete for the uplink the 4s download
+		// windows are measuring.
+		Concurrency: 14,
 		MixedPort:   defaultProbeMixedPort,
 		APIPort:     defaultProbeAPIPort,
 	}
@@ -174,6 +185,13 @@ func normalizeProbeConfig(cfg ProbeConfig) (ProbeConfig, func()) {
 	}
 	if cfg.PerNodeTimeout <= 0 {
 		cfg.PerNodeTimeout = d.PerNodeTimeout
+	}
+	// The 42s default reserves 6s for the direct TCP reach check. A caller that
+	// skips that check (the relay is only reachable through a carrier) never
+	// spends it, so reclaim it instead of leaving a sixth of every node's budget
+	// unused. The handshake window itself is unchanged.
+	if cfg.SkipReachCheck && cfg.PerNodeTimeout == d.PerNodeTimeout {
+		cfg.PerNodeTimeout -= probeReachTimeout
 	}
 	if cfg.Concurrency <= 0 {
 		cfg.Concurrency = d.Concurrency
@@ -237,6 +255,23 @@ func RunOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) []
 	}
 
 	// 全局下载预算，原子扣减，供所有并发 worker 共享。
+	//
+	// The budget MUST cover the list it is handed, or it silently becomes the
+	// verdict. It did: TotalBytes was a flat 16 MiB while BytesPerNode was
+	// 512 KiB, so exactly 32 nodes could ever reach the download stage. Every
+	// node after the 32nd got errProbeBudget, which the caller counted as a
+	// failure and painted 超时 — a 99-node VPN Gate list therefore reported
+	// "20-30 usable" no matter how good the relays were. The cap exists to
+	// bound traffic, not to rank nodes, so scale it to the work.
+	//
+	// The absolute ceiling stays: a caller that hands over a thousand nodes
+	// must not turn one button press into a gigabyte.
+	if need := int64(len(nodes)) * int64(cfg.BytesPerNode); cfg.TotalBytes < need {
+		if need > probeTotalBytesCeiling {
+			need = probeTotalBytesCeiling
+		}
+		cfg.TotalBytes = need
+	}
 	remaining := new(atomic.Int64)
 	remaining.Store(cfg.TotalBytes)
 	// 完成计数，供 UI 进度回调跨并发槽汇总。
@@ -618,9 +653,25 @@ func reserveProbeBytes(remaining *atomic.Int64, want int64) bool {
 	}
 }
 
+// BudgetSkipped reports that the node completed its handshake but was not
+// speed-tested because the shared download budget ran out.
+//
+// This is NOT a failure and must never be painted as one: a relay that
+// handshakes in 1.2s is demonstrably usable, and calling it 超时 because a
+// global counter hit zero is exactly the false verdict that made a 99-node list
+// report 20-30 usable.
+func (o ProbeOutcome) BudgetSkipped() bool {
+	return errors.Is(o.Err, errProbeBudget) && o.HandshakeMS > 0
+}
+
 // Summary 给 UI 一行展示用：成功显示握手耗时 + 真实下载速率，失败显示阶段与原因。
 func (o ProbeOutcome) Summary() string {
 	if errors.Is(o.Err, errProbeBudget) {
+		// Handshake succeeded: the relay works, only the speed sample was
+		// skipped. Say so instead of reporting a failure.
+		if o.HandshakeMS > 0 {
+			return fmt.Sprintf("握手 %.1fs · 未测速（总流量预算已用尽）", float64(o.HandshakeMS)/1000)
+		}
 		return "未测速：总流量预算已用尽"
 	}
 	if o.Err != nil {
@@ -668,6 +719,13 @@ func formatProbeBps(bps int64) string {
 // routinely drops the connection after a few hundred KB, and that measurement is
 // still real.
 func probeDownload(mixedPort int, maxBytes int, maxDuration time.Duration, minBytes int64) (bps, got int64, err error) {
+	// Every source in the shared fallback chain is tried, not just Cloudflare.
+	//
+	// speed.cloudflare.com throttles some exits to a trickle while answering
+	// normally otherwise — measured: the request connects, `trace` works, and
+	// the body returns 1 byte. A relay behind such an exit carries traffic
+	// perfectly well but measured as "下载测速失败" here, which the list paints
+	// as 超时. probeThroughput already walks this chain; this path did not.
 	client := &http.Client{
 		// One stall must not eat the whole node budget.
 		Timeout: maxDuration + 3*time.Second,
@@ -676,7 +734,26 @@ func probeDownload(mixedPort int, maxBytes int, maxDuration time.Duration, minBy
 			DisableKeepAlives: true,
 		},
 	}
-	resp, err := doCloudflareSpeedGet(client, maxBytes)
+	var lastErr error
+	for src := 0; src <= len(throughputFallbackURLs); src++ {
+		bps, got, err = probeDownloadFrom(client, src, maxBytes, maxDuration, minBytes)
+		if err == nil {
+			return bps, got, nil
+		}
+		lastErr = err
+	}
+	return bps, got, lastErr
+}
+
+// probeDownloadFrom measures one source. src==0 is Cloudflare's speed endpoint;
+// the rest come from throughputFallbackURLs, which are static CDN objects that
+// honour Range and are not rate-limited per egress.
+func probeDownloadFrom(client *http.Client, src, maxBytes int, maxDuration time.Duration, minBytes int64) (bps, got int64, err error) {
+	req, err := newThroughputProbeRequest(src, maxBytes)
+	if err != nil {
+		return 0, 0, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, 0, err
 	}
