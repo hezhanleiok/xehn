@@ -2245,6 +2245,10 @@ func (u *natUI) action(id string) {
 				s.OpenVPNNode = nid
 				s.OpenVPNRegion = node.CountryShort
 			})
+			// Keep the node itself, not just its key: the next VPN Gate refresh
+			// may not carry this address, and a pin that cannot be looked up is
+			// a pin the connect silently replaces.
+			savePinnedRelay(node)
 			if m.connected && m.openvpn && !m.working && !m.connecting {
 				u.doSwitch()
 			}
@@ -2258,6 +2262,7 @@ func (u *natUI) action(id string) {
 				s.OpenVPNRegion = cc
 				s.OpenVPNNode = ""
 			})
+			clearPinnedRelay()
 			// The region shapes only the relay: a live OpenVPN session
 			// re-applies it by reconnecting.
 			if m.connected && m.openvpn && !m.working && !m.connecting {

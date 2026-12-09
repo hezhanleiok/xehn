@@ -350,6 +350,14 @@ func runOneProbe(ctx context.Context, cfg ProbeConfig, node ProbeNode, idx, slot
 		out.Err = err
 		return out
 	}
+	// A UDP profile cannot be brought up by this core at all, so measuring it
+	// would spend the whole node budget to learn nothing. Measured: three UDP
+	// relays (JP ×2, KR) each burned the full 32s handshake window with the
+	// dials timing out, while TCP relays on the same carrier linked in 10–20s.
+	if !openvpnTransportSupported(node.Proto) {
+		out.Err = fmt.Errorf("UDP 传输的节点当前内核无法建链（openvpn 出站只走 TCP）")
+		return out
+	}
 	// Cheap reachability gate first: no core, no config, no 30s budget. A relay
 	// whose TCP port is silent cannot handshake, and most of a VPN Gate list is
 	// exactly that from any given network.

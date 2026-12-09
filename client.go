@@ -716,6 +716,12 @@ func renderClientConfig(opts options, ce cachedEndpoint, run protoRun) ([]byte, 
 		if err != nil {
 			return nil, err
 		}
+		// Dialled through the carrier on purpose. A direct dial was measured on
+		// this network and is not usable: the relay's port answered a SYN in
+		// 64ms and the first request completed in 0.63s, then the flow died with
+		// "connected host has failed to respond" and every later dial timed out
+		// — the OpenVPN handshake is what DPI fingerprints, so the TCP connect
+		// succeeding proves nothing about whether the tunnel can stay up.
 		exit := append(mihomoOpenVPNProxy(profile, nestedOpenVPNMTU(opts.mtu)), kv{"dialer-proxy", quoted(baseName)})
 		proxyBody = renderProxiesYAML([][]kv{base, exit})
 		egressName = mihomoOpenVPNName

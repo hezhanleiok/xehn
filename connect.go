@@ -31,6 +31,13 @@ func stageMsg(s string) {
 	if connectStage != nil {
 		connectStage(s)
 	}
+	// Also to the log. The GUI panel is in-memory, and the CLI installs no stage
+	// sink at all, so every branch decision taken while connecting — which relay
+	// was tried, why it was dropped, whether a pin was honoured — used to exist
+	// only for the duration of one screen. The GUI redirects the log to
+	// xehn.log, which is the file a "connect failed" report arrives with; a
+	// headless run needs the same trace on stderr.
+	log.Printf("[stage] %s", s)
 }
 
 // newTunDeviceName returns the Windows adapter name for a TUN session.
@@ -812,6 +819,19 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 // sidecar SOCKS port: dialer-proxy chains the outbounds inside one core.
 func runConnectOpenVPN(ctx context.Context, opts options) error {
 	chainUserProto = ""
+	// The relay pick lives only in settings — there are no command-line flags
+	// for the region or the pin — so a `connect --openvpn` run that does not
+	// apply them silently ignores the node the user pinned in the picker and
+	// connects by ranking instead. That is the "I fixed a node and it used a
+	// different one" report, reproduced headless.
+	if s := loadSettings(); s.OpenVPNNode != "" || s.OpenVPNRegion != "" {
+		if opts.openvpnRegion == "" {
+			opts.openvpnRegion = s.OpenVPNRegion
+		}
+		if opts.openvpnNodePin == "" {
+			opts.openvpnNodePin = s.OpenVPNNode
+		}
+	}
 	if opts.mixedPort == 0 {
 		opts.mixedPort = core.DefaultMixedPort
 	}
@@ -933,6 +953,11 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	if err != nil {
 		return fmt.Errorf("获取 VPN Gate 节点失败: %w", err)
 	}
+	// The pin outlives the list. VPN Gate rewrites its catalogue constantly, so
+	// a pinned address is often absent from the fetch that follows the pin —
+	// which used to be reported as "not in the list" and then quietly replaced
+	// by an automatic pick.
+	nodes = withPinnedRelay(nodes, opts.openvpnNodePin)
 	relays := vpnGateCandidates(ctx, nodes, opts.openvpnRegion, opts.openvpnNodePin, vpnGateConnectNodes)
 	// Reconnects should reuse the relay that last carried traffic instead of
 	// walking the class/latency ladder again. A manual pin always wins, and a
@@ -966,17 +991,34 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	}
 	var pairs []ovpnPair
 	pinned := opts.openvpnNodePin != "" && len(relays) > 0 && relays[0].id() == opts.openvpnNodePin
+	if pinned {
+		// Self-heal the record: a pin that came from an older build (or from
+		// settings written by hand) has no stored node yet, and the next list
+		// refresh would drop it exactly like the report describes.
+		if _, ok := loadPinnedRelay(opts.openvpnNodePin); !ok {
+			savePinnedRelay(relays[0])
+		}
+	}
 	if opts.openvpnNodePin != "" && !pinned {
 		stageMsg(fmt.Sprintf("[%s] 固定节点 %s 不在当前 VPN Gate 列表中，本次按排序自动选点", label, opts.openvpnNodePin))
 	}
 	if pinned {
+		// A pin means "connect to THIS relay, or tell me you could not". Only
+		// the base endpoints vary — they are the carrier, not the exit, and the
+		// relay is reachable through any of them. Rotating to other relays after
+		// the pin failed is what made a pinned connect look ignored: the session
+		// landed on a different country's relay while the settings still showed
+		// the pin. The user's requirement is explicit: 固定哪个节点就用哪个节点.
+		//
+		// The one exception is a relay this core cannot dial at all. Failing in
+		// the first second with the reason beats spending five 44s attempts to
+		// report the same thing.
+		if proto := ovpnProtoOf(relays[0]); !openvpnTransportSupported(proto) {
+			return fmt.Errorf("connect failed: 固定节点 %s 的 OpenVPN 配置使用 UDP 传输，当前内核的 openvpn 出站只能在 TCP 上建链（3 个 UDP 节点实测全部无法握手）。请在节点列表里换一个 TCP 节点",
+				opts.openvpnNodePin)
+		}
 		for _, ce := range cands {
 			pairs = append(pairs, ovpnPair{ce: ce, idx: 0})
-		}
-		for i := 1; i < len(relays); i++ {
-			for _, ce := range cands {
-				pairs = append(pairs, ovpnPair{ce: ce, idx: i})
-			}
 		}
 	} else {
 		// Diagonal, not base-major. Each attempt advances both the base endpoint
@@ -991,11 +1033,12 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 			pairs = append(pairs, ovpnPair{ce: cands[k%len(cands)], idx: k % len(relays)})
 		}
 	}
-	// A pinned relay spends one attempt per base endpoint, so give the run two
-	// extra slots for the fallback relays instead of starving them.
+	// A hard pin has exactly one relay, so the attempt ceiling is "every base
+	// endpoint once" — the global cap would otherwise stop the run before the
+	// last carrier was tried.
 	maxAttempts := openvpnMaxAttempts
 	if pinned {
-		maxAttempts += 2
+		maxAttempts = len(pairs)
 	}
 	total := min(maxAttempts, len(pairs))
 
@@ -1005,6 +1048,8 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	deadCE := map[string]bool{}
 	deadRelay := map[int]bool{}
 	baseChecked := map[string]bool{}
+	relayChecked := map[string]bool{}
+	relayReachable := false
 	pinGaveUp := false
 	{
 		for _, pr := range pairs {
@@ -1094,6 +1139,42 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 					}
 					stageMsg(fmt.Sprintf("[%s] 基础端点正常，问题在中继 %s，换下一个中继…", label, node.id()))
 				}
+				// A relay whose port cannot be reached at all is not a slow
+				// relay: it fails the handshake identically on every carrier, and
+				// the 32s window is the only thing hiding that. Prove
+				// reachability once per relay — after a failure, so a healthy
+				// connect never pays for it — and stop re-burning the window on
+				// an address that is simply gone.
+				if !relayChecked[node.id()] {
+					relayChecked[node.id()] = true
+					stageMsg(fmt.Sprintf("[%s] 自检中继 %s 的端口能否从底座拨通…", label, node.id()))
+					if rerr := probeRelayThroughCarrier(ctx, opts, ce, run, node.endpoint()); rerr != nil {
+						if ctx.Err() != nil {
+							return ctx.Err()
+						}
+						deadRelay[i] = true
+						lastErr = rerr
+						markVPNGateFailed(node.id())
+						if pinned {
+							stageMsg(fmt.Sprintf("[%s] %v —— 固定节点已下线，按你的固定选择停止", label, rerr))
+							return fmt.Errorf("connect failed: 固定节点 %s 从底座拨不通（%v）。这不是慢，是中继已下线，请在节点列表里换一个；固定设置仍保留",
+								node.id(), rerr)
+						}
+						stageMsg(fmt.Sprintf("[%s] %v，跳过该中继", label, rerr))
+						continue
+					}
+					stageMsg(fmt.Sprintf("[%s] 中继 %s 可拨通，失败在握手阶段，换下一个基础端点…", label, node.id()))
+					relayReachable = true
+				}
+				if pinned && relayReachable && tried >= 2 {
+					// Two carriers were enough to prove the relay answers and the
+					// handshake still fails. The remaining carriers would repeat
+					// the same 37s attempt — a dead relay is dead on every
+					// carrier, and the user's pin says not to go looking for
+					// another one.
+					stageMsg(fmt.Sprintf("[%s] 中继可拨通但握手始终不成功，不再更换基础端点", label))
+					break
+				}
 			}
 			if serr == nil {
 				clearVPNGateFailure(node.id())
@@ -1141,10 +1222,11 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 				markVPNGateFailed(node.id())
 			}
 			if pinned && node.id() == opts.openvpnNodePin && !pinGaveUp && tried >= len(cands) {
-				// The user's pick has now failed on every base endpoint. Say so
-				// before rotating — a silent switch looks like the pin is ignored.
+				// The user's pick failed on every carrier. Under a hard pin there
+				// is no rotation to announce — the run ends here, and the error
+				// below says what to do about it.
 				pinGaveUp = true
-				stageMsg(fmt.Sprintf("[%s] 固定节点 %s 在 %d 个基础端点上都没握手成功，改试其他节点…",
+				stageMsg(fmt.Sprintf("[%s] 固定节点 %s 在 %d 个基础端点上都没握手成功",
 					label, node.id(), len(cands)))
 			}
 		}
@@ -1155,6 +1237,13 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 		stageMsg(fmt.Sprintf("[%s] 全部组合失败，重新扫描基础端点并刷新 VPN Gate 节点…", label))
 		opts.scanNow = true
 		return runConnectOpenVPN(ctx, opts)
+	}
+	if pinned {
+		// Say plainly that the pin was respected and nothing was swapped behind
+		// the user's back — that silence is what looked like the pin being
+		// ignored. The settings still hold the pick, so one tap switches it.
+		return fmt.Errorf("connect failed: 固定节点 %s 在 %d 个基础端点上都没连上（已按你的固定选择停止，没有换成别的节点）：%w",
+			opts.openvpnNodePin, len(cands), lastErr)
 	}
 	return fmt.Errorf("connect failed: OpenVPN 出口在 %d 个组合上均未通过验证: %w", tried, lastErr)
 }

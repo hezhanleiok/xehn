@@ -392,6 +392,20 @@ func mihomoOpenVPNProxy(p ovpnProfile, capMTU int) []kv {
 	)
 }
 
+// openvpnTransportSupported reports whether this core can bring up an OpenVPN
+// outbound with the transport the relay's profile asks for.
+//
+// UDP is not usable: mihomo's openvpn outbound dials through dialer-proxy, a
+// TCP-shaped dialer, so a UDP transport never establishes. Measured on the
+// user's network, three UDP relays (JP 138.64.81.88, JP 110.1.221.88, KR
+// 59.21.68.164) each spent the full 32s handshake window with every dial timing
+// out — 24 `context deadline exceeded` lines in one core log — while TCP relays
+// on the same carrier linked in 10–20s and carried 464 KB/s. A pinned UDP node
+// therefore cost 3.7 minutes of retries and still failed.
+func openvpnTransportSupported(proto string) bool {
+	return !strings.EqualFold(strings.TrimSpace(proto), "udp")
+}
+
 func normalizeOVPNProfile(p ovpnProfile) ovpnProfile {
 	if p.Dev == "" {
 		p.Dev = "tun"

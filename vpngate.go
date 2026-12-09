@@ -1332,10 +1332,55 @@ func vpnGateCandidates(ctx context.Context, nodes []vpnGateNode, region, pin str
 			stageMsg(fmt.Sprintf("固定节点 %s 在 %s 内失败过，仍按你的固定选择优先尝试", pinNode.id(), vpnGateFailTTL))
 		}
 	}
+	// A relay whose profile asks for UDP transport cannot be dialled by this
+	// core at all (see openvpnTransportSupported), so it must never take a slot
+	// ahead of a TCP relay: each attempt on one costs a full 32s handshake
+	// window and always fails. Demoted, not dropped — a future core that can
+	// carry UDP should still find them at the end of the list.
+	pinID := ""
+	if pinNode != nil {
+		pinID = pinNode.id()
+	}
+	ordered = demoteUDPRelays(ordered, pinID)
 	if max > 0 && len(ordered) > max {
 		ordered = ordered[:max]
 	}
 	return ordered
+}
+
+// demoteUDPRelays moves relays with a UDP OpenVPN profile behind every TCP one,
+// preserving the order inside each group. A node whose id matches pin keeps its
+// position: it is an explicit user choice, and the connect reports it directly
+// instead of quietly connecting somewhere else.
+func demoteUDPRelays(nodes []vpnGateNode, pin string) []vpnGateNode {
+	var tcp, udp []vpnGateNode
+	for _, n := range nodes {
+		if openvpnTransportSupported(ovpnProtoOf(n)) || (pin != "" && n.id() == pin) {
+			tcp = append(tcp, n)
+		} else {
+			udp = append(udp, n)
+		}
+	}
+	if len(udp) == 0 {
+		return nodes
+	}
+	return append(tcp, udp...)
+}
+
+// ovpnProtoOf reads the transport out of a relay's .ovpn profile without
+// parsing the whole thing: the directive is a single line, and the profile is
+// megabytes of certificates we do not need to decode here.
+func ovpnProtoOf(n vpnGateNode) string {
+	for _, line := range strings.Split(n.Profile, "\n") {
+		line = strings.TrimSpace(line)
+		if len(line) < 5 || line[0] == '#' {
+			continue
+		}
+		if f := strings.Fields(line); len(f) >= 2 && strings.EqualFold(f[0], "proto") {
+			return strings.ToLower(f[1])
+		}
+	}
+	return "tcp"
 }
 
 // hasCountry reports whether the list still has a relay in cc.
