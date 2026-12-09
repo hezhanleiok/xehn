@@ -2033,6 +2033,15 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 	} else if err := c.Stop(); err != nil {
 		fmt.Fprintln(os.Stderr, errPal.warn("stop core: "+err.Error()))
 	}
+	// The recorded pid is only ONE core. Every connect retry, every health
+	// repair and every OpenVPN/latency probe starts its own, and a session that
+	// went through several of those leaves the earlier ones running — the
+	// "tray exit left a dozen mihomo processes" report. They are all the same
+	// image in the same core directory, and KillStaleCores re-checks each image
+	// path before touching it, so this cannot reach another program's mihomo.
+	if n := core.KillStaleCores(bin); n > 0 {
+		fmt.Fprintln(os.Stderr, errPal.ok(fmt.Sprintf("cleaned up %d stray core process(es)", n)))
+	}
 	// Stop the external Psiphon process before restoring the host proxy, so no
 	// traffic is left pointing at a dead localhost SOCKS listener.
 	if state.PsiphonMode && state.PsiphonPID > 0 {

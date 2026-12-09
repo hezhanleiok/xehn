@@ -1020,9 +1020,18 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 // mihomo accepts plain IPs there, so a DoH whose host is already an IP literal
 // (`https://8.8.8.8/...`) needs none. In bypass mode the domestic resolver is
 // preferred: it answers a CN-side DoH host without a tunnel round-trip.
+// dnsBootstrapList returns the plaintext resolvers used to resolve a DoH
+// server's hostname before that server can be dialled.
+//
+// mihomo accepts only plain IPs here, and a bootstrap that is itself DoH is a
+// contradiction. The mainland list is now encrypted DoH (see
+// defaultDomesticDNS), so its entries must NOT be copied in wholesale — that
+// produced a `default-nameserver` of DoH URLs, which cannot bootstrap anything.
+// Only the plain IPs among them qualify, and when every entry is an IP literal
+// (as the built-in AliDNS/DNSPod pair is) nothing needs bootstrapping at all.
 func dnsBootstrapList(o options, egress string, cn []string) []string {
-	if len(cn) > 0 {
-		return cn
+	if plain := plainIPsOf(cn); len(plain) > 0 {
+		return plain
 	}
 	// Only the exit-pinned DoH case reaches here. Keep it plaintext: the
 	// bootstrap is what makes the DoH dialable, so it cannot itself be DoH.
@@ -1032,7 +1041,7 @@ func dnsBootstrapList(o options, egress string, cn []string) []string {
 				// An IP literal resolves on its own; nothing to bootstrap.
 				return nil
 			}
-			return defaultDomesticDNS
+			return plainDomesticBootstrap
 		}
 	}
 	for _, s := range confDNSList(o) {
@@ -1041,11 +1050,24 @@ func dnsBootstrapList(o options, egress string, cn []string) []string {
 		}
 		if host := dohHost(s); host != "" {
 			if _, err := netip.ParseAddr(host); err != nil {
-				return defaultDomesticDNS
+				return plainDomesticBootstrap
 			}
 		}
 	}
 	return nil
+}
+
+// plainIPsOf keeps only the entries that are bare IP literals, dropping any DoH
+// URL. default-nameserver takes IPs only.
+func plainIPsOf(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, s := range list {
+		addr := strings.SplitN(s, "#", 2)[0]
+		if _, err := netip.ParseAddr(addr); err == nil {
+			out = append(out, addr)
+		}
+	}
+	return out
 }
 
 // dohHost extracts the hostname from a mihomo DoH server string, dropping the
@@ -1228,7 +1250,15 @@ func dnsGuardDoHBlockRules(o options) []string {
 		return nil
 	}
 	explicitTLS := map[string]bool{}
-	for _, s := range confDNSList(o) {
+	// Every resolver the render will actually use, not just the user's list.
+	//
+	// The mainland half is now encrypted DoH (defaultDomesticDNS), so the block
+	// must exempt exactly those endpoints — otherwise the client rejects its own
+	// resolver. Measured before this fix: `223.5.5.5:443 ... using REJECT` in the
+	// core log and every mainland name returning an empty answer.
+	scan := append([]string{}, confDNSList(o)...)
+	scan = append(scan, domesticDNSList(o)...)
+	for _, s := range scan {
 		if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "tls://") {
 			if u, err := url.Parse(s); err == nil {
 				explicitTLS[u.Hostname()] = true
@@ -1361,11 +1391,45 @@ func hasDomesticResolver(list []string) bool {
 }
 
 // defaultDomesticDNS is what a bypass session resolves mainland names with when
-// the user never configured a resolver of their own. The shipped default list is
-// 8.8.8.8/1.1.1.1/1.0.0.1, and none of those may answer a mainland name: plain
-// UDP to them is blackholed (a stall per lookup before the next one is tried) or
-// intercepted by the local ISP.
-var defaultDomesticDNS = []string{"223.5.5.5", "119.29.29.29"}
+// the user never configured a resolver of their own.
+//
+// DoH, not plaintext. The shipped default list is 8.8.8.8/1.1.1.1/1.0.0.1, and
+// none of those may answer a mainland name — plain UDP to them is blackholed or
+// answered by the local ISP.
+//
+// The mainland pair used to be plain IPs (`223.5.5.5`, `119.29.29.29`), which is
+// the same problem one step closer: every mainland lookup left as plaintext
+// UDP/53, and mainland ISPs intercept ALL UDP/53 regardless of destination. A
+// DNS-leak test then reported the ISP's own resolver — measured on the user's
+// line: `123.161.62.177` and `36.99.143.37`, both Henan Telecom, while the
+// session exit was in Japan and Singapore. That is a genuine leak: the ISP sees
+// every mainland name resolved even though the traffic itself is tunnelled.
+//
+// Encrypted DNS to the SAME providers keeps the mainland geolocation (the whole
+// point of splitting) and removes the interception. IP-literal URLs are used on
+// purpose: they need no bootstrap lookup, so this list works before any
+// resolver exists.
+var defaultDomesticDNS = []string{
+	// The SECONDARY addresses of each provider, on purpose.
+	//
+	// The primary pair (223.5.5.5 / 119.29.29.29) is what the host DNS guard
+	// points the adapters at, and dnsGuardDoHBlockRules rejects 443/853 to those
+	// exact IPs so a browser cannot silently upgrade them to DoH and bypass the
+	// port-53 hijack. Reusing them here would make the client reject its own
+	// resolver — measured: `223.5.5.5:443 ... using REJECT` and every mainland
+	// name answering empty.
+	//
+	// These secondaries serve the same DoH with certificates that cover the IP,
+	// so no bootstrap lookup is needed and the block rules stay intact.
+	"https://223.6.6.6/dns-query",  // AliDNS secondary
+	"https://1.12.12.12/dns-query", // DNSPod secondary
+}
+
+// plainDomesticBootstrap is the plaintext pair used ONLY to bootstrap a DoH
+// server whose host is a name. It never answers user queries, so it cannot leak
+// a browsing history — at most it reveals that this client uses AliDNS/DNSPod,
+// and only when the DoH endpoints are given by name rather than by IP.
+var plainDomesticBootstrap = []string{"223.5.5.5", "119.29.29.29"}
 
 // domesticDNSList returns every mainland resolver the user configured. Only when
 // nothing was configured at all — so the list in play is our own default — does

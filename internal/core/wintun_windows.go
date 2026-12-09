@@ -5,7 +5,9 @@ package core
 import (
 	"os/exec"
 	"strings"
+	"syscall"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
@@ -121,8 +123,19 @@ func readConnection(classKey registry.Key, guid string) (name, pnpInstanceID str
 }
 
 // runPnputil runs pnputil and returns stdout.
+//
+// The console window is hidden on purpose. This runs on every connect and every
+// disconnect (creating and reaping the wintun device), and an unhidden console
+// child flashes a black window over the screen each time — which is exactly the
+// "屏幕闪烁 on 启动/断开" report in TUN mode. pnputil writes nothing the user
+// needs to see; its output is captured, and failures surface as an error.
 func runPnputil(args ...string) ([]byte, error) {
-	return exec.Command("pnputil", args...).Output()
+	cmd := exec.Command("pnputil", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NO_WINDOW,
+	}
+	return cmd.Output()
 }
 
 // RemoveWintunDevice deletes one wintun device node.

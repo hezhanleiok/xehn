@@ -62,16 +62,22 @@ func TestBypassDNSResolvesDomesticLocally(t *testing.T) {
 	if strings.Contains(out, "  nameserver:\n    - 223.5.5.5") {
 		t.Fatalf("domestic plaintext resolver is the default, which leaks every uncategorised name:\n%s", out)
 	}
-	if !strings.Contains(out, `"geosite:cn": 223.5.5.5`) {
-		t.Fatalf("missing the mainland policy:\n%s", out)
+	// The mainland half must be ENCRYPTED. A plaintext entry here leaves as
+	// UDP/53, which mainland ISPs intercept regardless of destination, and a
+	// leak test then reports the ISP's own resolver (measured on the user's
+	// line: 123.161.62.177 and 36.99.143.37, both Henan Telecom, against a
+	// Japan exit).
+	if !strings.Contains(out, `"geosite:cn": https://223.6.6.6/dns-query`) {
+		t.Fatalf("mainland policy is not encrypted DoH, so the ISP can intercept it:\n%s", out)
 	}
 	// Pinned to the exit group: without the tag mihomo dials the DoH endpoint
 	// from this machine, which is the leak.
 	if !strings.Contains(out, `"geosite:geolocation-!cn": "https://8.8.8.8/dns-query#PSIPHON"`) {
 		t.Fatalf("foreign lookups are not pinned to the exit:\n%s", out)
 	}
-	if !strings.Contains(out, "  proxy-server-nameserver:\n    - 223.5.5.5\n") {
-		t.Fatalf("proxy server names should resolve domestically:\n%s", out)
+	if i := strings.Index(out, "proxy-server-nameserver:"); i < 0 ||
+		!strings.Contains(out[i:], "https://223.6.6.6/dns-query") {
+		t.Fatalf("proxy server names should resolve through the encrypted domestic resolver:\n%s", out)
 	}
 }
 
@@ -318,7 +324,10 @@ func TestProxyServerResolverNeverForeign(t *testing.T) {
 					c.name, foreign, block)
 			}
 		}
-		if !strings.Contains(block, "223.5.5.5") {
+		// Any mainland endpoint counts, encrypted or not; what must never appear
+		// here is a foreign resolver (checked above).
+		if !strings.Contains(block, "223.6.6.6") && !strings.Contains(block, "223.5.5.5") &&
+			!strings.Contains(block, "1.12.12.12") && !strings.Contains(block, "119.29.29.29") {
 			t.Errorf("%s: proxy-server-nameserver has no mainland resolver:/n%s", c.name, block)
 		}
 	}
@@ -352,8 +361,8 @@ func TestSubscriptionBypassKeepsMainlandResolver(t *testing.T) {
 	}
 	cfg := string(out)
 
-	if !strings.Contains(cfg, `"geosite:cn": 223.5.5.5`) {
-		t.Fatalf("mainland names have no domestic resolver, so they resolve through the exit:\n%s", cfg)
+	if !strings.Contains(cfg, `"geosite:cn": https://223.6.6.6/dns-query`) {
+		t.Fatalf("mainland names have no encrypted domestic resolver, so they either resolve through the exit or leak to the ISP:\n%s", cfg)
 	}
 	if !strings.Contains(cfg, `"geosite:geolocation-!cn": "https://8.8.8.8/dns-query#SUB-EXIT"`) {
 		t.Fatalf("foreign names are not pinned to the exit:\n%s", cfg)
@@ -384,7 +393,8 @@ func TestSubscriptionUserDNSIsStillHonoured(t *testing.T) {
 	if err != nil {
 		t.Fatalf("renderSubscriptionConfig: %v", err)
 	}
-	if cfg := string(out); strings.Contains(cfg, `"geosite:cn": 223.5.5.5`) {
+	if cfg := string(out); strings.Contains(cfg, `"geosite:cn": 223.5.5.5`) ||
+		strings.Contains(cfg, `"geosite:cn": https://223.6.6.6/dns-query`) {
 		t.Fatalf("an explicit user resolver list gained a mainland entry it never had:\n%s", cfg)
 	}
 }

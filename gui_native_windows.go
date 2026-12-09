@@ -705,6 +705,18 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// behind. This is the first moment no tunnel can hold it open, which is
 	// why it belongs here and not earlier.
 	go reapOwnTunAdapters()
+	// And the cores themselves. runDisconnectCmd kills the recorded pid plus a
+	// sweep, but it runs under the 10s timeout above and that timeout is exactly
+	// what a wedged core kill hits. A dozen leftover mihomo processes is what
+	// the user sees in Task Manager after closing the window, and each one still
+	// holds its ports and its wintun handle — the "environment not cleaned up"
+	// report. KillStaleCores matches the image path, so it cannot touch another
+	// program's core.
+	if cDir, cerr := coreDir(); cerr == nil {
+		if n := core.KillStaleCores(core.CoreInDir(cDir)); n > 0 {
+			u.addLog(trf("已清理 %d 个残留核心进程", n), false)
+		}
+	}
 	// Hand health ownership back: this window's claim must not outlive it, or
 	// every other process would keep standing aside for an owner that left.
 	releaseHealthOwner(os.Getpid())

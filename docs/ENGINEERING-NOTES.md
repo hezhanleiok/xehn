@@ -312,6 +312,54 @@ UDP 显示 `doesn't match any rule using DIRECT`。
 **判定出口是否带 UDP**（`egressCarriesUDP`）：**先看出口类型，再看载体**。
 Psiphon 是本地 socks5 且渲染时没有 `udp: true`，所以即使载体是订阅节点，出口也不带 UDP。
 
+### 2.8 境内解析器必须是 DoH，不能是明文（1.1.54）
+
+原设计：`nameserver-policy: "geosite:cn": 223.5.5.5` —— 明文 UDP 53。
+
+**这是真泄漏**，不是「分流设计」。国内 ISP 会劫持**所有** UDP 53（不看到达地址），
+所以查询实际由 ISP 的解析器回答。用户实测截图：出口在日本/新加坡，
+解析器却是 `123.161.62.177`、`36.99.143.37`（都是河南电信）。
+
+修法：境内也用 DoH —— `https://223.6.6.6/dns-query` + `https://1.12.12.12/dns-query`。
+
+**为什么用备用 IP 而不是 223.5.5.5 / 119.29.29.29**：后者是 `dnsGuardResolvers`
+（TUN 模式下适配器指向它们），而 `dnsGuardDoHBlockRules` 会 REJECT 到这些 IP 的
+443/853，防止浏览器偷偷升级成 DoH 绕过 53 劫持。自己用同一个 IP 会被自己的规则拦掉 ——
+实测日志 `223.5.5.5:443 ... using REJECT`，境内域名全部返回空。
+
+AliDNS / DNSPod 的备用地址（223.6.6.6 / 1.12.12.12）提供同样的 DoH 且证书覆盖 IP，
+不需要引导解析，也不在拦截名单里。
+
+**`default-nameserver` 只能是纯 IP**：`dnsBootstrapList` 原先把境内列表整份拷进去，
+列表改成 DoH 后它就成了 DoH —— 那是自相矛盾的（DoH 需要先能解析才能拨号）。
+现在用 `plainIPsOf` 过滤，全是 IP 字面量时干脆不渲染。
+
+> 📌 **改解析器类型时，必须同步检查「谁在拦它」。** 这次就是被自己的防泄漏规则拦住的。
+
+### 2.9 断开只杀一个 PID 会留下十几个核心（1.1.54）
+
+`runDisconnectCmd` 只杀 `state.CorePID`。但每次连接重试、健康修复、OpenVPN 探测、
+延迟测试都会各起一个核心，只有最后一个的 pid 被记录 —— 其余全部存活。
+
+用户实测：托盘退出后任务管理器里有十几个 mihomo。
+
+修法：`runDisconnectCmd` 杀完记录 pid 后再 `core.KillStaleCores(bin)` 全量清扫
+（它按镜像路径逐个复核，不会误杀别的程序的 mihomo）；GUI 退出的 10s 超时兜底里也加一次。
+
+真机验证：手动起 3 个核心 → `KillStaleCores` 扫掉 3 个。
+
+### 2.10 控制台子进程会让屏幕闪一下（1.1.54）
+
+TUN 模式每次连接/断开都会删建 wintun 设备，走 `pnputil`。`runPnputil` 原来
+**没有隐藏控制台**，于是每次都在屏幕上闪一个黑框 —— 用户描述为「点启动/断开，屏幕闪烁」。
+
+`netsh`（`hiddenCmd`）、核心进程（`hideConsole`）、watchdog 都已经隐藏，只有 `pnputil` 漏了。
+
+修法：`SysProcAttr{HideWindow: true, CreationFlags: CREATE_NO_WINDOW}`。
+
+> 全项目扫 `exec.Command` 时，判据不是「它是不是命令行工具」，而是「它是不是控制台程序
+> 且从 GUI 启动」。pnputil / netsh / mihomo / 自带的 watchdog 全都是。
+
 ---
 
 ## 3. 订阅解析
