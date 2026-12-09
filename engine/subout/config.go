@@ -632,8 +632,12 @@ func BuildConfig(o Options) (string, error) {
 		// 也就是「域名解析发生在出口侧」。这也是 Clash for Android / FlClash
 		// 的默认形态，安卓上没有 UDP 能力的节点全靠它。
 		//
-		// nameserver 只用于两类少数场景：DIRECT 规则里的域名、fake-ip-filter
-		// 放行的本地域名。它们都不该经节点，所以**不写 respect-rules**。
+		// nameserver 的用途：DIRECT 规则里的域名、fake-ip-filter 放行的本地
+		// 域名，以及一个旧注释漏掉的关键用途 —— **L3 出口（openvpn-exit）
+		// 拨号前把目标域名解析成真实 IP**，走的也是 nameserver。这批查询
+		// 必须加密且经出口（见 exitResolverDoH），所以 nameserver 与
+		// proxy-server-nameserver 在这里分开配。整体仍**不写 respect-rules**
+		//（那会把 DNS 一股脑塞进不承载 UDP 的节点）。
 		cfg["dns"] = map[string]any{
 			"enable":        true,
 			"ipv6":          false,
@@ -655,7 +659,7 @@ func BuildConfig(o Options) (string, error) {
 				"+.xboxlive.com",
 				"*.mcdn.bilivideo.cn",
 			},
-			"nameserver":              overseasResolverDNS,
+			"nameserver":              exitResolverDoH(group),
 			"proxy-server-nameserver": overseasResolverDNS,
 			"default-nameserver":      cnBootstrapDNS,
 			// **不要 fallback / fallback-filter**：`fallback-filter.geoip: true`
@@ -721,6 +725,37 @@ var cnBootstrapDNS = []string{"223.5.5.5", "119.29.29.29"}
 var overseasResolverDNS = []string{
 	"8.8.4.4", // Google 备用
 	"9.9.9.9", // Quad9
+}
+
+// exitResolverDoH 是正式内核（有 tun）里 nameserver 用的解析器：与
+// overseasResolverDNS 同一组境外解析器（Google / Quad9），但换成加密 DoH，
+// 且用 `#组名` 后缀强制查询经出口组发出。两者分工不同，不要合并：
+//
+//   - overseasResolverDNS（明文 UDP）只留给 proxy-server-nameserver，解析
+//     **节点域名**：那条路不能经节点（鸡生蛋）、不能用国内解析器（0/63
+//     死边缘），明文问境外是已验证可行的组合。
+//   - nameserver 解析的是**目标域名**。L3 出口（openvpn）拨号前必须先把
+//     域名解析成真实 IP，走的正是 nameserver。2026-12-09 真机日志：
+//
+//         [DNS] youtubei.googleapis.com --> [74.86.17.48] A from udp://8.8.4.4:53
+//         [TCP] dial 订阅出口 ... --> youtubei.googleapis.com:443
+//               error: dial tcp 10.211.1.185:xxxxx->74.86.17.48:443: context deadline exceeded
+//
+//     74.86.17.48 / 157.240.7.20 / 199.16.156.11 是 SoftLayer / Meta /
+//     Twitter 的地址 —— 明文 UDP 查询直连出网，答案被注入。YouTube 的接口
+//     （youtubei）、缩略图（yt3.ggpht）、视频跳转（googlevideo）全中，
+//     表现是「网页版正常（浏览器自带 DoH）、App 能登录刷不出视频」；
+//     gstatic 这类没被盯上的域名照常解析，极易误判成节点/出口问题。
+//
+// DoH 走 TCP 443 且加密，路上改不了答案；`#组名` 让查询从出口侧发出，
+// 连本地这一段都不经过。地址仍用 IP 字面量：不需要 default-nameserver
+// 引导；dns-hijack 只接 :53 的 UDP，443 的 TCP 不会撞上 ——
+// overseasResolverDNS 那条「不能和 hijack 撞」的约束只针对 UDP:53。
+func exitResolverDoH(group string) []string {
+	return []string{
+		"https://8.8.4.4/dns-query#" + group, // Google DoH
+		"https://9.9.9.9/dns-query#" + group, // Quad9 DoH
+	}
 }
 
 // hijackDNS 是**下发给应用**的那两个地址，也是 dns-hijack 的唯一目标。
