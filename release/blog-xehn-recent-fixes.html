@@ -1,0 +1,79 @@
+<div style="font-family:-apple-system,'Segoe UI','PingFang SC',sans-serif;font-size:16px;line-height:1.8;color:#24292f;max-width:760px;margin:0 auto">
+
+<p style="margin:0 0 1.2em">这一轮更新从 1.1.54 排到 1.1.60。表面上看是一堆互不相关的毛病：国内网站突然变慢、DNS 检测报泄漏、断开之后虚拟网卡还在、连一次要一分半。拆到日志里，根因都相当具体，而且有几条跟最初的判断正好相反。下面按问题记，不按版本记。</p>
+
+<h2 style="font-size:21px;font-weight:600;margin:2.4em 0 .8em;padding-bottom:.4em;border-bottom:1px solid #eaeef2">分流坏了一半，是一个 8 MB 文件被截成了 2 MB</h2>
+
+<p style="margin:0 0 1.1em">最早的反馈是国内站点延迟 200 到 500 毫秒，出口 IP 显示境外 CDN。查日志的时候我先按「规则没生效」去查，结果域名规则是对的——真正失效的是 IP 规则。这种「只坏一半」的现象后来在日志里找到对应行：</p>
+
+<pre style="background:#f6f8fa;border:1px solid #eaeef2;border-radius:6px;padding:14px 16px;overflow-x:auto"><code style="font-family:ui-monospace,Consolas,monospace;font-size:13.5px">ERR 规则自动更新失败，保留现有数据: geoip.metadb: unexpected EOF</code></pre>
+
+<p style="margin:0 0 1.1em">geoip.metadb 大约 8 MB，而当时的下载校验只要求「至少 512 KB」。连接中途断开，文件被截到 2 MB 照样能通过门槛，然后被替换到正式位置。麻烦的是 mihomo 不会因为这种截断报错，它照常加载数据库，GEOIP,CN 却匹配不到任何东西。于是 GEOSITE,cn 还能按域名判断国内站点，按 IP 判断的那部分流量——CDN 边缘节点、直接访问 IP——全部走了代理。</p>
+
+<p style="margin:0 0 1.1em">改法是下载时校验 Content-Length：服务端声明多少字节就必须收到多少。替换前先备份旧文件，校验失败自动回滚，成功才删备份。另外启动时解析一次数据库，解析失败就只用域名规则跑完这一会话，同时在后台重新下载。</p>
+
+<p style="margin:0 0 1.1em">还有个更隐蔽的：规则更新发生在会话进行中，mihomo 早把数据库读进内存了，文件在它脚下被换掉，数据面就抖一下，看起来像自动重连。现在已连接时只检查不替换，等断开后再更新。</p>
+
+<p style="margin:0 0 1.1em">1.1.58 顺手改了规则下载地址。原来是 github.com 直连，而且即使客户端已经连上，下载也不走代理——Go 的 http.Client 只读环境变量里的 HTTP_PROXY，不读 Windows 系统代理，那句「先连接再更新」在当时根本不成立。现在主源是 jsDelivr，请求路径里没有 github.com，国内直连就能下，实测 geosite 4.4 MB 和 geoip 8.5 MB 各约一秒。另外测了十几个常见镜像，能用的只有四个，其余从列表里剔掉了，没写进代码。</p>
+
+<p style="margin:0 0 1.1em">1.1.60 又把全新安装的默认分流从「自定义」改成「全局」。原因是自定义规则集在全新安装时是空的，等于什么都不代理，用户装完连上、网页打不开，看起来像坏了。已经选过的人不受影响，旧配置里那个 rule 字段仍然映射到自定义。</p>
+
+<h2 style="font-size:21px;font-weight:600;margin:2.4em 0 .8em;padding-bottom:.4em;border-bottom:1px solid #eaeef2">DNS 泄漏查了两回，两回的根因完全不同</h2>
+
+<p style="margin:0 0 1.1em">第一回是 1.1.54。截图里出口显示日本或新加坡，解析器却是河南电信的地址。境内域名当时用明文 UDP 53 发往 223.5.5.5，而国内运营商会劫持所有 UDP 53，不看到达地址，查询实际由电信的解析器回答了。出口藏起来了，解析记录全被看见。</p>
+
+<p style="margin:0 0 1.1em">改成境内也走加密 DoH，但用的是备用 IP 223.6.6.6 和 1.12.12.12，不是 223.5.5.5。原因是 host DNS guard 正好指向 223.5.5.5，防泄漏规则会把到它的 443 和 853 REJECT 掉；自己用同一个地址会被自己的规则拦掉，实测境内域名全部返回空。备用地址提供同样的 DoH，证书覆盖 IP，也不需要引导解析。</p>
+
+<p style="margin:0 0 1.1em">第二回是 1.1.56，这次不是 mihomo 的配置问题。我一开始还按配置去查，后来发现 Windows 的 DNS 客户端用 IP_UNICAST_IF 把 UDP/53 套接字绑到「拥有这个解析器的网卡」上。原来把网卡解析器设成公网 IP，理由是公网地址会走默认路由进隧道——这句话对 TCP 成立，对 Windows DNS 客户端的 UDP/53 不成立。源地址是 WLAN 的，路由查找因此选中物理网卡，查询从头到尾没进过 TUN，运营商的透明 :53 劫持直接应答。</p>
+
+<p style="margin:0 0 1.1em">这也解释了为什么同一份检测报告里既有 Cloudflare、Google，又有中国电信：一条路径分成了两半，TCP 的 DoH 进了隧道，UDP 明文从网卡出去了。公共解析器不能用，所以现在网卡解析器指向 TUN 网段里的对端地址 198.18.0.2。不是 .1，那是接口自身地址，Windows 会把包内核环回，根本进不了 wintun。.2 在同一个 /30 里但不是本机地址，路由只有 TUN 一条，mihomo 的 dns-hijack 直接应答。设置完立刻解析一次国内域名验证，失败就还原快照，宁可泄漏也不要断网。</p>
+
+<p style="margin:0 0 1.1em">顺带解决了一个怪现象：谷歌能开，speedtest 和 fast.com 打不开。Win11 会把 223.5.5.5 自动升级成 DoH，而我们自己的规则把 223.5.5.5:443 永久 REJECT，core.log 里每两秒一条，DNS 客户端卡在探测里，一部分域名解析超时。Chrome 用自己的 Secure DNS，所以谷歌反而正常。改成 198.18.0.2 之后这个循环从根上消失。</p>
+
+<p style="margin:0 0 1.1em">1.1.60 里那三张检测截图，复核下来是假泄漏。core.log 中所有明文 :53 都标记为 using SUB-EXIT 或 using OPENVPN，没有一条直连，截图里也没有任何境内解析器。出口显示韩国、解析器标成日本，是 Google 172.217.x 和 172.253.x 这两个 anycast 前缀的 GeoIP 误标，加上 VPN Gate 标「韩国」的节点实际落地日本。</p>
+
+<h2 style="font-size:21px;font-weight:600;margin:2.4em 0 .8em;padding-bottom:.4em;border-bottom:1px solid #eaeef2">TUN 虚拟网卡：退出之后它还在，而且每次都闪一下黑框</h2>
+
+<p style="margin:0 0 1.1em">「Close() 之后设备就消失了」这个判断是错的。实测关掉之后设备仍在，状态是 Disconnected，靠三个退出路径里显式调用 reapOwnTunAdapters 才真正删掉。</p>
+
+<p style="margin:0 0 1.1em">判断归属也踩过坑。一开始按 pnputil 输出的 DeviceDescription 匹配，而所有 wintun 网卡的这个字段是同一个值，匹配永远失败，而且不会报任何错。现在只认注册表里的 Connection\Name。</p>
+
+<p style="margin:0 0 1.1em">黑框那个问题更典型。netsh、核心进程、watchdog 都已经隐藏了控制台，只有 pnputil 漏掉，而它每次连接和断开都要跑一遍，于是各闪一次。同一个文件里 runPnputil 加了 CREATE_NO_WINDOW，RemoveWintunDevice 没加——修一个调用点不算修完，后来把整个仓库的 exec.Command 都扫了一遍。判据是「控制台程序 + 从 GUI 启动」，跟它是不是命令行工具无关。</p>
+
+<p style="margin:0 0 1.1em">这里的经验是：每加一条改机器状态的代码，先回答「谁撤它」，然后覆盖全部退出路径。防火墙规则全是 allow，不可能是断网原因；真正会留下脏状态的只有三样——系统代理、适配器 DNS、TUN 设备。</p>
+
+<h2 style="font-size:21px;font-weight:600;margin:2.4em 0 .8em;padding-bottom:.4em;border-bottom:1px solid #eaeef2">OpenVPN 节点：从 99 个到 184 个，从 139 秒到 43 秒</h2>
+
+<p style="margin:0 0 1.1em">节点数一直上不去，我最初以为是代码里设了上限。实测下来 99 就是 VPN Gate 当时的真实节点数，CSV 行数和网页上的配置链接数完全一致。真正的原因是 VPN Gate 按来源 IP 返回不同子集：同一时刻从大陆出口抓到 99 个、11 个国家，从 GitHub Actions 的美区 runner 抓到 96 个、9 个国家，两者只有 10 个重合，并集是 185 个、14 个国家。runner 独有 HR、MX、PE，大陆独有 AR、ES、PH、UA、VN。</p>
+
+<p style="margin:0 0 1.1em">也试过所谓的多 API。vpngate.net 会 302 跳到 www，api.vpngate.net 根本不存在，country 参数被忽略，网页表格也没有分页——只有一个源，但可以有很多视角。于是改成从另一个出口再抓一份并进来：订阅模式用导入节点，否则起一条临时 WARP 隧道，而且只用缓存端点，绝不触发扫描。便宜的几路——云端池、直连、本机代理——并发竞速，第一个成功的立刻上屏，1.5 秒内到齐的合并进去。串行回退的问题在于封锁网络里第一条注定超时，那六秒纯等待，等完才开始试能用的那条。</p>
+
+<p style="margin:0 0 1.1em">去重键用 IP 加协议加端口，不是单纯 IP。同一位志愿者经常同时开 TCP 443 和 UDP 1194，按 IP 去重会把其中一条直接丢掉。排序上 TCP 443 优先，995、80、8080 其次，高位端口再次，UDP 垫底——因为内核的 openvpn 出站目前只能拨 TCP，18 个只有 UDP 配置的节点暂时用不上。</p>
+
+<p style="margin:0 0 1.1em">还有一点必须说清楚：节点不能累积。同一份列表 04:34 抓到 99 个，04:45 再抓是 97 个，其中 66 个不一样。所以每次刷新只写当次快照和一个时间戳，上次留下的节点不带过来。</p>
+
+<p style="margin:0 0 1.1em">连接慢是另一条线。1.1.56 那次日志从 03:11:03 到 03:13:22，139 秒，五个节点各烧满 32 秒，全报「握手超时: HTTP 502」。根因是预热请求走 mihomo 的 mixed port，而 inbound 对任何拨号 5 秒就放弃，冷中继却要 7 到 28 秒；每秒重试一次，每次都从头握手，一个已经握到第 20 秒的中继永远等不到第 28 秒。现在改走核心自己的 /proxies/{name}/delay，这个接口跑出站自己的握手，超时由调用方给，完全不经过 inbound。</p>
+
+<p style="margin:0 0 1.1em">1.1.60 处理的是另一种浪费。1.1.59 有一次 84 秒的连接，拆开看是：AUTH_FAILED 3 秒、AUTH_FAILED 4 秒、握手超时 32 秒、握手超时 32 秒、最后成功 3 秒。两个超时占了 76%。但 AUTH_FAILED 已经证明底座通、中继活着、TLS 在应答，之后再对一个什么都不说的中继等 32 秒没有意义。现在只要路径被证明过——握手成功、返回 AUTH_FAILED、或者端口从底座拨通——后续节点只给 14 秒，第一个节点仍然拿满 32 秒，因为冷握手最慢见过 28 秒。</p>
+
+<p style="margin:0 0 1.1em">14 秒这个数是按实测定的。那份日志里成功握手全部落在 2 到 5 秒，失败的两个是 31 秒和 32 秒的完全沉默，中间没有任何 10 到 20 秒的样本。同一个序列在新窗口下是 3+4+14+14+3，握手部分从 74 秒降到 38 秒，加上核心重启，总耗时约 43 秒。</p>
+
+<div style="border:1px solid #e6e9ee;border-radius:12px;background:#ffffff;padding:26px 22px;margin:40px 0 16px">
+
+<p style="margin:0 0 6px;text-align:center;font-size:18px;font-weight:700;color:#1f2328">最新安装包下载</p>
+
+<p style="margin:0 0 20px;text-align:center;font-size:14px;color:#6e7781">任选以下任意一条线路下载最新版，覆盖安装前建议先断开旧版连接</p>
+
+<div style="text-align:center;margin:0 0 22px">
+<a href="DOWNLOAD_URL_1" style="display:inline-block;background:#1a73e8;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:11px 26px;border-radius:6px;margin:4px 5px">下载地址一</a>
+<a href="DOWNLOAD_URL_2" style="display:inline-block;background:#1e8e3e;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:11px 26px;border-radius:6px;margin:4px 5px">下载地址二</a>
+<a href="DOWNLOAD_URL_3" style="display:inline-block;background:#e8710a;color:#ffffff;text-decoration:none;font-weight:600;font-size:15px;padding:11px 26px;border-radius:6px;margin:4px 5px">下载地址三</a>
+</div>
+
+<div style="border-top:1px dashed #d8dee4;margin:0 0 18px"></div>
+
+<p style="margin:0;text-align:center;font-size:14px;color:#57606a">开源项目仓库：<a href="https://github.com/hezhanleiok/xehn" style="color:#1a73e8;text-decoration:none">https://github.com/hezhanleiok/xehn</a></p>
+
+</div>
+
+</div>

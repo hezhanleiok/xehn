@@ -54,6 +54,11 @@ const (
 	// the phone client's OPENVPN_CANDIDATE_CAP. The attempt cap is smaller; the
 	// 10-minute failure memory moves later retries down this list.
 	vpnGateConnectNodes = 24
+	// vpnGateSubFronts caps how many subscription nodes carry the list fetch at
+	// once. Each one is a throwaway core, so this is a memory/parallelism
+	// trade-off rather than a correctness limit: three covers "the active node
+	// is slow or dead" without stacking up processes on a small machine.
+	vpnGateSubFronts = 3
 	// vpnGateFetchTimeout bounds the direct fetch; the WARP fallback has its
 	// own, longer budget because a handshake and a TLS round-trip ride on it.
 	//
@@ -61,6 +66,24 @@ const (
 	// DNS poison) and every extra second is pure wait before the fallback that
 	// actually works. A reachable network answers well inside this window.
 	vpnGateFetchTimeout = 6 * time.Second
+	// vpnGateProxyFetchTimeout bounds a fetch that rides a proxy instead of the
+	// host's own line, and it has to cover name resolution as well as transfer.
+	//
+	// Measured 1.1.61 against the live API through a subscription node:
+	//
+	//	payload            1,280,260 bytes (the server ignores Accept-Encoding,
+	//	                   so there is no gzip to ask for)
+	//	throughput         162 KB/s best case, 50 KB/s worst — 7.7s to 25.3s
+	//	name resolution    2.5s (two DoH servers, each dialled through the node)
+	//
+	// The old 6s budget could never cover that, and the failure was silent: the
+	// pool simply never refreshed in subscription mode. 25s is the worst case
+	// measured; the race normally returns as soon as a faster front finishes.
+	vpnGateProxyFetchTimeout = 25 * time.Second
+	// vpnGateEnrichTimeout caps the ip-api batch lookups that follow the
+	// transfer. They only add the residential/datacenter class used as a sort
+	// tie-break, so they get a small fixed slice rather than whatever is left.
+	vpnGateEnrichTimeout = 3 * time.Second
 	// vpnGateProbeJobs / vpnGateProbeTimeout match the Android client: eight
 	// concurrent TCP probes, three seconds each. Only TCP profiles are probed;
 	// a UDP node keeps the API's self-reported ping.
@@ -897,14 +920,14 @@ func fetchVPNGateDirect(ctx context.Context) ([]byte, error) {
 // that block vpngate.net directly, the just-verified tunnel is already the
 // working route and no in-process netstack has to be built.
 func fetchVPNGateViaProxy(ctx context.Context, mixedPort int) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, vpnGateFetchTimeout)
+	reqCtx, cancel := context.WithTimeout(ctx, vpnGateProxyFetchTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, vpnGateAPIURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", "xehn/"+shortVersion())
-	client := vpnGateProxyClient(mixedPort, vpnGateFetchTimeout)
+	client := vpnGateProxyClient(mixedPort, vpnGateProxyFetchTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -2006,10 +2029,72 @@ func fetchVPNGateViaSubscription(ctx context.Context, proxies []ProxySpec, activ
 		if len(nodes) == 0 {
 			return fmt.Errorf("VPN Gate 返回的列表为空")
 		}
-		_, _ = enrichVPNGateClasses(ctx, vpnGateProxyClient(mixedPort, 15*time.Second), nodes)
+		// Enrichment is a nicety: it fills in the residential/datacenter class
+		// that the sort uses as a tie-break. It must not own the budget the
+		// transfer just spent — measured 1.1.61, the CSV is 1.28 MB and the
+		// batch lookups added several seconds after it, pushing the whole fetch
+		// past any window that also had to cover DNS. Cap it and move on; a
+		// node list without class labels still works.
+		enrichCtx, cancelEnrich := context.WithTimeout(ctx, vpnGateEnrichTimeout)
+		_, _ = enrichVPNGateClasses(enrichCtx, vpnGateProxyClient(mixedPort, vpnGateEnrichTimeout), nodes)
+		cancelEnrich()
 		sortVPNGateNodesByLatency(nodes)
 		out = nodes
 		return nil
 	})
 	return out, err
+}
+
+// fetchVPNGateViaSubscriptionRace tries every front at once and returns the
+// first list that arrives.
+//
+// Serial is what 1.1.61 shipped, and it was measured at 29-30s: the active node
+// (a 69 KB/s relay) spent the whole 12s window resolving and then timed out, so
+// the next front only started after that. Waiting 30s for a node list reads as
+// "刷新节点没有反应", which is exactly what was reported.
+//
+// Racing costs three throwaway cores for a few seconds — they share one config
+// shape, pick their own free ports and clean up after themselves — and the user
+// sees the list as soon as the fastest front answers. The losers are cancelled
+// the moment a winner is picked, so a dead node cannot keep a core alive.
+func fetchVPNGateViaSubscriptionRace(ctx context.Context, proxies []ProxySpec, fronts []string) ([]vpnGateNode, string, error) {
+	if len(fronts) > vpnGateSubFronts {
+		fronts = fronts[:vpnGateSubFronts]
+	}
+	type outcome struct {
+		nodes []vpnGateNode
+		front string
+		err   error
+	}
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Buffered for every front: the losers must be able to finish writing after
+	// the winner returned, or they would block forever on an unread channel.
+	ch := make(chan outcome, len(fronts))
+	for _, f := range fronts {
+		f := f
+		go func() {
+			nodes, err := fetchVPNGateViaSubscription(raceCtx, proxies, f)
+			ch <- outcome{nodes, f, err}
+		}()
+	}
+	var lastErr error
+	for range fronts {
+		select {
+		case <-ctx.Done():
+			return nil, "", ctx.Err()
+		case o := <-ch:
+			if o.err == nil && len(o.nodes) > 0 {
+				cancel()
+				return o.nodes, "订阅节点 " + o.front, nil
+			}
+			if o.err != nil {
+				lastErr = o.err
+			}
+		}
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("没有可用的订阅节点")
+	}
+	return nil, "", lastErr
 }

@@ -1171,10 +1171,56 @@ func egressCarriesUDP(o options) bool {
 		return false
 	}
 	if o.connMode == "subscription" {
-		// The carrier is a user-supplied node; mihomo finds out per-proxy. Not
-		// our decision to make at render time, and forcing DoH here would
-		// change subscription behaviour for everyone to fix a subset.
+		if o.openvpnMode {
+			return true
+		}
+		if p, ok := activeSubscriptionProxy(o); ok {
+			return proxyCarriesUDP(p)
+		}
 		return true
+	}
+	return true
+}
+
+func activeSubscriptionProxy(o options) (ProxySpec, bool) {
+	if len(o.customProxies) == 0 {
+		return ProxySpec{}, false
+	}
+	for _, p := range o.customProxies {
+		if p.Name == o.activeProxy {
+			return p, true
+		}
+	}
+	return o.customProxies[0], true
+}
+
+// proxyCarriesUDP reports whether an imported subscription proxy actually carries
+// UDP DNS cleanly inside mihomo. Proxies without udp:true have SupportUDP()=false
+// in mihomo (which makes tunnel.go skip rule matches and leak UDP/53 DIRECT), and
+// HTTP-framed transports (ws/h2/http/grpc) commonly run over CDNs that drop UDP.
+func proxyCarriesUDP(p ProxySpec) bool {
+	if p.Fields != nil {
+		if udp, ok := p.Fields["udp"].(bool); ok && !udp {
+			return false
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(p.Type)) {
+	case "hysteria", "hysteria2", "tuic", "wireguard":
+		return true
+	}
+	if p.Fields == nil {
+		return false
+	}
+	udp, _ := p.Fields["udp"].(bool)
+	if !udp {
+		return false
+	}
+	if netType, ok := p.Fields["network"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(netType)) {
+		case "", "tcp":
+		default:
+			return false
+		}
 	}
 	return true
 }

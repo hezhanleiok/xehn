@@ -398,3 +398,70 @@ func TestSubscriptionUserDNSIsStillHonoured(t *testing.T) {
 		t.Fatalf("an explicit user resolver list gained a mainland entry it never had:\n%s", cfg)
 	}
 }
+
+// TestSubscriptionNonUDPNodeUsesDoHAcrossPresets pins the 1.1.60 subscription
+// global-mode DNS leak fix: a trojan/vless WS node without udp:true has
+// SupportUDP()=false in mihomo, so plaintext nameservers skip MATCH,SUB-EXIT
+// and leak [UDP] mihomo --> 8.8.8.8:53 using DIRECT.
+func TestSubscriptionNonUDPNodeUsesDoHAcrossPresets(t *testing.T) {
+	geoHome(t)
+	nodes := []ProxySpec{
+		{
+			Name: "US-trojan",
+			Type: "trojan",
+			Fields: map[string]any{
+				"server":   "cf.0sm.com",
+				"port":     443,
+				"password": "pw",
+				"network":  "ws",
+				"tls":      true,
+			},
+		},
+		{
+			Name: "HK-vless-ws-udp",
+			Type: "vless",
+			Fields: map[string]any{
+				"server":  "saas.sin.fan",
+				"port":    443,
+				"uuid":    "2b2bab64-aa92-40e8-938b-c19454088ed3",
+				"network": "ws",
+				"tls":     true,
+				"udp":     true,
+			},
+		},
+	}
+	for _, active := range []string{"US-trojan", "HK-vless-ws-udp"} {
+		for _, preset := range []string{modeGlobal, modeCustom, modeBlacklist, modeBypass} {
+			o := options{
+				mixedPort:     7890,
+				apiPort:       9090,
+				mtu:           1280,
+				tunMode:       true,
+				tunDevice:     "XEHN",
+				connMode:      "subscription",
+				proxyMode:     preset,
+				dnsLeak:       true,
+				customProxies: nodes,
+				activeProxy:   active,
+			}
+			if egressCarriesUDP(o) {
+				t.Fatalf("%s/%s: node must not be treated as UDP-capable", active, preset)
+			}
+			b, err := renderSubscriptionConfig(o)
+			if err != nil {
+				t.Fatalf("%s/%s: renderSubscriptionConfig: %v", active, preset, err)
+			}
+			cfg := string(b)
+			if !strings.Contains(cfg, "  nameserver:\n    - https://8.8.8.8/dns-query#SUB-EXIT") {
+				t.Fatalf("%s/%s: default nameserver must be exit-pinned DoH:\n%s", active, preset, cfg)
+			}
+			for _, plain := range []string{"\n    - 8.8.8.8\n", "\n    - 1.1.1.1\n"} {
+				if strings.Contains(cfg, plain) {
+					t.Fatalf("%s/%s: plaintext UDP resolver %q leaked into nameserver:\n%s",
+						active, preset, strings.TrimSpace(plain), cfg)
+				}
+			}
+			validateConfigWithCoreIfPresent(t, cfg)
+		}
+	}
+}

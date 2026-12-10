@@ -61,14 +61,8 @@ func renderSubscriptionConfig(opts options) ([]byte, error) {
 	}
 
 	base := ""
-	for _, p := range opts.customProxies {
-		if p.Name == opts.activeProxy {
-			base = p.Name
-			break
-		}
-	}
-	if base == "" {
-		base = opts.customProxies[0].Name
+	if p, ok := activeSubscriptionProxy(opts); ok {
+		base = p.Name
 	}
 
 	var b strings.Builder
@@ -303,7 +297,7 @@ func subscriptionCarrierConfig(proxies []ProxySpec, active string, mixedPort, ap
 	// 不承载任何用户查询。
 	b.WriteString("dns:\n  enable: true\n  ipv6: false\n  use-hosts: false\n")
 	b.WriteString("  respect-rules: true\n")
-	b.WriteString("  nameserver:\n    - 1.1.1.1\n    - 8.8.8.8\n")
+	fmt.Fprintf(&b, "  nameserver:\n    - https://1.1.1.1/dns-query#%s\n    - https://8.8.8.8/dns-query#%s\n", name, name)
 	// proxy-server-nameserver resolves the NODE hostname, and a CDN front domain
 	// is routed by SNI: the domestic resolvers hand back a Fastly edge that
 	// completes the TCP handshake and then fails TLS for this hostname, so the

@@ -1639,18 +1639,11 @@ func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
 // actually connects with.
 func (u *natUI) fetchVPNGatePoolFromOtherEgress() ([]vpnGateNode, string, error) {
 	if u.m.set.ConnMode == "subscription" {
-		var lastErr error
-		for _, front := range subscriptionFronts(u.m.set) {
-			nodes, err := fetchVPNGateViaSubscription(u.ctx, u.m.set.CustomProxies, front)
-			if err == nil && len(nodes) > 0 {
-				return nodes, "订阅节点", nil
-			}
-			lastErr = err
+		fronts := subscriptionFronts(u.m.set)
+		if len(fronts) == 0 {
+			return nil, "", fmt.Errorf("订阅模式还没有导入节点，请先在「节点」页导入订阅")
 		}
-		if lastErr == nil {
-			lastErr = fmt.Errorf("没有可用的订阅节点")
-		}
-		return nil, "", lastErr
+		return fetchVPNGateViaSubscriptionRace(u.ctx, u.m.set.CustomProxies, fronts)
 	}
 	// allowScan=false: this runs after the list is already on screen, so it may
 	// use a cached endpoint but must never start a scan.
@@ -3568,8 +3561,19 @@ func localProbeClients() []*http.Client {
 // directLatency times a plain TCP handshake: the idle-state stand-in for the
 // tunnel delay the status loop measures through mihomo. AliDNS first (it
 // answers where international anycast is filtered), then 1.1.1.1.
+//
+// It must NOT probe 223.5.5.5:443. That address is what dnsGuardDoHBlockRules
+// REJECTs so a browser cannot silently upgrade the host resolver to DoH — and
+// "idle" includes the whole window between clicking connect and the tunnel
+// verifying, because st.Connected stays false until then. The result was our
+// own status probe hitting our own block rule: `198.18.0.1 --> 223.5.5.5:443
+// ... using REJECT` once every two seconds for the length of every TUN
+// connect (measured 1.1.61: 14:04:33, :35, :37, :39, :41), then stopping the
+// moment the session went live. The secondary address is the same anycast
+// service, is already allowed DIRECT for our own DoH, and is not on the block
+// list, so the probe measures something instead of arguing with a firewall.
 func directLatency() int64 {
-	for _, addr := range []string{"223.5.5.5:443", "1.1.1.1:443"} {
+	for _, addr := range []string{"223.6.6.6:443", "1.1.1.1:443"} {
 		start := time.Now()
 		conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
 		if err != nil {
