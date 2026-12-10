@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/lxn/walk"
+	"github.com/lxn/win"
 
 	"github.com/xhwarp/warp-client/internal/core"
 )
@@ -327,6 +329,50 @@ type natUI struct {
 	// subRefreshBusy keeps only one subscription re-fetch in flight: the
 	// refresh button re-downloads every remembered URL.
 	subRefreshBusy atomic.Bool
+
+	// Frame cost. spinLoop drives the connect button at 60fps while a session
+	// is in flight, so a frame that costs more than ~16ms cannot keep up: the
+	// paint messages back up, the click that started it queues behind them, and
+	// Windows paints the window as "not responding" — the busy cursor reported
+	// as "点连接/断开时鼠标一直转圈". Measured from the outside, because the
+	// alternative is guessing which of a dozen calls is the slow one.
+	frameMu     sync.Mutex
+	frameN      int64
+	frameSum    time.Duration
+	frameMax    time.Duration
+	frameSlow   int64
+	frameLogged time.Time
+	// Section totals for the diag breakdown: wallpaper blit vs page body.
+	spanT        map[string]time.Duration
+	spanN        int64
+	spanFrames   int64
+	spanLogged   time.Time
+	measureMu    sync.Mutex
+	measureCache map[measureKey]int
+	// uiStallThreshold is the round-trip delay past which a stall is logged.
+	uiStallThreshold time.Duration
+
+	// brushCache holds one solid brush per colour for the paint path. Creating
+	// a brush is a GDI round trip, and the wallpaper alone asks for ~290 per
+	// frame (four wave bands × 73 strips) plus ~70 ellipses; at 60fps while a
+	// connect is in flight that was ~17,000 creations a second. Measured at
+	// 27–42ms per frame against a 16ms budget, which is why the connect button
+	// could not animate without the window going unresponsive.
+	//
+	// The palette is small and changes only with the theme, so the handles are
+	// reused across frames and released by disposeBrushes. Animated tints add a
+	// new colour every frame, so the map is generation-swept by sweepBrushes
+	// instead of growing without bound.
+	brushCache map[walk.Color]brushEntry
+	brushGen   uint32
+	// wallBmp is the painted background, kept as a device bitmap: it depends on
+	// the window size and the theme and on nothing else, so repainting it every
+	// frame was pure waste.
+	wallBmp *walk.Bitmap
+	wallCV  *walk.Canvas
+	wallW   int
+	wallH   int
+	wallSig string
 	// probeCarrier is the WARP base the OpenVPN probe dials through, prepared
 	// once per run and cleared when it ends. Written before the probe workers
 	// start, read by them, never touched by the painter.
@@ -643,6 +689,11 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// for as long as the window lives.
 	u.startControlCheck(false)
 	go u.controlLoop()
+	// Watch the thread the user actually feels. Both probes are passive: the
+	// frame counter rides on paint, the round-trip probe waits from another
+	// goroutine. Nothing is logged until something is actually slow.
+	u.startUIStallProbe()
+	u.startAutoClick()
 
 	// Auto-connect starts here, after the window exists: the connect pipeline
 	// posts its progress through Synchronize, which is a PostMessage and simply
@@ -659,6 +710,11 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	if u.cancel != nil {
 		u.cancel()
 	}
+	// The message loop has ended, so nothing can paint any more: this is the
+	// only point where the cached GDI objects are provably unreferenced. They
+	// are ours, not walk's, so nothing else will free them.
+	u.disposeWallpaper()
+	u.disposeBrushes()
 	// The session choices (protocol, TUN, Psiphon, autostart) are part of the
 	// preference file too, so closing the window is the last chance to record
 	// them for the next run.
@@ -866,6 +922,253 @@ func (u *natUI) invalidate() {
 	if u.cw != nil {
 		_ = u.cw.Invalidate()
 	}
+}
+
+// invalidateRect marks one region dirty. Used by the animation loop: a frame
+// clipped to the animated box costs a fraction of a full one, so the message
+// queue stays short enough that a click is picked up on the next frame.
+// Reports whether the region was accepted.
+func (u *natUI) invalidateRect(r walk.Rectangle) bool {
+	if u.mw == nil || r.Width <= 0 || r.Height <= 0 {
+		return false
+	}
+	rc := win.RECT{
+		Left:   int32(r.X),
+		Top:    int32(r.Y),
+		Right:  int32(r.X + r.Width),
+		Bottom: int32(r.Y + r.Height),
+	}
+	return win.InvalidateRect(u.mw.Handle(), &rc, false)
+}
+
+// paintSlowFrame is the budget one frame has before the animation loop stops
+// keeping up. 16ms is the 60fps tick; anything near it means every tick is
+// spending its whole interval drawing and user input waits for a gap.
+const paintSlowFrame = 16 * time.Millisecond
+
+// diagLogf writes a probe line. When XEHN_DIAG_FILE is set the line goes to
+// that file instead of stderr: a GUI build launched by double-click has no
+// console to read, and redirectLogs() may have moved stderr into xehn.log
+// where it is buried under the core's chatter. The probes exist to be measured
+// on a real machine, so they need a sink that is always readable.
+var diagFile = os.Getenv("XEHN_DIAG_FILE")
+
+func diagLogf(format string, args ...any) {
+	if diagFile != "" {
+		if f, err := os.OpenFile(diagFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+			fmt.Fprintf(f, format+"\n", args...)
+			_ = f.Close()
+			return
+		}
+	}
+	log.Printf(format, args...)
+}
+
+// span accumulates one named paint section so the breakdown names the part that
+// actually costs, instead of the whole frame being one opaque number. Diag mode
+// only; a shipped frame does nothing but read a global string.
+//
+// Each entry's total is divided by the frame count, not by the number of span
+// calls: a frame makes a dozen calls, so dividing by calls under-reports every
+// section by that factor (it read as 1.4ms for a frame that was really 15ms).
+func (u *natUI) span(name string, start time.Time) {
+	if diagFile == "" {
+		return
+	}
+	u.frameMu.Lock()
+	if u.spanT == nil {
+		u.spanT = map[string]time.Duration{}
+	}
+	u.spanT[name] += time.Since(start)
+	u.spanN++
+	var out string
+	if time.Since(u.spanLogged) >= 5*time.Second && u.spanFrames > 0 {
+		u.spanLogged = time.Now()
+		names := make([]string, 0, len(u.spanT))
+		for k := range u.spanT {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		var sb strings.Builder
+		for _, k := range names {
+			fmt.Fprintf(&sb, "%s=%v ", k, (u.spanT[k] / time.Duration(u.spanFrames)).Round(100*time.Microsecond))
+		}
+		out = fmt.Sprintf("分项（近 %d 帧平均）：%s", u.spanFrames, sb.String())
+		u.spanT = map[string]time.Duration{}
+		u.spanN, u.spanFrames = 0, 0
+	}
+	u.frameMu.Unlock()
+	if out != "" {
+		diagLogf("[ui] %s", out)
+	}
+}
+
+// beginSpanFrame marks one painted frame for the span averages.
+func (u *natUI) beginSpanFrame() {
+	if diagFile == "" {
+		return
+	}
+	u.frameMu.Lock()
+	u.spanFrames++
+	u.frameMu.Unlock()
+}
+
+// recordFrame folds one frame's cost into the rolling counters and logs a line
+// when a slow frame happens — at most one line per five seconds, because the
+// point is to name the problem, not to become one.
+func (u *natUI) recordFrame(d time.Duration) {
+	u.frameMu.Lock()
+	u.frameN++
+	u.frameSum += d
+	if d > u.frameMax {
+		u.frameMax = d
+	}
+	if d >= paintSlowFrame {
+		u.frameSlow++
+	}
+	var report string
+	// In diag mode the line is emitted even for a fast frame, otherwise a run
+	// that went well leaves an empty file and reads exactly like a run that
+	// never started.
+	if d >= paintSlowFrame || os.Getenv("XEHN_DIAG_FILE") != "" {
+		if now := time.Now(); now.Sub(u.frameLogged) >= 5*time.Second {
+			u.frameLogged = now
+			avg := time.Duration(0)
+			if u.frameN > 0 {
+				avg = u.frameSum / time.Duration(u.frameN)
+			}
+			report = fmt.Sprintf("单帧绘制 %v（预算 %v），近 %d 帧中 %d 帧超预算，平均 %v，最长 %v；页面=%s 忙碌=%v",
+				d.Round(time.Millisecond), paintSlowFrame, u.frameN, u.frameSlow,
+				avg.Round(time.Millisecond), u.frameMax.Round(time.Millisecond), u.m.page, u.m.working)
+		}
+	}
+	u.frameMu.Unlock()
+	if report != "" {
+		diagLogf("[ui] %s", report)
+	}
+}
+
+// frameStats returns the rolling frame counters for the diagnostics page.
+func (u *natUI) frameStats() (n, slow int64, avg, max time.Duration) {
+	u.frameMu.Lock()
+	defer u.frameMu.Unlock()
+	if u.frameN > 0 {
+		avg = u.frameSum / time.Duration(u.frameN)
+	}
+	return u.frameN, u.frameSlow, avg, u.frameMax
+}
+
+// startAutoClick is the harness hook for reproducing a click with nobody at the
+// mouse. XEHN_UI_AUTOCLICK is a comma separated list of "<spot-id>@<ms>"; each
+// entry fires once, that many milliseconds after the window opens, through the
+// same action() the mouse handler calls. The symptom under investigation only
+// appears while a connect runs, so it has to be reproducible from a script —
+// and env-gated, so a shipped build can never click itself.
+func (u *natUI) startAutoClick() {
+	spec := os.Getenv("XEHN_UI_AUTOCLICK")
+	if spec == "" {
+		return
+	}
+	for _, item := range strings.Split(spec, ",") {
+		name, msStr, ok := strings.Cut(strings.TrimSpace(item), "@")
+		if !ok || name == "" {
+			continue
+		}
+		ms, err := strconv.Atoi(msStr)
+		if err != nil || ms < 0 {
+			continue
+		}
+		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
+			select {
+			case <-u.ctx.Done():
+				return
+			default:
+			}
+			diagLogf("[ui] 自动点击 %s", name)
+			u.sync(func() {
+				u.m.hover = name
+				u.action(name)
+				u.invalidate()
+			})
+		})
+	}
+}
+
+// gdiObjects and userObjects report this process's live GDI and USER handle
+// counts. A frame that leaks one handle per draw does not fail loudly — it just
+// gets slower as the tables fill, which reads as "the window gets laggier the
+// longer it stays open". Counting them is the only way to tell that apart from
+// a genuinely expensive frame.
+func gdiObjects() int {
+	return guiResourceCount(0)
+}
+
+func userObjects() int {
+	return guiResourceCount(1)
+}
+
+func guiResourceCount(kind uintptr) int {
+	user32 := windows.NewLazySystemDLL("user32.dll")
+	n, _, _ := user32.NewProc("GetGuiResources").Call(uintptr(windows.CurrentProcess()), kind)
+	return int(n)
+}
+
+// startUIStallProbe measures the GUI thread's responsiveness from outside it.
+//
+// The probe is a blocking SendMessage(WM_NULL): it returns only once the thread
+// has drained its queue far enough to call the window procedure, so the wait is
+// exactly how long a user's click would have sat in the queue. walk's
+// Synchronize cannot be used here — it is fire-and-forget (PostMessage plus a
+// queue), so it returns immediately and measures nothing.
+//
+// This catches the case the frame counter cannot: a single synchronous call —
+// a registry write, a file read, a netsh invocation — sitting on the UI thread.
+// The probe runs on its own goroutine, so it never adds load to the thread it
+// is watching.
+func (u *natUI) startUIStallProbe() {
+	if u.uiStallThreshold <= 0 {
+		u.uiStallThreshold = 250 * time.Millisecond
+	}
+	if u.mw == nil {
+		return
+	}
+	h := u.mw.Handle()
+	go func() {
+		t := time.NewTicker(250 * time.Millisecond)
+		defer t.Stop()
+		var lastLog, lastSum time.Time
+		var maxD time.Duration
+		var over int
+		for {
+			select {
+			case <-u.ctx.Done():
+				return
+			case <-t.C:
+			}
+			start := time.Now()
+			win.SendMessage(h, win.WM_NULL, 0, 0)
+			d := time.Since(start)
+			if d > maxD {
+				maxD = d
+			}
+			// 80ms is four 60fps frames: past that a click visibly waits for the
+			// thread, even though nothing has "hung" yet.
+			if d >= 80*time.Millisecond {
+				over++
+			}
+			if d >= u.uiStallThreshold && time.Since(lastLog) >= 2*time.Second {
+				lastLog = time.Now()
+				diagLogf("[ui] 界面线程响应延迟 %v（阈值 %v）：页面=%s 忙碌=%v 连接中=%v",
+					d.Round(time.Millisecond), u.uiStallThreshold, u.m.page, u.m.working, u.m.connecting)
+			}
+			if diagFile != "" && time.Since(lastSum) >= 5*time.Second {
+				lastSum = time.Now()
+				diagLogf("[ui] 界面线程往返：近 5s 最大 %v，超过 80ms %d 次；GDI=%d USER=%d",
+					maxD.Round(time.Millisecond), over, gdiObjects(), userObjects())
+				maxD, over = 0, 0
+			}
+		}
+	}()
 }
 
 // ---------------------------------------------------------------------------
@@ -1386,6 +1689,21 @@ func (u *natUI) spinLoop() {
 			if u.m.connecting || u.m.working {
 				u.m.spin++
 				if hidden {
+					return
+				}
+				// Only the key itself animates; the cards, the rail and the
+				// wallpaper are unchanged from the frame already on screen.
+				// Invalidating the whole window 60 times a second made every
+				// click wait behind a full repaint, which is the "cursor turns
+				// into a spinning ring" report. Ask for the key's box instead,
+				// and fall back to a full frame whenever that box is unknown.
+				// 30fps, not 60: the key breathes on a 2-4s cycle and the pulse
+				// rings expand over 2.4s, so half the frames are indistinguishable
+				// while the CPU cost of the animation halves.
+				if u.m.spin%2 != 0 {
+					return
+				}
+				if u.invalidateKeyBox() {
 					return
 				}
 				u.invalidate()
@@ -3336,6 +3654,12 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 var paintPanics int
 
 func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
+	paintStart := time.Now()
+	u.sweepBrushes()
+	// Registered first so it runs last: the frame is counted even when a panic
+	// unwinds through the recover below, which is exactly the frame worth
+	// counting.
+	defer func() { u.recordFrame(time.Since(paintStart)) }()
 	// Hit regions are rebuilt every frame. Publishing a half-built map was
 	// fatal: the old code cleared u.sp first, so any panic or early return left
 	// a black window with ZERO clickable spots — "全黑后怎么点都没反应" was
@@ -3399,33 +3723,71 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	// Type follows the window, not the display: k already carries the DPI, so
 	// dividing it out leaves the pure zoom the font ramp must follow.
 	u.scaleFonts(u.k * 96.0 / float64(dpi))
-
-	// One background brush per frame, always disposed. The old code passed
-	// u.brush() straight into FillRectanglePixels: that handle was never freed
-	// (measured leak ≈ 3.3 GDI objects/second), and any failure returned early
-	// BEFORE wallpaper/shell were drawn. On Windows 11 26H2 a transient GDI or
-	// DPI condition therefore produced a permanently black, unclickable window.
-	// Use the sanitised size too: a 0x0 client bounds rectangle can be valid
-	// during a DPI/resize transition and must not abort the whole frame.
-	if bg := u.brush(th.window); bg != nil {
-		if ferr := c.FillRectanglePixels(bg, walk.Rectangle{X: 0, Y: 0, Width: pxW, Height: pxH}); ferr != nil && paintPanics == 0 {
-			u.appendLog("背景绘制失败（已继续绘制界面）: "+ferr.Error(), 2, false, false)
-		}
-		bg.Dispose()
+	if diagFile != "" {
+		u.span("预备", paintStart)
 	}
-	u.paintWallpaper(c, pxW, pxH)
+
+	// The wallpaper covers the whole client area, and its own fallback path
+	// opens with the very same solid fill — so painting the window colour first
+	// was a second full-surface fill per frame (measured 3.4ms of a 14ms
+	// budget) over pixels that were overwritten microseconds later. It is kept
+	// only for the case where no wallpaper could be produced at all.
+	// Use the sanitised size: a 0x0 client bounds rectangle can be valid during
+	// a DPI/resize transition and must not abort the whole frame.
+	if !u.paintWallpaper(c, pxW, pxH) {
+		if bg := u.fillBrush(th.window); bg != nil {
+			if ferr := c.FillRectanglePixels(bg, walk.Rectangle{X: 0, Y: 0, Width: pxW, Height: pxH}); ferr != nil && paintPanics == 0 {
+				u.appendLog("背景绘制失败（已继续绘制界面）: "+ferr.Error(), 2, false, false)
+			}
+		}
+	}
+	tWall := time.Now()
 	u.paintShell(c)
+	if diagFile != "" {
+		u.beginSpanFrame()
+		// 总 − 页面 is the wallpaper, so the pair covers the whole frame without
+		// a third label that would just restate one of them.
+		u.span("页面", tWall)
+		u.span("总", paintStart)
+	}
 	frameOK = true
 	return nil
 }
 
+// measure returns the pixel width of s in f. The result is memoised per
+// (font, string): walk's MeasureTextPixels runs the whole string through a
+// metafile per call, and the paint path measures the same dozen labels every
+// frame. Fonts are recreated when the scale changes, so a stale entry can only
+// ever be hit by a font that still exists.
 func (u *natUI) measure(c *walk.Canvas, s string, f *walk.Font) int {
+	if diagFile != "" {
+		defer u.span("测量", time.Now())
+	}
+	key := measureKey{f: f, s: s}
+	u.measureMu.Lock()
+	if w, ok := u.measureCache[key]; ok {
+		u.measureMu.Unlock()
+		return w
+	}
+	u.measureMu.Unlock()
 	// TextCalcRect (DT_CALCRECT) is required: walk's MeasureTextPixels draws into
 	// a metafile without it, so DrawTextEx leaves the rect at the proposed width
 	// (10000) instead of shrinking it to the text. Without the flag every
 	// measured width came back 10000, throwing centred brand text off-screen.
 	b, _, _ := c.MeasureTextPixels(s, f, walk.Rectangle{X: 0, Y: 0, Width: 10000, Height: 200}, walk.TextSingleLine|walk.TextNoPrefix|walk.TextCalcRect)
+	u.measureMu.Lock()
+	if u.measureCache == nil || len(u.measureCache) > 1024 {
+		u.measureCache = make(map[measureKey]int, 128)
+	}
+	u.measureCache[key] = b.Width
+	u.measureMu.Unlock()
 	return b.Width
+}
+
+// measureKey identifies a memoised text measurement.
+type measureKey struct {
+	f *walk.Font
+	s string
 }
 
 // speedText formats a bytes/sec rate for the traffic card.
@@ -3760,9 +4122,9 @@ func (u *natUI) drawFlag(c *walk.Canvas, x, y, w, h float64, cc string) {
 		}
 	}
 	disc := func(col walk.Color, dx, dy, dw, dh float64) {
-		b := u.brush(col)
-		_ = c.FillEllipsePixels(b, u.r(x+dx*w, y+dy*h, dw*w, dh*h))
-		b.Dispose()
+		if b := u.fillBrush(col); b != nil {
+			_ = c.FillEllipsePixels(b, u.r(x+dx*w, y+dy*h, dw*w, dh*h))
+		}
 	}
 	star := func(col walk.Color, fx float64) {
 		u.textC(c, "★", u.f.f8, col, u.r(x+fx*w, y+2, w*0.45, h-4))

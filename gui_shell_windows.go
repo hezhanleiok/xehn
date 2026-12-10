@@ -3,10 +3,12 @@
 package main
 
 import (
+	"fmt"
 	"math"
 	"time"
 
 	"github.com/lxn/walk"
+	"github.com/lxn/win"
 )
 
 // The shell: a sidebar on the left and the active page on the right. The
@@ -96,7 +98,75 @@ func (u *natUI) paintShell(c *walk.Canvas) {
 // paintWallpaper is the layered background. Dark keeps the two soft aurora
 // glows; light mirrors the reference mock: flowing blue wave bands behind the
 // cards plus a faint green wash above the connect disc.
-func (u *natUI) paintWallpaper(c *walk.Canvas, pxW, pxH int) {
+// paintWallpaper draws the window background. It is static — it depends on the
+// window size and the theme and on nothing else — so it is rendered once into
+// an off-screen bitmap and blitted afterwards. Repainting it per frame cost ~290
+// brush fills (four wave bands × 73 strips) and ~70 ellipses, measured at 27-42ms
+// per frame: over the 16ms budget the connect animation needs, which is what made
+// clicking connect or disconnect look like a freeze.
+//
+// Reports whether the whole client area was painted, so the caller can skip its
+// own full-surface fill.
+func (u *natUI) paintWallpaper(c *walk.Canvas, pxW, pxH int) bool {
+	if u.blitWallpaper(c, pxW, pxH) {
+		return true
+	}
+	if pxW <= 0 || pxH <= 0 {
+		return false
+	}
+	u.paintWallpaperDirect(c, pxW, pxH)
+	return true
+}
+
+// blitWallpaper copies the cached background, rebuilding it when the window size
+// or the palette changed. Returns false when a bitmap could not be made, so the
+// caller can fall back to painting directly rather than showing a blank window.
+func (u *natUI) blitWallpaper(c *walk.Canvas, pxW, pxH int) bool {
+	if pxW <= 0 || pxH <= 0 {
+		return false
+	}
+	sig := fmt.Sprintf("%d|%d|%v|%v", pxW, pxH, th.window, th.accent)
+	if u.wallBmp == nil || u.wallCV == nil || u.wallSig != sig {
+		u.rebuildWallpaper(pxW, pxH, sig)
+	}
+	if u.wallBmp == nil || u.wallCV == nil {
+		return false
+	}
+	return win.BitBlt(c.HDC(), 0, 0, int32(pxW), int32(pxH), u.wallCV.HDC(), 0, 0, win.SRCCOPY)
+}
+
+func (u *natUI) rebuildWallpaper(pxW, pxH int, sig string) {
+	u.disposeWallpaper()
+	bmp, err := walk.NewBitmap(walk.Size{Width: pxW, Height: pxH})
+	if err != nil {
+		return
+	}
+	cv, err := walk.NewCanvasFromImage(bmp)
+	if err != nil {
+		bmp.Dispose()
+		return
+	}
+	u.paintWallpaperDirect(cv, pxW, pxH)
+	u.wallBmp, u.wallCV = bmp, cv
+	u.wallW, u.wallH, u.wallSig = pxW, pxH, sig
+}
+
+// disposeWallpaper releases the cached background. Must run when the window goes
+// away; a stale bitmap is otherwise held for the life of the process.
+func (u *natUI) disposeWallpaper() {
+	if u.wallCV != nil {
+		u.wallCV.Dispose()
+		u.wallCV = nil
+	}
+	if u.wallBmp != nil {
+		u.wallBmp.Dispose()
+		u.wallBmp = nil
+	}
+	u.wallSig = ""
+	u.wallW, u.wallH = 0, 0
+}
+
+func (u *natUI) paintWallpaperDirect(c *walk.Canvas, pxW, pxH int) {
 	u.fillRect(c, th.window, pxRect(0, 0, pxW, pxH))
 	w, h := u.dw, u.dh+capH
 	if th.window.R() < 128 {

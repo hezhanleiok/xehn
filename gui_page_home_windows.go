@@ -214,18 +214,62 @@ func (u *natUI) homeLayout() homeGeo {
 	return g
 }
 
+// invalidateKeyBox asks for a repaint of just the region the connect key
+// animates in — its halo, the pulse rings, the status word and the session
+// clock below it. Everything else on the page is unchanged from the frame
+// already on screen.
+//
+// Returns false when the geometry is not usable yet (before the first frame, on
+// another page, or a zero-size client area), so the caller can fall back to a
+// whole-window repaint instead of leaving a stale frame up.
+func (u *natUI) invalidateKeyBox() bool {
+	if u.m.page != pageHome || u.mw == nil || u.k <= 0 || u.dw <= 0 {
+		return false
+	}
+	g := u.homeLayout()
+	if g.discR <= 0 {
+		return false
+	}
+	// The halo reaches R+30 design px and the outer pulse ring R*1.22; 1.45
+	// leaves margin for both at every breakpoint.
+	reach := g.discR * 1.45
+	x := u.sx(g.cx - reach)
+	y := u.sy(g.discCY - reach)
+	w := u.s(reach * 2)
+	h := u.s(reach * 2)
+	if bottom := u.sy(g.uptimeY + g.uptimeH); bottom > y+h {
+		h = bottom - y
+	}
+	return u.invalidateRect(walk.Rectangle{X: x, Y: y, Width: w, Height: h})
+}
+
+// paintHome paints the home page.
 func (u *natUI) paintHome(c *walk.Canvas) {
 	g := u.homeLayout()
+	t := time.Now()
 	u.paintConnectButton(c, g.cx, g.discCY, g.discR)
+	u.span("按键", t)
+	t = time.Now()
 	u.paintHomeUptime(c, g)
+	u.span("时钟", t)
+	t = time.Now()
 	u.paintHomeDropdown(c, g.ddX, g.ddY, g.ddW, g.ddH)
+	u.span("下拉", t)
 	if g.showHint {
+		t = time.Now()
 		u.paintHomeHints(c, g)
+		u.span("提示", t)
 	}
+	t = time.Now()
 	u.paintInfoCard(c, g.x, g.infoY, g.w, g.infoH, g)
+	u.span("信息卡", t)
+	t = time.Now()
 	u.paintTrafficCard(c, g.x, g.trafficY, g.w, g.trafficH, g)
+	u.span("流量卡", t)
 	// Home has no page head, so the appearance pills live in its top-right.
+	t = time.Now()
 	u.paintAppearancePills(c, 18)
+	u.span("外观", t)
 }
 
 // paintHomeUptime is the large mono session clock on its own line below the

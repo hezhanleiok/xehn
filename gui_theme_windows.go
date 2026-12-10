@@ -182,6 +182,11 @@ func (u *natUI) applyTheme() {
 	} else {
 		th = paletteLight
 	}
+	// Every cached brush names a colour from the palette that just went away,
+	// and the cached wallpaper is a picture of it. Both are rebuilt on the next
+	// frame from the new palette.
+	u.disposeBrushes()
+	u.disposeWallpaper()
 	setDarkTitleBar(u.mw, darkNow(u.m.set))
 	u.setFrameColor()
 	u.invalidate()

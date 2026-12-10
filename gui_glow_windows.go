@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 	"math"
+	"time"
 	"unsafe"
 
 	"github.com/lxn/walk"
@@ -116,6 +117,9 @@ func (u *natUI) glowSpriteFor(col walk.Color, px int32, hexR float64) *glowSprit
 // glowAlpha composites a breathing glow over whatever the wallpaper painted
 // under the key, so no rim disc appears on either theme's layered background.
 func (u *natUI) glowAlpha(c *walk.Canvas, cx, cy, ew, eh float64, col walk.Color, strength, hexR float64) {
+	if diagFile != "" {
+		defer u.span("光晕", time.Now())
+	}
 	r := u.r(cx-ew, cy-eh, 2*ew, 2*eh)
 	spr := u.glowSpriteFor(col, int32(r.Width), hexR)
 	if spr == nil {

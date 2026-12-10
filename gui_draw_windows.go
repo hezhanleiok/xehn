@@ -5,6 +5,7 @@ package main
 import (
 	"math"
 	"strconv"
+	"time"
 
 	"github.com/lxn/walk"
 )
@@ -17,15 +18,20 @@ import (
 // ---------------------------------------------------------------------------
 
 func (u *natUI) fillRound(c *walk.Canvas, col walk.Color, r walk.Rectangle, rad float64) {
-	b := u.brush(col)
+	if diagFile != "" {
+		defer u.span("填充", time.Now())
+	}
+	b := u.fillBrush(col)
 	if b == nil {
 		return
 	}
-	defer b.Dispose()
 	_ = c.FillRoundedRectanglePixels(b, r, walk.Size{Width: u.s(rad), Height: u.s(rad)})
 }
 
 func (u *natUI) strokeRound(c *walk.Canvas, col walk.Color, r walk.Rectangle, rad float64) {
+	if diagFile != "" {
+		defer u.span("描边", time.Now())
+	}
 	p := u.pen(col)
 	if p == nil {
 		return
@@ -35,17 +41,80 @@ func (u *natUI) strokeRound(c *walk.Canvas, col walk.Color, r walk.Rectangle, ra
 }
 
 func (u *natUI) fillRect(c *walk.Canvas, col walk.Color, r walk.Rectangle) {
-	b := u.brush(col)
+	if diagFile != "" {
+		defer u.span("填充", time.Now())
+	}
+	b := u.fillBrush(col)
 	if b == nil {
 		return
 	}
-	defer b.Dispose()
 	_ = c.FillRectanglePixels(b, r)
+}
+
+// fillBrush is brush with the handle kept for the next frame. Paint-path only:
+// the caller must NOT dispose the result. See brushCache for why this exists.
+//
+// The cache is generation-swept, not unbounded: the connect key's glow blends a
+// fresh tint every frame, so caching by colour alone leaked GDI handles at
+// ~48/second while the animation ran — the "window gets slower the longer it
+// stays open" shape, and eventually a hard GDI limit. An entry survives two
+// frames past its last use, which keeps every per-frame colour cached and drops
+// the one-off blends behind it.
+func (u *natUI) fillBrush(col walk.Color) *walk.SolidColorBrush {
+	if e, ok := u.brushCache[col]; ok {
+		e.gen = u.brushGen
+		u.brushCache[col] = e
+		return e.b
+	}
+	b, err := walk.NewSolidColorBrush(col)
+	if err != nil {
+		return nil
+	}
+	if u.brushCache == nil {
+		u.brushCache = make(map[walk.Color]brushEntry, 128)
+	}
+	u.brushCache[col] = brushEntry{b: b, gen: u.brushGen}
+	return b
+}
+
+// brushEntry is one cached brush plus the frame generation that last asked for
+// it.
+type brushEntry struct {
+	b   *walk.SolidColorBrush
+	gen uint32
+}
+
+// sweepBrushes drops cached brushes that no frame has asked for since the frame
+// before last, and advances the generation. Called once per frame.
+func (u *natUI) sweepBrushes() {
+	u.brushGen++
+	if len(u.brushCache) < 256 {
+		return
+	}
+	for col, e := range u.brushCache {
+		if u.brushGen-e.gen > 2 {
+			e.b.Dispose()
+			delete(u.brushCache, col)
+		}
+	}
+}
+
+// disposeBrushes releases the paint-path brush cache. Every cached handle names
+// a colour from the palette that just went away, so this runs on a theme change
+// and when the window is torn down — not between frames.
+func (u *natUI) disposeBrushes() {
+	for _, e := range u.brushCache {
+		e.b.Dispose()
+	}
+	u.brushCache = nil
 }
 
 // brush hands back a solid brush or nil. A nil result must never reach a paint
 // call: GDI does run out of handles, and a nil brush used to turn one failed
 // allocation into a nil-pointer panic that closed the window mid-connect.
+//
+// One-shot use: the caller owns and disposes the handle. Hot paint paths use
+// fillBrush instead.
 func (u *natUI) brush(col walk.Color) *walk.SolidColorBrush {
 	b, err := walk.NewSolidColorBrush(col)
 	if err != nil {
@@ -66,16 +135,16 @@ func (u *natUI) pen(col walk.Color) *walk.CosmeticPen {
 // design pixel. Icons, the ring around the connect button and the traffic
 // curves all need strokes a cosmetic (always 1px) pen draws invisibly thin.
 //
-// The brush is disposed here: GeometricPen only remembers the colour values
-// (logbrush builds a LOGBRUSH from them, no handle), so keeping the brush alive
-// just leaked one GDI handle per thick stroke. At sixteen repaints a second
-// that exhausted the process's handle quota in well under a minute.
+// GeometricPen copies the colour out of the brush (logbrush builds a LOGBRUSH
+// from it, no handle), so the brush can come from the cache and must outlive
+// this call — disposing it would leave a dead handle in brushCache for every
+// later frame that asks for this colour. The cache is what stops the old leak
+// of one GDI handle per thick stroke.
 func (u *natUI) penW(col walk.Color, w float64) *walk.GeometricPen {
-	b := u.brush(col)
+	b := u.fillBrush(col)
 	if b == nil {
 		return nil
 	}
-	defer b.Dispose()
 	p, err := walk.NewGeometricPen(walk.PenSolid, int(w+0.5), b)
 	if err != nil {
 		return nil
@@ -224,22 +293,20 @@ func (u *natUI) hline(c *walk.Canvas, x, y, w float64, col walk.Color) {
 // dots, avatars and the signal rings. They are separate from fillRound because
 // a circle takes a diameter, not a corner radius.
 func (u *natUI) circleFill(c *walk.Canvas, col walk.Color, cx, cy, r float64) {
-	b := u.brush(col)
+	b := u.fillBrush(col)
 	if b == nil {
 		return
 	}
-	defer b.Dispose()
 	_ = c.FillEllipsePixels(b, u.r(cx-r, cy-r, 2*r, 2*r))
 }
 
 // ellipseFill is circleFill with independent radii, for the wallpaper's soft
 // landscape banks (they are wide and flat, not round).
 func (u *natUI) ellipseFill(c *walk.Canvas, col walk.Color, cx, cy, ew, eh float64) {
-	b := u.brush(col)
+	b := u.fillBrush(col)
 	if b == nil {
 		return
 	}
-	defer b.Dispose()
 	_ = c.FillEllipsePixels(b, u.r(cx-ew, cy-eh, 2*ew, 2*eh))
 }
 
@@ -480,6 +547,9 @@ func (u *natUI) hexBracket(c *walk.Canvas, col walk.Color, cx, cy, R, side, widt
 // ---------------------------------------------------------------------------
 
 func (u *natUI) text(c *walk.Canvas, s string, f *walk.Font, col walk.Color, r walk.Rectangle, fmtFlag walk.DrawTextFormat) {
+	if diagFile != "" {
+		defer u.span("文字", time.Now())
+	}
 	_ = c.DrawTextPixels(s, f, col, r, fmtFlag|walk.TextNoPrefix)
 }
 
