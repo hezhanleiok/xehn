@@ -129,6 +129,13 @@ const (
 	// its rate is meaningful, and 4s measured 11.6 KB/s on links that settle at
 	// 30+. The extra 2s comes out of the node budget, not out of the handshake.
 	probeDownloadWindow = 6 * time.Second
+	// probeSampleWarmup / probeSampleSeg are the node-pool caliber: drop the
+	// opening burst, then take the median of short segments. Shorter than the
+	// connect-time caliber on purpose — the per-node byte cap is small, so the
+	// only job here is to stop ranking a relay by how fast it left slow start.
+	// With BytesPerNode at 512 KiB a 10 Mbit/s relay still yields a segment.
+	probeSampleWarmup = 200 * time.Millisecond
+	probeSampleSeg    = 150 * time.Millisecond
 	// 明文 HTTP 即可证明出口转发了字节，避免高延迟链路上反复做 TLS 握手。
 	probeHandshakeURL = "http://www.gstatic.com/generate_204"
 	// probeTotalBytesCeiling bounds the download budget no matter how many nodes
@@ -156,12 +163,13 @@ func DefaultProbeConfig() ProbeConfig {
 		// TopN 0 = 测调用方给的全部节点。「全部」就该是全部：只测前 12 个时，
 		// 用户看到的列表里其余节点仍是「未检测」，看上去就像整批失败。
 		TopN: 0,
-		// 256 KiB, not 512: the budget is now scaled to the node list, so this
-		// number decides how much traffic a full sweep costs. A 4s window still
-		// measures the rate properly; the byte cap only stops a fast relay early,
-		// and 256 KiB is already 64 KB/s sustained over that window. A 99-node
-		// list therefore costs ~25 MB instead of ~50 MB.
-		BytesPerNode: 256 << 10,
+		// 512 KiB, not 256: the node-pool number is now a steady-state median,
+		// and a sample that ends inside slow start has no steady segment to take
+		// a median from. 512 KiB is ~0.4s on a 10 Mbit/s relay — past the 200ms
+		// warmup — and still caps a full 96-node sweep at 48 MB, well under the
+		// 96 MB ceiling (184 nodes = 92 MB, so the cap can never decide a
+		// verdict: see the budget note in RunOpenVPNProbe).
+		BytesPerNode: 512 << 10,
 		TotalBytes:   16 << 20,
 		// 36s = 核心启动 2–5s + 20s 握手（probeHandshakeAttempt，一次 delay
 		// 调用吃满）+ 6s 下载采样 + 余量。32s 太紧：核心启动慢一点就把握手
@@ -761,6 +769,11 @@ func probeDownload(mixedPort int, maxBytes int, maxDuration time.Duration, minBy
 // probeDownloadFrom measures one source. src==0 is Cloudflare's speed endpoint;
 // the rest come from throughputFallbackURLs, which are static CDN objects that
 // honour Range and are not rate-limited per egress.
+//
+// The rate comes from the shared steady-state caliber — warmup dropped, short
+// segments, median — not from bytes/elapsed. The old whole-transfer average
+// ranked a relay by how much of its sample fell inside TCP slow start, which
+// made a 512 KiB cap measure the cap rather than the link.
 func probeDownloadFrom(client *http.Client, src, maxBytes int, maxDuration time.Duration, minBytes int64) (bps, got int64, err error) {
 	req, err := newThroughputProbeRequest(src, maxBytes)
 	if err != nil {
@@ -775,33 +788,20 @@ func probeDownloadFrom(client *http.Client, src, maxBytes int, maxDuration time.
 		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	start := time.Now()
-	buf := make([]byte, 32<<10)
-	var readErr error
-	for {
-		if time.Since(start) >= maxDuration {
-			break
-		}
-		n, rerr := resp.Body.Read(buf)
-		got += int64(n)
-		if got >= int64(maxBytes) {
-			break
-		}
-		if rerr != nil {
-			readErr = rerr
-			break
-		}
+	// One segment is enough to accept: the byte cap is small, and the final
+	// partial segment is the second half of the transfer, not the opening
+	// burst. Requiring two would reject every relay that fits its cap quickly.
+	win := maxDuration - probeSampleWarmup
+	if win < probeSampleSeg {
+		win = probeSampleSeg
 	}
-	elapsed := time.Since(start).Seconds()
-	if elapsed > 0 && got > 0 {
-		bps = int64(float64(got) / elapsed)
-	}
+	s := sampleSteady(resp.Body, probeSampleWarmup, probeSampleSeg, win, int64(maxBytes), 1)
+	got = s.Bytes
+	bps = s.bps(time.Since(start))
 	if got >= minBytes {
 		// Enough bytes over enough time to trust the rate; a truncated tail is
 		// the relay's own problem, not a reason to discard the measurement.
 		return bps, got, nil
-	}
-	if readErr != nil {
-		return bps, got, fmt.Errorf("传输中断于 %d 字节: %w", got, readErr)
 	}
 	return bps, got, fmt.Errorf("仅收到 %d 字节（低于 %d 的采样下限）", got, minBytes)
 }

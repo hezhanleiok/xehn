@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -2305,11 +2304,17 @@ func verifyTunnelV6Only(opts options, logf func(string)) (clientState, error) {
 	return v6st, nil
 }
 
-// verifyPayloadBytes / verifyPayloadTimeout are the throughput floor the connect
-// gate enforces: 128 KiB within 12s ≈ 11 KiB/s. Deliberately low — a slow but
-// usable tunnel must pass, while a stalled one (which delivers ~0) must not.
+// verifyPayloadBytes is what the connect probe asks the source for, and
+// verifyPayloadTimeout bounds the whole attempt. Neither is a gate any more:
+// the read is ended by the steady-state window (connectWarmup+connectWindow),
+// and the gate is connectGateBytes — a tunnel that moves 64 KiB is carrying
+// data, whether it took a second or ten.
+//
+// It used to be 128 KiB within 12s, and the number that came out of it was
+// reported as "下行实测". On a fast link 128 KiB is a tenth of a second, so the
+// figure was slow start wearing a measurement's clothes.
 const (
-	verifyPayloadBytes   = 128 * 1024
+	verifyPayloadBytes   = connectCapBytes
 	verifyPayloadTimeout = 12 * time.Second
 )
 
@@ -2319,7 +2324,10 @@ const (
 // floor one bounded restart buys another draw; slow-but-working is kept, never
 // failed, because slow beats nothing.
 const (
-	psiphonSpeedProbeBytes   = 3 * 1024 * 1024
+	// A request cap, not a target: the read ends on the steady-state window,
+	// so a fast Psiphon server is measured instead of being cut off mid-slow-
+	// start at 3 MB.
+	psiphonSpeedProbeBytes   = connectCapBytes
 	psiphonSpeedProbeTimeout = 10 * time.Second
 	psiphonMinBps            = 150 * 1024
 	psiphonSpeedRetries      = 1
@@ -2364,6 +2372,11 @@ func newThroughputProbeRequest(idx, bytes int) (*http.Request, error) {
 	return req, nil
 }
 
+// throughputAttemptOnce runs one transfer under the steady-state caliber and
+// returns its bytes/sec. want is now the byte cap on the request, not a target
+// to be met: the read ends when the steady window closes, and the attempt
+// succeeds once connectGateBytes crossed. Failing on "did not receive all of
+// want" would have made the larger cap look like a failure on any slow relay.
 func throughputAttemptOnce(client *http.Client, idx, want int) (bps int64, got int64, err error) {
 	req, err := newThroughputProbeRequest(idx, want)
 	if err != nil {
@@ -2378,22 +2391,14 @@ func throughputAttemptOnce(client *http.Client, idx, want int) (bps int64, got i
 		return 0, 0, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	start := time.Now()
-	n, err := io.Copy(io.Discard, io.LimitReader(resp.Body, int64(want)))
-	elapsed := time.Since(start).Seconds()
-	if n > 0 {
-		// Windows timer resolution can report 0s on buffered sub-ms transfers.
-		if elapsed < 1e-4 {
-			elapsed = 1e-4
-		}
-		bps = int64(float64(n) / elapsed)
+	s := sampleSteady(resp.Body, connectWarmup, connectSeg, connectWindow, connectCapBytes, connectMinSegs)
+	bps = s.bps(time.Since(start))
+	if s.Bytes < connectGateBytes {
+		// A truncated tail is the relay's own problem; a body this small is
+		// the tunnel's. Say which, since the caller rotates on the difference.
+		return bps, s.Bytes, fmt.Errorf("仅收到 %d 字节（低于 %d 的采样下限）", s.Bytes, connectGateBytes)
 	}
-	if err != nil {
-		return bps, n, fmt.Errorf("传输中断于 %d/%d 字节: %w", n, want, err)
-	}
-	if n < int64(want) {
-		return bps, n, fmt.Errorf("仅收到 %d/%d 字节", n, want)
-	}
-	return bps, n, nil
+	return bps, s.Bytes, nil
 }
 
 func newProxyHTTPClient(mixedPort int, timeout time.Duration) *http.Client {

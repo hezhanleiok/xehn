@@ -138,17 +138,18 @@ const (
 	// that needs 20-28s actually finish. The old code capped each request at 12s
 	// through an inbound that had already given up at 5s, so nothing could link.
 	openvpnWarmupProbeTimeout = time.Duration(openvpnHandshakeTimeout) * time.Second
-	// openvpnSpeedProbeBytes / openvpnSpeedProbeTimeout are the verification
-	// transfer for an OpenVPN exit. Larger than the generic 128 KiB gate
-	// because the same transfer also feeds the speed ranking: 128 KiB is
-	// dominated by TCP slow start and cannot separate a fast relay from one
-	// that merely avoided stalling.
-	// A public VPNGate relay often needs a long TLS/HTTP first byte. 512 KiB in
-	// 12s used to time out while waiting for response headers even though the
-	// small HTTPS probe had already passed, killing a usable relay (and a user
-	// pinned to it) as "隧道能握手但无法传输数据". Halve the payload and give the
-	// first byte room; the speed gate below still filters genuinely slow relays.
-	openvpnSpeedProbeBytes   = 256 * 1024
+	// openvpnSpeedProbeBytes / openvpnSpeedProbeTimeout bound the verification
+	// transfer for an OpenVPN exit. The byte figure is a request cap now, not a
+	// target: the read ends on the steady-state window, so the same transfer
+	// both proves the relay carries traffic and measures it under the caliber
+	// every other speed number in this program uses.
+	//
+	// It used to be 256 KiB "larger than the generic gate", on the theory that
+	// more bytes beat slow start. It does not — 256 KiB is 20ms at 100 Mbit/s.
+	// A public VPNGate relay needs a long TLS/HTTP first byte, which is why the
+	// timeout stays generous; sampleSteady starts its warmup clock at the first
+	// byte, so waiting for headers costs time but never fakes a slow reading.
+	openvpnSpeedProbeBytes   = connectCapBytes
 	openvpnSpeedProbeTimeout = 20 * time.Second
 	// openvpnMinBps is the usable-speed floor. Relays below it make every page
 	// crawl; the connect loop rotates past up to openvpnSpeedRetries of them,
@@ -163,10 +164,11 @@ const (
 	// Below this the connect loop rotates to the next endpoint at most once.
 	warpMinBps       = 256 * 1024
 	warpSpeedRetries = 2
-	// The verification transfer is only 128 KiB, so TCP slow start can
-	// under-report a healthy endpoint. Re-measure with a warmer, larger
-	// transfer before deciding it is unusable.
-	warpConfirmBytes   = 512 * 1024
+	// The verification transfer is only a request cap, so TCP slow start no
+	// longer decides the reading — sampleSteady drops it. Re-measure once with
+	// a fresh transfer before declaring the endpoint unusable: one bad draw
+	// should not rotate a working endpoint.
+	warpConfirmBytes   = connectCapBytes
 	warpConfirmTimeout = 15 * time.Second
 	// masqueColdProbeTimeout raises the per-source ceiling for the FIRST
 	// data-plane probe of a MASQUE session. Unlike WireGuard, whose handshake
