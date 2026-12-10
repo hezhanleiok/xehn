@@ -71,6 +71,12 @@ func guardHostDNS(tunName string) {
 		restoreHostDNS()
 		return
 	}
+	// Success above only proves the v4 path. An IPv6 resolver that survived (or
+	// came back over RDNSS) is invisible to that check and leaks silently, which
+	// is how the 1.1.63 report still showed the ISP's resolvers.
+	if leak := core.LeakyIPv6Resolvers(tunName); len(leak) > 0 {
+		log.Printf("dns guard: these IPv6 resolvers are still outside the tunnel and will answer behind its back: %v", leak)
+	}
 	log.Printf("dns guard: host resolvers now leave through the tunnel (backup in %s)", filepath.Base(path))
 }
 

@@ -54,17 +54,55 @@ var tunGatewayIPv4 = "198.18.0.2"
 // one mihomo actually picks up, the query is answered through the tunnel.
 var dnsGuardResolvers = []string{tunGatewayIPv4, "198.18.0.1"}
 
-// dnsGuardResolversV6 is only installed when an adapter is IPv6-only (no IPv4
-// resolvers to carry DNS into the tunnel); dual-stack adapters clear IPv6 DNS so
-// link-local RDNSS (fe80::...) and native IPv6 bypass cannot leak queries.
+// tunGatewayIPv6 is the peer of the TUN's IPv6 /126, chosen the same way and
+// for the same reason as tunGatewayIPv4: the interface owns fdfe:dcba:9876::1,
+// so ::2 is on-link but not local — the kernel cannot loop it back, and the
+// only route to it is the wintun device.
+var tunGatewayIPv6 = "fdfe:dcba:9876::2"
+
+// tunGatewayIPv6Prefix is the TUN's /126 (client.go pins the same prefix as
+// tunPrefixIPv6). Kept as a string so LeakyIPv6Resolvers can classify a live
+// resolver list without a parse at every call site.
+const tunGatewayIPv6Prefix = "fdfe:dcba:9876::/126"
+
+// dnsGuardResolversV6 is the IPv6 twin of dnsGuardResolvers, and it has to be a
+// TUN-scoped address for the same reason. It used to be the public pair
+// 2400:3200::1 / 2402:4e00:: (AliDNS), which is a leak: those are globally
+// routed, so a query to them left the adapter and the ISP answered it.
 //
-// The TUN has no IPv6 address in v4 sessions, so this list keeps public
-// resolvers: an IPv6-only adapter still needs a working resolver, and the
-// alternative (leaving it empty) strands the machine when the session ends.
-var dnsGuardResolversV6 = []string{"2400:3200::1", "2402:4e00::"}
+// The dual-stack case used to be handled by *clearing* the adapters' IPv6
+// resolvers instead, which is the second half of the same leak:
+//
+//	netsh interface ipv6 set dnsservers name=WLAN source=static address=none
+//
+// That command exits 0, prints nothing, and changes nothing. Measured on
+// Windows 11 26200 with a router-advertised fe80::5: the resolver list still
+// contained fe80::5 immediately afterwards. The guard therefore reported
+// success while the machine kept a working resolver that answered from inside
+// the LAN — ipspot showed China Telecom 219.150.188.225 / .153 for a WARP
+// session whose exit was Cloudflare, and the same /24 for a subscription
+// session on a Hong Kong node, in both cases beside the resolvers that had
+// correctly gone through the tunnel.
+//
+// Pointing IPv6 at the TUN's /126 peer fixes it by construction, exactly like
+// the v4 pair: fdfe:dcba:9876::2 is on-link to the wintun device and is not
+// this host's own address, so the packet can only be handed to the tunnel,
+// where dns-hijack (any:53) answers it. Verified end to end: with the adapter
+// pointed here and the TUN up, both A and AAAA records resolve.
+//
+// This depends on the TUN having an IPv6 address at all (tunPrefixIPv6 in
+// client.go) — without it the /126 route does not exist and the resolver is
+// unreachable. The two constants are pinned together by tun_ipv6_test.go.
+var dnsGuardResolversV6 = []string{tunGatewayIPv6}
 
 // DNSGuardResolvers exposes the pair for the connect log line.
 func DNSGuardResolvers() []string { return dnsGuardResolvers }
+
+// DNSGuardResolversV6 exposes the IPv6 list so a test in the main package can
+// assert it actually lives inside the prefix the TUN is configured with — the
+// two are pinned in different files and a mismatch means an unreachable
+// resolver, which looks exactly like "the client broke my internet".
+func DNSGuardResolversV6() []string { return dnsGuardResolversV6 }
 
 // DNSGuardAdapter is one interface's resolver configuration as it was before the
 // session, plus enough to put it back.
@@ -136,11 +174,10 @@ func GuardSystemDNS(tunName, statePath string) error {
 			recordErr(a.Alias, setAdapterDNS(a.Alias, a.Servers, dnsGuardResolvers))
 		}
 		if a.V6Guarded {
-			if len(a.Servers) > 0 {
-				recordErr(a.Alias+" (IPv6)", clearAdapterDNSv6(a.Alias))
-			} else {
-				recordErr(a.Alias+" (IPv6)", setAdapterDNSv6(a.Alias, a.V6Servers, dnsGuardResolversV6))
-			}
+			// Always replace, never clear. `address=none` is a no-op on this
+			// platform (see dnsGuardResolversV6), and an adapter left holding
+			// the router's link-local resolver is the leak.
+			recordErr(a.Alias+" (IPv6)", setAdapterDNSv6(a.Alias, a.V6Servers, dnsGuardResolversV6))
 		}
 	}
 	flushDNS()
@@ -364,12 +401,38 @@ func setAdapterDNSFamily(family, alias string, oldServers, newServers []string) 
 	return nil
 }
 
-func clearAdapterDNSv6(alias string) error {
-	if out, err := hiddenCmd("netsh", "interface", "ipv6", "set", "dnsservers",
-		"name="+alias, "source=static", "address=none", "register=none", "validate=no").CombinedOutput(); err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+// LeakyIPv6Resolvers lists adapters that still hold an IPv6 resolver the tunnel
+// does not answer, as "adapter -> address".
+//
+// The guard removes the resolvers it can see, but a router that keeps
+// advertising RDNSS can put a link-local one back after the guard has run, and
+// link-local scope is the one case a default route cannot capture: a query to
+// fe80::…%<adapter> is delivered on that link no matter what ::/0 says. A
+// silent re-leak is exactly the failure this file exists to prevent, so the
+// connect path logs whatever this returns instead of assuming success.
+func LeakyIPv6Resolvers(tunName string) []string {
+	adapters, err := listUpAdapters()
+	if err != nil {
+		return nil
 	}
-	return nil
+	guarded, err := netip.ParsePrefix(tunGatewayIPv6Prefix)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, a := range adapters {
+		if a.Alias == tunName || strings.HasPrefix(a.Alias, "XEHN-") {
+			continue
+		}
+		for _, s := range a.V6Servers {
+			addr, err := netip.ParseAddr(strings.TrimSuffix(s, "%"))
+			if err != nil || guarded.Contains(addr) {
+				continue
+			}
+			out = append(out, a.Alias+" -> "+s)
+		}
+	}
+	return out
 }
 
 func containsString(list []string, want string) bool {

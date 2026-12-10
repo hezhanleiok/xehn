@@ -22,6 +22,8 @@
 
 | 你看到的 | 大概率是 | 版本 |
 |---|---|---|
+| TUN 开着，WARP 和订阅都报 DNS 泄漏，解析器是 ISP | TUN 没有 IPv6 地址，`::/0` 还在物理网卡上；且清空 IPv6 解析器是空操作 | **1.1.64** |
+| 订阅 + OpenVPN 出口下解析器是 ISP，出口 IP 正常 | openvpn 出站声明 `udp: true` 是假的，UDP 被 `continue` 甩给 DIRECT | **1.1.63** |
 | 一次连接要几十秒，日志里有两个 32s 握手超时 | 握手窗口固定 32s，死中继各烧满一个窗口 | **1.1.60** |
 | 全新安装连上后网页打不开 | 默认分流是「自定义」，规则集为空 | **1.1.60** |
 | 节点永远只有九十几个、怎么刷都不涨 | VPN Gate 按来源 IP 返回子集，单视角上限就是全量 | **1.1.59** |
@@ -301,6 +303,111 @@ AWG/WG 握手，单次短超时直接判失败）；且没有按实测速度排�
 
 无独立发布说明。1.1.50 是当前用户手上最新的包（`2026-12-09 16:39` 构建），
 **不含** wintun 的根治修复。
+
+---
+
+### 1.1.64 — TUN 从来没有 IPv6 地址，所以整条 IPv6 都不在隧道里
+
+| 文件 | SHA256 |
+|---|---|
+| `XEHN.1.1.64.zip` | `635B7F8B…324B0C5` |
+| `xehn.exe` | `03925889…B680F1E89` |
+
+**症状** TUN 打开，订阅模式和 WARP 模式**都**报 DNS 泄漏。ipspot 一次报 4 台解析器：
+
+```
+219.150.188.225   China - Chinanet   2 次
+219.150.188.153   China - Chinanet   2 次
+172.70.141.36     Singapore - Cloudflare   1 次
+172.69.166.166    Singapore - Cloudflare   1 次
+```
+
+出口是 HK 节点（`64.110.104.30`）或 WARP（`104.28.245.200`），一半解析器却在国内。
+**同一个 /24 在 1.1.63 的报告里也出现过**（`.233 / .17 / .29`），说明这是同一条通道。
+
+**根因 —— 两个洞叠在一起**
+
+1. **TUN 只建了 IPv4。** 内核启动时自己就把话说清楚了：
+
+   ```
+   [TUN] Tun adapter listening at: XEHN([198.18.0.1/30],[]), mtu: 1280, auto route: true
+   ```
+
+   第二个 `[]` 是 IPv6 地址列表，空的。mihomo 的 `auto-route` **只会为有地址的协议族**
+   装默认路由，所以它只加了 `0.0.0.0/0`。物理网卡那条 `::/0`（`fe80::5`，metric 256）
+   原封不动 —— 这台机器上有公网 IPv6：
+
+   ```
+   WLAN  fe80::5402:5697:420c:758%23
+   WLAN  240e:33e:1722:c00:7085:a539:f8d:641   RouterAdvertisement
+   ::/0  WLAN  fe80::5  256
+   ```
+
+   于是**所有 IPv6 流量都在隧道外面**。这不止是 DNS：任何 IPv6 网站都是真 IP 直连。
+
+2. **清空 IPv6 解析器是空操作。** 双栈网卡原来走这条分支：
+
+   ```go
+   clearAdapterDNSv6(a.Alias)   // netsh interface ipv6 set dnsservers ... address=none
+   ```
+
+   实测（Windows 11 26200，路由器广告 `fe80::5`）：
+
+   ```
+   netsh interface ipv6 set dnsservers name=WLAN source=static address=none register=none validate=no
+   → exit=0，无输出
+   → Get-DnsClientServerAddress 仍然返回 fe80::5
+   ```
+
+   **退出码 0、什么都不改。** 守护因此报告「成功」，而机器上仍留着一台就在局域网里的
+   解析器。Windows 把查询发给它，路由器转给电信，权威服务器看到的来源就是 `219.150.188.x`。
+
+   第 1 条让 IPv6 出网，第 2 条让 IPv6 上有可用的解析器。**只修一条都还漏。**
+
+**修复**
+
+- `warp.go` 钉住两个前缀，`client.go` 显式渲染（不再依赖 mihomo 的默认值）：
+
+  ```yaml
+  tun:
+    inet4-address: [198.18.0.1/30]
+    inet6-address: [fdfe:dcba:9876::1/126]
+  ```
+
+  实测加了 `inet6-address` 之后 `auto-route` 会装上 `::/0 → TUN`，**metric 0**，
+  压过网卡的 256；`fdfe:dcba:9876::/126` 是 on-link，只有 TUN 一条路。
+
+- `dnsGuardResolversV6` 从公共 AliDNS（`2400:3200::1` / `2402:4e00::`，本身就是泄漏）
+  改成 TUN 的 /126 对端 **`fdfe:dcba:9876::2`** —— 和 IPv4 的 `198.18.0.2` 完全同构：
+  在网段内、不是本机地址，内核不会环回，只能交给 wintun，由 `dns-hijack: any:53` 应答。
+
+- 双栈网卡不再「清空」，一律改成「替换」。`clearAdapterDNSv6` 删除。
+
+- 新增 `LeakyIPv6Resolvers`：连接成功后重读一遍网卡解析器，把仍在隧道外的报进日志。
+  链路本地地址（`fe80::…`）是默认路由**唯一抓不到**的一类，所以它值得单独盯一次。
+
+**验证（全部本机实测，不是推断）**
+
+| 步骤 | 结果 |
+|---|---|
+| `mihomo -t` 校验含 `inet6-address` 的配置 | 通过 |
+| 起测试内核 | `XEHNTEST([198.18.0.1/30],[fdfe:dcba:9876::1/126])` |
+| 看路由 | `::/0 → XEHNTEST  metric 0`，WLAN 那条 256 退居次席 |
+| 网卡 IPv6 DNS 指向 `fdfe:dcba:9876::2` | `fe80::5` 被替换，只剩 TUN 地址 |
+| 解析 A | `www.a.shifen.com 124.237.178.35` |
+| 解析 AAAA | `www.a.shifen.com 240e:940:602:ffe:0:ff:b0ef:36e` |
+| `LeakyIPv6Resolvers` 指向 TUN 时 | `[]`（不误报） |
+| `LeakyIPv6Resolvers` 指向路由器时 | `[WLAN -> fe80::5]`（抓得到） |
+
+**代价** IPv6 现在真的进隧道了。出口能承载 IPv6（WARP、多数订阅节点）就正常；
+不能承载就快速失败、由 Happy Eyeballs 回退 IPv4 —— **失败可以，泄漏不行**。
+
+**这一版澄清的三件事**
+
+- 1.1.63 修的是 IPv4 那条（openvpn 假 `udp: true` → `continue` → DIRECT），是真 bug，但
+  **不是唯一一条**。修完 IPv4 之后剩下的泄漏就是这里的 IPv6。
+- 1.1.61 那三张截图确实是假泄漏（明文 :53 全部 `using SUB-EXIT`/`using OPENVPN`）。
+- 「TUN 开比 TUN 关快」在 1.1.59 是巧合，与本版无关。
 
 ---
 

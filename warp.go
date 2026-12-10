@@ -48,6 +48,23 @@ const (
 	mtuMax = 1500
 )
 
+// The TUN's own prefixes are pinned instead of inherited from mihomo's defaults
+// so the host DNS guard has a fixed address to point the machine at (see
+// internal/core/dnsguard_windows.go). Both families have to be here.
+//
+// inet6-address is not cosmetic. mihomo installs a default route for a family
+// only when the TUN has an address in it, so a v4-only TUN left the physical
+// adapter holding the only IPv6 default route: every AAAA lookup and every IPv6
+// connection left the machine outside the tunnel. Measured on a China Telecom
+// line (WLAN 240e:33e:1722:c00::/64, ::/0 via the router fe80::5) the core log
+// said `[TUN] Tun adapter listening at: XEHN([198.18.0.1/30],[])` — that empty
+// second list is the whole leak. Adding the address makes auto-route install
+// ::/0 on the wintun device with metric 0, which beats the adapter's 256.
+const (
+	tunPrefixIPv4 = "198.18.0.1/30"
+	tunPrefixIPv6 = "fdfe:dcba:9876::1/126"
+)
+
 // -jc/-jmin/-jmax/-i1 override these in place (flags.go), so var not const.
 var (
 	awgJc   = 6

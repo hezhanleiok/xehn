@@ -1033,7 +1033,7 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 		if v := strings.ToLower(strings.TrimSpace(os.Getenv("WARP_TUN_STACK"))); v == "system" || v == "mixed" {
 			tunStack = v
 		}
-		fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  auto-route: true\n  auto-detect-interface: true\n", tunStack, tunMTU)
+		fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  auto-route: true\n  auto-detect-interface: true\n  inet4-address: [%s]\n  inet6-address: [%s]\n", tunStack, tunMTU, tunPrefixIPv4, tunPrefixIPv6)
 		if opts.tunDevice != "" {
 			// Stable name, so sessions reuse one wintun device instead of
 			// creating a new one per connect. sing-tun turns this into the
