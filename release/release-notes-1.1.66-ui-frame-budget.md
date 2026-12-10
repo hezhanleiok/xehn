@@ -65,5 +65,5 @@
 
 | 文件 | SHA256 |
 |---|---|
-| `XEHN.1.1.66.zip` | 见下方（打包后填写） |
-| `xehn.exe` | 见下方（打包后填写） |
+| `XEHN.1.1.66.zip` | `e77ae7f5422cedd3955812a8dd36e7d6abcb35992435f187260efd5f023b62c2` |
+| `xehn.exe` | `F36226C9D7032B798E4FF069D366BB3551012BF3ECCEE6A2FD817A66BD6CCC8B` |
