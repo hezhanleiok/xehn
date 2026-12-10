@@ -195,6 +195,22 @@ func nestedMTU(mtu int) int { if mtu == 0 { mtu = tunnelMTU }; return mtu - nest
 
 **P0-3｜测速口径改成"整链、多流、稳态"，并停止用短样本否决节点**
 
+> **2026-12-10 更新：口径部分已在 1.1.65 完成，门槛部分刻意没动。**
+>
+> 已完成：`throughputAttemptOnce` / `probeDownloadFrom` 不再用 `bytes/elapsed`，
+> 全部走 `sampleSteady`（丢 warmup / 固定段 / 中位数）。连接期 600ms + 1200ms，
+> 节点池 200ms + 150ms。门禁与测速拆开（`connectGateBytes = 64 KiB`）。
+> 实测 285 → 1221 KB/s（参照 1671），确定性单测 89 → 317 Mbps。
+> 代价是每次连接多约 1.8s，`throughput_caliber_test.go` 钉住了上限。
+>
+> **没做，也不该盲做**：`openvpnMinBps` 150 → 400 KB/s。这个 150 是在"读数被慢启动
+> 低估"的前提下定的，现在读数是真值，同一个 150 的含义已经变了。提到 400
+> （3.2 Mbps）会误杀大量真实的家宽中继（实测多集中在 1–3 Mbps）。要改得先有一批
+> 稳态读数做分布，否则就是拿一个估计换另一个估计。`openvpnSpeedRetries` 同理。
+>
+> 顺带解决：`MeasuredBps` 变准之后，`vpnGateSpeedTier` 的分档和
+> `vpngate.go:1785` 的"last good 不提升低速节点"自动变准，不需要单独改。
+
 - 复用已有的稳态口径 `speedsample.go` 的 `collectSegments`（1 s 预热 / 1 s 分段 / 6 s 窗口 / 4 并发取中位段），不要再用 `bytes/elapsed` 的单流冷启动值；
 - `openvpnMinBps` 150 KB/s → 400 KB/s；`openvpnSpeedRetries` 2 → 3；
 - `vpngate-speeds.json` 的 TTL 从"6 h 起算"降为"只作排序先验、连接时现场复测一次"，且**不允许**用低于门槛的历史值把中继降级（`vpngate.go:1570` 现在会这么做）；
