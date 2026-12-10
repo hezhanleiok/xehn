@@ -140,22 +140,28 @@ func TestPlaintextResolverNeverLeaksThroughUDP(t *testing.T) {
 	}
 }
 
-// A TCP-capable exit must keep its plaintext resolvers: OpenVPN and WARP both
-// declare `udp: true`, so their DNS works, and switching them to DoH would cost
-// a round-trip per lookup for no benefit.
+// A genuinely UDP-capable exit keeps its plaintext resolvers: WARP carries
+// datagrams, so its DNS works, and switching it to DoH would cost a round-trip
+// per lookup for no benefit.
+//
+// OpenVPN used to be in this list on the strength of its outbound declaring
+// `udp: true`. That declaration is a lie — third_party/mihomo/openvpn is
+// TCP-only — and believing it is what leaked: ipspot reported China Telecom
+// resolvers behind a Japanese exit. OpenVPN now asserts the opposite in
+// TestWARPOpenVPNDNSIsDoH / TestSubscriptionOpenVPNDNSIsDoH.
 func TestUDPCapableExitKeepsPlaintextResolvers(t *testing.T) {
 	geoHome(t)
 	for _, preset := range []string{modeGlobal, modeCustom} {
 		o := options{
 			mixedPort: 7890, apiPort: 9090, mtu: 1280, tunMode: true,
-			tunDevice: "XEHN-test", proxyMode: preset, openvpnMode: true,
+			tunDevice: "XEHN-test", proxyMode: preset,
 			dnsLeak: true, dns: "8.8.8.8, 1.1.1.1",
 		}
 		var b strings.Builder
 		writeDNSAndTun(&b, o, dnsEgressGroup(o))
 		out := b.String()
 		if !strings.Contains(out, "  nameserver:\n    - 8.8.8.8\n") {
-			t.Errorf("%s: OpenVPN exit lost its plaintext resolvers:\n%s", preset, out)
+			t.Errorf("%s: a UDP-capable WARP exit lost its plaintext resolvers:\n%s", preset, out)
 		}
 	}
 }
@@ -463,5 +469,72 @@ func TestSubscriptionNonUDPNodeUsesDoHAcrossPresets(t *testing.T) {
 			}
 			validateConfigWithCoreIfPresent(t, cfg)
 		}
+	}
+}
+
+// TestSubscriptionOpenVPNDNSIsDoH pins the leak measured on 1.1.62.
+//
+// The OpenVPN outbound declares udp: true but its transport is TCP-only, so
+// mihomo's SupportUDP() answers true, the resolver's IP-CIDR rule matches, the
+// datagram is dropped, and the rule loop falls through to DIRECT. Measured with
+// subscription + OpenVPN + TUN, global preset:
+//
+//	CORE [UDP] mihomo --> 8.8.8.8:53 match Match using SUB-EXIT[OpenVPN Exit]
+//
+// while the exit was in Japan and ipspot reported 219.150.188.233 / .17 / .29
+// (China Telecom, Henan) as the resolvers. egressCarriesUDP used to short-cut
+// `connMode == "subscription" && openvpnMode` to true, on the assumption that a
+// subscription carrier makes the exit UDP-capable. The carrier is irrelevant:
+// the exit is the OpenVPN outbound, and it has no datagram path.
+func TestSubscriptionOpenVPNDNSIsDoH(t *testing.T) {
+	geoHome(t)
+	for _, preset := range []string{modeGlobal, modeCustom, modeBlacklist} {
+		o := options{
+			mixedPort: 7890, apiPort: 9090, mtu: 1280, tunMode: true,
+			tunDevice: "XEHN-test", proxyMode: preset, connMode: "subscription",
+			openvpnMode: true, dnsLeak: true, dns: "8.8.8.8, 1.1.1.1",
+		}
+		if egressCarriesUDP(o) {
+			t.Fatalf("%s: subscription+OpenVPN must not report UDP capability", preset)
+		}
+		var b strings.Builder
+		writeDNSAndTun(&b, o, dnsEgressGroup(o))
+		out := b.String()
+		if !strings.Contains(out, "https://8.8.8.8/dns-query#") {
+			t.Errorf("%s: default resolver is not the exit-pinned DoH:/n%s", preset, out)
+		}
+		for _, plain := range []string{"\n    - 8.8.8.8\n", "\n    - 1.1.1.1\n"} {
+			if strings.Contains(out, plain) {
+				t.Errorf("%s: plaintext resolver %q survives a TCP-only exit:/n%s",
+					preset, strings.TrimSpace(plain), out)
+			}
+		}
+	}
+}
+
+// TestWARPOpenVPNDNSIsDoH covers the same exit reached without a subscription
+// carrier. The bug was guarded behind `connMode == "subscription"`, so the WARP
+// path returned true at the bottom of the function and leaked the same way.
+func TestWARPOpenVPNDNSIsDoH(t *testing.T) {
+	o := options{
+		mixedPort: 7890, apiPort: 9090, mtu: 1280, tunMode: true,
+		tunDevice: "XEHN-test", proxyMode: modeGlobal,
+		openvpnMode: true, dnsLeak: true, dns: "8.8.8.8, 1.1.1.1",
+	}
+	if egressCarriesUDP(o) {
+		t.Fatal("WARP+OpenVPN must not report UDP capability: the OpenVPN outbound is TCP-only")
+	}
+}
+
+// TestOpenVPNDoesNotMaskPsiphon keeps the precedence honest. Both replace the
+// exit, both are TCP-only, and neither may let the other's branch decide.
+func TestOpenVPNDoesNotMaskPsiphon(t *testing.T) {
+	o := options{
+		mixedPort: 7890, apiPort: 9090, mtu: 1280, tunMode: true,
+		tunDevice: "XEHN-test", proxyMode: modeGlobal, connMode: "subscription",
+		openvpnMode: true, psiphonMode: true, dnsLeak: true,
+	}
+	if egressCarriesUDP(o) {
+		t.Fatal("psiphon+openvpn must not report UDP capability")
 	}
 }

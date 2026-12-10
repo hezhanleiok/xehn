@@ -304,6 +304,52 @@ AWG/WG 握手，单次短超时直接判失败）；且没有按实测速度排�
 
 ---
 
+### 1.1.63 — OpenVPN 出口的「支持 UDP」是假的，DNS 一直在泄漏
+
+| 文件 | SHA256 |
+|---|---|
+| `XEHN.1.1.63.zip` | `E5771741…AD28264` |
+| `xehn.exe` | `7B4B8EED…976F9D3` |
+
+**症状** 订阅 + OpenVPN + TUN，分流全局。出口 IP 是日本的 `60.96.38.196`，
+但 ipspot 报 6 个解析器里 3 个是 `219.150.188.233 / .17 / .29` —— 河南电信。
+「部分解析服务器归属地与出口国家不一致」。
+
+**根因** `egressCarriesUDP` 认为 OpenVPN 出口能承载 UDP：
+
+```go
+if o.connMode == "subscription" {
+    if o.openvpnMode {
+        return true        // ← 因为 openvpn 出站声明了 udp: true
+    }
+```
+
+但 `third_party/mihomo/openvpn` **只有 TCP 通道，没有数据报路径**。声明是假的，
+`SupportUDP()` 却据此返回 true，于是：
+
+```
+CORE [UDP] mihomo --> 8.8.8.8:53 match Match using SUB-EXIT[OpenVPN Exit]
+```
+
+规则匹配到了 OpenVPN Exit，UDP 包却发不出去。mihomo 的规则循环里
+`if metadata.NetWork == C.UDP && !adapter.SupportUDP() { continue }` 一旦命中，
+`continue` 跳到的是**下一条规则**而不是下一个候选，最终落到 `MATCH → DIRECT`
+—— 明文 UDP 53 从物理网卡出去，被 ISP 透明劫持。
+
+**这跟 1.1.51 的 Psiphon 泄漏是同一个机制**，只是那次出口是 TCP-only 的 socks5，
+这次是 TCP-only 的 OpenVPN。而且这次连 `connMode` 都不该参与判断：WARP+OpenVPN
+在函数末尾 `return true`，泄漏方式一模一样。
+
+**修复** `egressCarriesUDP` 在 `openvpnMode` 时返回 `false`，且判断放在
+subscription 分支**之前**（出口决定一切，载体无关）。DNS 因此渲染成
+`https://8.8.8.8/dns-query#SUB-EXIT`，走 TCP 穿过隧道。
+
+**测试修正** `TestUDPCapableExitKeepsPlaintextResolvers` 原来把 OpenVPN 归进
+「UDP 可用」那一组，断言它保留明文解析器 —— 那条断言本身就是这个 bug 的镜像。
+现在它只测 WARP（真的支持 UDP），OpenVPN 由新增的三个测试断言必须走 DoH。
+
+---
+
 ### 1.1.62 — 订阅模式下节点列表刷不出来
 
 | 文件 | SHA256 |

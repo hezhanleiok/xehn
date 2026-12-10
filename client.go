@@ -1156,7 +1156,19 @@ func dnsLeakProtected(o options) bool {
 // resolver the ISP provides — silently, because mihomo logs that as an ordinary
 // DIRECT flow rather than as an error.
 //
-// The OpenVPN and WARP outbounds both declare `udp: true`, so they are fine.
+// The WARP outbounds declare `udp: true` and honour it. The OpenVPN outbound
+// declares it too, but its transport is TCP-only — third_party/mihomo/openvpn
+// dials TCP and has no datagram path at all. So the declaration lies, SupportUDP
+// answers true, the resolver's IP-CIDR rule matches, the datagram goes nowhere,
+// and the rule loop falls through to DIRECT. Measured on 1.1.61, subscription
+// + OpenVPN + TUN, global preset:
+//
+//	CORE [UDP] mihomo --> 8.8.8.8:53 match Match using SUB-EXIT[OpenVPN Exit]
+//
+// with the exit in Japan, while ipspot reported the resolvers as
+// 219.150.188.233 / .17 / .29 — China Telecom, Henan. The exit was hidden and
+// every lookup still left from the ISP's address. Exactly the Psiphon failure
+// below, through a different lie.
 //
 // Order matters. Psiphon is checked first because it can be layered on a
 // subscription: `connMode == "subscription"` says the *carrier* is a user node,
@@ -1166,14 +1178,18 @@ func dnsLeakProtected(o options) bool {
 // `[UDP] mihomo --> 8.8.8.8:53 doesn't match any rule using DIRECT` on a loop
 // while the TCP flows beside it went through the exit. That is a DNS leak with
 // the exit IP hidden — the exact failure this function exists to prevent.
+//
+// OpenVPN is checked next and before the subscription branch, because the exit
+// is what decides: WARP+OpenVPN and subscription+OpenVPN leak identically, and
+// only the carrier differs.
 func egressCarriesUDP(o options) bool {
 	if o.psiphonMode {
 		return false
 	}
+	if o.openvpnMode {
+		return false
+	}
 	if o.connMode == "subscription" {
-		if o.openvpnMode {
-			return true
-		}
 		if p, ok := activeSubscriptionProxy(o); ok {
 			return proxyCarriesUDP(p)
 		}
