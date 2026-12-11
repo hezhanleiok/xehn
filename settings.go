@@ -68,11 +68,36 @@ const (
 // restart, a crash, or a reconnect. Everything a settings page can change lives
 // here, so the file is also the single place to look when asking "what is this
 // install configured to do".
+// UI type scales. The mock's sizes are the medium rung; the other two multiply
+// the whole ramp so one row in 设置 resizes every label at once.
+const (
+	fontSmall  = "small"
+	fontMedium = "medium"
+	fontLarge  = "large"
+)
+
+// fontScaleFactor is the multiplier applied to the mock's pixel sizes.
+func fontScaleFactor(name string) float64 {
+	switch name {
+	case fontSmall:
+		return 0.88
+	case fontLarge:
+		return 1.12
+	default:
+		return 1.0
+	}
+}
+
 type clientSettings struct {
 	// Appearance. Applied live — switching theme or language repaints the
 	// window, it does not restart it.
 	Theme string `json:"theme"`
 	Lang  string `json:"lang"`
+	// FontScale is the UI type scale: "small", "medium" (default) or "large".
+	// The mock's sizes are the medium rung; the other two multiply the whole
+	// ramp, so a user who finds the text large can shrink every label at once
+	// instead of asking for a rebuild.
+	FontScale string `json:"font_scale"`
 
 	// Session choices, remembered so a restart starts where you left off.
 	Proto      string `json:"proto"`
@@ -368,6 +393,11 @@ func (s *clientSettings) normalize() {
 	case langZH, langEN:
 	default:
 		s.Lang = langZH
+	}
+	switch s.FontScale {
+	case fontSmall, fontMedium, fontLarge:
+	default:
+		s.FontScale = fontMedium
 	}
 	if s.Proto == "" {
 		s.Proto = protoAWG

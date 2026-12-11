@@ -1210,6 +1210,9 @@ func (u *natUI) paintDropdownPopups(c *walk.Canvas) {
 	case "lang":
 		ax, ay, aw, ah := u.settingsFieldAnchor()
 		u.paintLangPopup(c, ax, ay, aw, ah)
+	case "fontscale":
+		ax, ay, aw, ah := u.settingsFieldAnchor()
+		u.paintFontScalePopup(c, ax, ay, aw, ah)
 	case "theme":
 		ax, ay, aw, ah := u.settingsFieldAnchor()
 		u.paintThemePopup(c, ax, ay, aw, ah)

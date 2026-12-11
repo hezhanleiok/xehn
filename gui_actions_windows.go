@@ -49,6 +49,25 @@ func (u *natUI) actionPages(id string) {
 		u.mutateSettings(func(s *clientSettings) { s.Lang = v })
 		u.applyLang()
 
+	case strings.HasPrefix(id, "fontscale:"):
+		// The 界面字号 rung. Rebuild the ramp in place: every painter reads its
+		// face through u.f, so one rebuild resizes the whole UI on this frame.
+		v := strings.TrimPrefix(id, "fontscale:")
+		m.dropOpen = ""
+		switch v {
+		case fontSmall, fontMedium, fontLarge:
+		default:
+			return
+		}
+		if v == m.set.FontScale {
+			u.invalidate()
+			return
+		}
+		u.mutateSettings(func(s *clientSettings) { s.FontScale = v })
+		u.fontK = 0
+		u.scaleFonts(1)
+		u.invalidate()
+
 	case strings.HasPrefix(id, "pickpreset:"):
 		v := strings.TrimPrefix(id, "pickpreset:")
 		m.dropOpen = ""

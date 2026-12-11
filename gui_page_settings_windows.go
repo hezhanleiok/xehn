@@ -97,6 +97,8 @@ func (u *natUI) settingsGroups() []setGroup {
 			value: themeLabel(s.Theme), boxW: setFieldMid, enabled: true},
 		{kind: setRowSelect, id: "drop:lang", label: tr("界面语言"),
 			value: langLabel(s.Lang), boxW: setFieldMid, enabled: true},
+		{kind: setRowSelect, id: "drop:fontscale", label: tr("界面字号"),
+			value: fontScaleLabel(s.FontScale), boxW: setFieldSlim, enabled: true},
 	}
 
 	// 网络
@@ -649,6 +651,8 @@ func dropdownOf(id string) (string, bool) {
 		return "theme", true
 	case "drop:lang":
 		return "lang", true
+	case "drop:fontscale":
+		return "fontscale", true
 	case "drop:family":
 		return "family", true
 	case "drop:preset":
@@ -686,11 +690,62 @@ func themeLabel(t string) string {
 // langLabel is the language's own name, in that language: "简体中文" reads
 // correctly to a Chinese speaker and "English" to an English one, which is the
 // one label a translated UI should never translate.
+// fontScaleLabel is the 界面字号 row's value, in the user's language.
+func fontScaleLabel(v string) string {
+	switch v {
+	case fontSmall:
+		return tr("小")
+	case fontLarge:
+		return tr("大")
+	default:
+		return tr("中")
+	}
+}
+
 func langLabel(l string) string {
 	if l == langEN {
 		return "English"
 	}
 	return "简体中文"
+}
+
+// paintFontScalePopup is the 界面字号 dropdown: three rungs, each previewed in
+// its own size so the choice is visible before it is applied.
+func (u *natUI) paintFontScalePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
+	const (
+		rowH = 40.0
+		pad  = 6.0
+	)
+	items := []struct{ code, label string }{
+		{fontSmall, tr("小")},
+		{fontMedium, tr("中")},
+		{fontLarge, tr("大")},
+	}
+	ph := pad*2 + float64(len(items))*rowH
+	py := popupBelow(ay, ah, ph)
+	box := u.r(ax, py, aw, ph)
+	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
+	u.fillRound(c, th.card, box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
+
+	cur := u.m.set.FontScale
+	for i, it := range items {
+		ry := py + pad + float64(i)*rowH
+		id := "fontscale:" + it.code
+		r := u.r(ax+6, ry, aw-12, rowH)
+		if u.m.hover == id {
+			u.fillRound(c, th.cardHover, r, ctrlRadius)
+		}
+		col := th.text
+		if cur == it.code {
+			col = th.accent
+		}
+		u.txt(c, ax+14, ry+(rowH-20)/2, aw-40, 20, it.label, u.f.f10, col)
+		if cur == it.code {
+			u.textC(c, "✓", u.f.f10, th.accent, u.r(ax+aw-32, ry, 24, rowH))
+		}
+		u.addSpot(id, r, true)
+	}
 }
 
 // paintRankPopup is the endpoint-selection dropdown (按延迟 / 按速度).

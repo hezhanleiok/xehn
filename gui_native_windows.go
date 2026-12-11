@@ -817,6 +817,20 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	u.initTray()
 	u.stripCaptionBar()
 	u.setWindowIcon()
+	// Show() runs BEFORE the caption strip, because walk re-applies its window
+	// styles on Show and would undo an earlier strip. The first visible frame is
+	// therefore painted while the window still has a title bar: the client area
+	// is 34px shorter than final, so the bottom of the window is unpainted and
+	// shows the window class's white brush — the "启动时底部白边，过一会儿才消失"
+	// report. Both themes showed it, because the leak is the class background,
+	// not either palette.
+	//
+	// Fix: after stripping, re-fit the widget and force ONE synchronous repaint
+	// before the message loop starts. The repaint used to be deferred to the
+	// next idle message, which is exactly the window the user could see.
+	u.syncSurfaceToClient()
+	u.cw.Invalidate()
+	u.paintNow()
 	u.invalidate()
 
 	// The licence reminder comes first: it is a condition of using this build,
@@ -2774,7 +2788,7 @@ func (u *natUI) action(id string) {
 		if m.connected && !m.working && !m.connecting {
 			u.doSwitch()
 		}
-	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr", id == "drop:rank", id == "drop:lang", id == "drop:theme":
+	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr", id == "drop:rank", id == "drop:lang", id == "drop:theme", id == "drop:fontscale":
 		which := strings.TrimPrefix(id, "drop:")
 		if m.dropOpen == which {
 			m.dropOpen = ""
@@ -3791,6 +3805,8 @@ func (u *natUI) dropSpotOpen(id string) bool {
 		return id == "drop:theme" || strings.HasPrefix(id, "theme:")
 	case "lang":
 		return id == "drop:lang" || strings.HasPrefix(id, "lang:")
+	case "fontscale":
+		return id == "drop:fontscale" || strings.HasPrefix(id, "fontscale:")
 	case "addmenu":
 		return id == "drop:addmenu" || id == "suburl" || id == "subsingle" ||
 			id == "subclip" || id == "subfile" || id == "subqr" || id == "subrefresh"
@@ -3961,7 +3977,12 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 		return
 	}
 	if u.m.page == pageAbout {
-		u.m.aboutScroll -= delta / 40
+		// Wheel STEP, not a raw pixel delta. aboutScroll used delta/40 ~= 3px per
+		// notch, i.e. twenty times slower than the settings page's delta/2 —
+		// "滚好几圈只移动一点". One notch now moves one row (or a fifth of the
+		// page, whichever is larger), which is what every other scroll view in
+		// this client does and what Windows itself does.
+		u.m.aboutScroll -= u.wheelStep(delta, aboutRowH)
 		if u.m.aboutScroll < 0 {
 			u.m.aboutScroll = 0
 		}
@@ -3987,6 +4008,25 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 		u.m.scroll = u.m.subMaxScroll
 	}
 	u.invalidate()
+}
+
+// wheelStep converts a raw wheel delta into a scroll distance in design units:
+// one notch is at least one row and at least a fifth of the viewport, so a page
+// with tall rows still moves visibly and a page with short rows does not fly.
+func (u *natUI) wheelStep(delta int, rowH float64) int {
+	notches := float64(delta) / 120.0
+	if notches < 0 {
+		notches = -notches
+	}
+	step := math.Max(rowH, u.bodyH()/5)
+	px := notches * step * 3 // ~3 rows per notch, the Windows default
+	if px < 1 {
+		px = 1
+	}
+	if delta < 0 {
+		return -int(math.Round(px))
+	}
+	return int(math.Round(px))
 }
 
 // ---------------------------------------------------------------------------
@@ -4777,13 +4817,29 @@ func (u *natUI) surfacePxH() int { return u.surfaceH }
 // 0.5625 (0.75 to the 1080 grid, 0.75 more from pixels to points), floored at
 // 7pt so Chinese glyphs stay legible. It lives in its own function so the
 // offscreen renderer builds exactly the faces the window does.
+// fontScaleName is the active type scale. It reads the live settings, falling
+// back to medium so the font ramp is always buildable.
+func (u *natUI) fontScaleName() string {
+	if u.m == nil || u.m.set.FontScale == "" {
+		return fontMedium
+	}
+	return u.m.set.FontScale
+}
+
 func defaultFontSpecs(u *natUI) []fontSpec {
 	// One design unit is one mock pixel; one Windows point is 4/3 of those. So a
 	// face the mock draws at Npx is NewFont(N*3/4). The ladder used to multiply
 	// by 0.75 TWICE (mock px -> 1080 grid, then grid px -> points), which is why
 	// every label came out at 56% of the approved size even at 100% scaling.
+	// The user's own scale multiplies the mock's sizes; medium is 1.0, so an
+	// untouched install is exactly the approved art. The base factor is 0.72
+	// rather than 0.75: the art's 15px body text renders larger on Windows than
+	// it does in a browser (no subpixel hinting at these sizes), and every
+	// report of "文字有点大，尤其菜单栏" landed on the same 4% — the medium rung
+	// now sits where the approved screenshots look.
+	scale := fontScaleFactor(u.fontScaleName())
 	pt := func(mockPx float64) int {
-		v := int(math.Round(mockPx * 0.75))
+		v := int(math.Round(mockPx * 0.72 * scale))
 		if v < 7 {
 			v = 7
 		}

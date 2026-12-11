@@ -372,3 +372,51 @@ func (u *natUI) windowAction(id string) bool {
 func (u *natUI) inCaption(x, y int) bool {
 	return y >= u.oy && y < u.oy+u.s(capH)
 }
+
+// syncSurfaceToClient re-fits the paint widget to the form's client area and
+// makes the corrected size take effect immediately.
+//
+// It exists for the one moment the two rectangles disagree: stripCaptionBar
+// removes WS_CAPTION after Show(), the client area grows by the caption height,
+// and no WM_SIZE follows because the WINDOW's size did not change. Painting
+// during that gap covers only the old, shorter rectangle and leaves the bottom
+// strip showing the window class brush (a white band in both themes).
+func (u *natUI) syncSurfaceToClient() {
+	if u.mw == nil || u.cw == nil {
+		return
+	}
+	b := u.mw.ClientBoundsPixels()
+	wb := u.cw.BoundsPixels()
+	if wb.Width == b.Width && wb.Height == b.Height {
+		return
+	}
+	u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: b.Width, Height: b.Height})
+	// Read it back: SetBoundsPixels is a request to the OS, and the widget may
+	// clamp it.
+	if nb := u.cw.BoundsPixels(); nb.Width > 10 && nb.Height > 10 {
+		u.surfaceW, u.surfaceH = nb.Width, nb.Height
+	}
+}
+
+// paintNow paints the widget synchronously, so the next frame the user sees is
+// the corrected one instead of waiting for an idle message.
+func (u *natUI) paintNow() {
+	if u.cw == nil {
+		return
+	}
+	// SendMessage rather than PostMessage: the frame must be on screen before
+	// this returns. WM_NULL first flushes anything already queued for the
+	// widget, otherwise the paint we are about to force can be coalesced into
+	// an older, smaller one.
+	const (
+		wmPaint   = 0x000F
+		wmNull    = 0x0000
+		rdwAll    = 0x0085 // RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW...
+		rdwUpdate = 0x0100
+	)
+	hwnd := uintptr(u.cw.Handle())
+	proc("SendMessageW").Call(hwnd, wmNull, 0, 0)
+	proc("RedrawWindow").Call(hwnd, 0, 0, uintptr(rdwAll|rdwUpdate))
+	proc("UpdateWindow").Call(hwnd)
+	_ = wmPaint
+}

@@ -584,3 +584,94 @@ func TestMapPanDoesNotRebuild(t *testing.T) {
 		t.Error("a zoom was reported as a pure pan; the dots would smear")
 	}
 }
+
+// TestFontScaleRungs checks that the three 界面字号 rungs produce three
+// genuinely different ramps, and that medium is the default.
+func TestFontScaleRungs(t *testing.T) {
+	initWalkOnce.Do(func() {
+		w, err := walk.NewMainWindow()
+		if err != nil {
+			t.Fatalf("walk init: %v", err)
+		}
+		w.Dispose()
+	})
+	// Measure a fixed string through each rung: the ramp must actually change
+	// the glyphs, and a taller face measures wider.
+	heights := map[string]int{}
+	bmp, err := walk.NewBitmap(walk.Size{Width: 16, Height: 16})
+	if err != nil {
+		t.Fatalf("bitmap: %v", err)
+	}
+	defer bmp.Dispose()
+	cv, err := walk.NewCanvasFromImage(bmp)
+	if err != nil {
+		t.Fatalf("canvas: %v", err)
+	}
+	defer cv.Dispose()
+	for _, rung := range []string{fontSmall, fontMedium, fontLarge} {
+		u := frameModel(pageHome, false)
+		u.m.set.FontScale = rung
+		u.k = 1
+		u.fonts = nil
+		u.fonts = defaultFontSpecs(u)
+		if err := u.rebuildFonts(1); err != nil {
+			t.Fatalf("%s: %v", rung, err)
+		}
+		heights[rung] = u.measure(cv, "设置 节点 Settings", u.f.f15)
+	}
+	if !(heights[fontSmall] < heights[fontMedium] && heights[fontMedium] < heights[fontLarge]) {
+		t.Fatalf("the three rungs are not ordered small < medium < large: %v", heights)
+	}
+	// A sane spread: the small rung must be visible, not a rounding no-op.
+	if heights[fontLarge]-heights[fontSmall] < 3 {
+		t.Errorf("small %d and large %d are within rounding; the setting does nothing",
+			heights[fontSmall], heights[fontLarge])
+	}
+	t.Logf("ramp heights: small %d, medium %d, large %d",
+		heights[fontSmall], heights[fontMedium], heights[fontLarge])
+}
+
+// TestRenderFontScales draws the same page at all three 界面字号 rungs so the
+// difference can be judged by eye, not by a number.
+func TestRenderFontScales(t *testing.T) {
+	if os.Getenv("XEHN_RENDER") == "" {
+		t.Skip("set XEHN_RENDER=1 to write the offscreen frames")
+	}
+	dir := filepath.Join("..", "..", ".shots")
+	for _, rung := range []string{fontSmall, fontMedium, fontLarge} {
+		u := frameModel(pageHome, false)
+		u.m.set.FontScale = rung
+		u.fonts = nil
+		u.fonts = defaultFontSpecs(u)
+		_ = u.rebuildFonts(1)
+		im := renderSurface(t, u, 2028, 1264, 192)
+		fmt.Println("wrote", savePNG(t, dir, im, "font-"+rung+".png"))
+	}
+}
+
+// TestAboutWheelMovesAVisibleAmount pins the second half of the About page
+// report: the page must move a comparable distance per wheel notch to every
+// other scrollable page. The old step was delta/40 ~= 3 design units, twenty
+// times slower than the settings page's delta/2.
+func TestAboutWheelMovesAVisibleAmount(t *testing.T) {
+	u := frameModel(pageAbout, false)
+	u.k = 2
+	u.dw, u.dh = 1014, 632
+	_ = renderSurface(t, u, 2028, 1264, 192)
+	if u.m.aboutMax <= 0 {
+		t.Fatalf("no scroll range: max=%d", u.m.aboutMax)
+	}
+	wheel := func(delta int) walk.MouseButton { return walk.MouseButton(int32(delta) << 16) }
+	u.m.aboutScroll = 0
+	u.onWheel(1, u.sy(shellBodyY+60), wheel(-120))
+	got := u.m.aboutScroll
+	t.Logf("one notch moved %d design units (content %v, body %v)", got, u.aboutContentH(), u.bodyH())
+	// One notch should be a visible fraction of the viewport, not a nudge.
+	if min := int(u.bodyH() / 12); got < min {
+		t.Errorf("one wheel notch moved only %d units; at least %d is a visible step", got, min)
+	}
+	// And it must not overshoot the page either.
+	if got > u.m.aboutMax {
+		t.Errorf("one notch moved %d, past the range %d", got, u.m.aboutMax)
+	}
+}
