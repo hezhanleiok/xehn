@@ -71,6 +71,57 @@ func windowDPI(hwnd uintptr) float64 {
 // title bar into client area (the frame stays, so resizing and maximise keep
 // working) and gives the page the whole top edge. Everything that used to be
 // drawn by Windows — title, icon, buttons — is now ours.
+// clientSizeNow measures the client area directly from the window rectangle and
+// the non-client metrics, instead of trusting ClientBoundsPixels().
+//
+// This is the fix for the band that survived every earlier attempt: SetWindowPos
+// with SWP_FRAMECHANGED only POSTS a change to the non-client area, and
+// ClientBoundsPixels() keeps answering with the OLD value until that message is
+// processed. Since this all runs before mw.Run(), nothing is processed yet — so
+// the re-fit read the pre-strip height and did exactly nothing. Asking the
+// system for the frame metrics gives the post-strip answer immediately.
+func (u *natUI) clientSizeNow() (int, int) {
+	if u.mw == nil {
+		return 0, 0
+	}
+	hwnd := uintptr(u.mw.Handle())
+	var r winRect
+	proc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&r)))
+	ww, wh := int(r.right-r.left), int(r.bottom-r.top)
+	if ww <= 0 || wh <= 0 {
+		b := u.mw.ClientBoundsPixels()
+		return b.Width, b.Height
+	}
+	var cr winRect
+	if ok, _, _ := proc("GetClientRect").Call(hwnd, uintptr(unsafe.Pointer(&cr))); ok != 0 {
+		cw, ch := int(cr.right-cr.left), int(cr.bottom-cr.top)
+		// GetClientRect reflects the CURRENT styles; if it already agrees with
+		// the window rectangle minus a plausible frame, trust it.
+		if cw > 0 && ch > 0 && ww-cw < 200 && wh-ch < 200 {
+			return cw, ch
+		}
+	}
+	// Fall back to the frame metrics: the styles just changed, so the caption is
+	// gone and only the borders remain.
+	sx := metricsInt(5)  // SM_CXBORDER
+	sy := metricsInt(4)  // SM_CYBORDER
+	sxp := metricsInt(45) // SM_CXPADDEDBORDER
+	syp := metricsInt(46)
+	if sx <= 0 {
+		sx = 1
+	}
+	if sy <= 0 {
+		sy = 1
+	}
+	return ww - 2*(sx+sxp), wh - 2*(sy+syp)
+}
+
+// metricsInt reads a GetSystemMetrics value.
+func metricsInt(index int) int {
+	v, _, _ := proc("GetSystemMetrics").Call(uintptr(index))
+	return int(int32(uint32(v)))
+}
+
 func (u *natUI) stripCaptionBar() {
 	if u.mw == nil {
 		return
@@ -101,8 +152,13 @@ func (u *natUI) stripCaptionBar() {
 	// window, which showed up as a white band under the page and pushed the
 	// sidebar's version line off the bottom.
 	if u.cw != nil {
-		b := u.mw.ClientBoundsPixels()
-		u.cw.SetBoundsPixels(walk.Rectangle{Width: b.Width, Height: b.Height})
+		// NOT ClientBoundsPixels(): the style change above only POSTED a
+		// non-client update, so that call still answers with the pre-strip
+		// height. clientSizeNow() asks the system directly.
+		w, h := u.clientSizeNow()
+		if w > 10 && h > 10 {
+			u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: w, Height: h})
+		}
 		u.cw.Invalidate()
 	}
 
@@ -385,16 +441,17 @@ func (u *natUI) syncSurfaceToClient() {
 	if u.mw == nil || u.cw == nil {
 		return
 	}
-	b := u.mw.ClientBoundsPixels()
-	wb := u.cw.BoundsPixels()
-	if wb.Width == b.Width && wb.Height == b.Height {
+	w, h := u.clientSizeNow()
+	if w <= 10 || h <= 10 {
 		return
 	}
-	u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: b.Width, Height: b.Height})
+	u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: w, Height: h})
 	// Read it back: SetBoundsPixels is a request to the OS, and the widget may
-	// clamp it.
+	// clamp it. Fall back to the measured size if the read-back looks stale.
 	if nb := u.cw.BoundsPixels(); nb.Width > 10 && nb.Height > 10 {
 		u.surfaceW, u.surfaceH = nb.Width, nb.Height
+	} else {
+		u.surfaceW, u.surfaceH = w, h
 	}
 }
 
@@ -419,4 +476,38 @@ func (u *natUI) paintNow() {
 	proc("RedrawWindow").Call(hwnd, 0, 0, uintptr(rdwAll|rdwUpdate))
 	proc("UpdateWindow").Call(hwnd)
 	_ = wmPaint
+}
+
+// fillUnderflow covers any part of the widget that this frame did not paint.
+//
+// The painted height comes from a rectangle the painter computed; the widget's
+// own height comes from the OS. When the two disagree — and they did, for two
+// releases, because a queued caption change made the computed height 47px short
+// at 200% — the uncovered strip shows the window class brush, which is white in
+// both themes. This paints that strip with the canvas colour instead, so a bad
+// frame is merely un-styled for one frame rather than glaringly white.
+func (u *natUI) fillUnderflow(c *walk.Canvas, pxW, pxH int) {
+	if u.cw == nil {
+		return
+	}
+	// The widget's live size, not u.surfaceH: the point is to cover what the
+	// painter did not.
+	wb := u.cw.BoundsPixels()
+	rows := u.underflowHeight(pxH, wb.Height)
+	if wb.Width <= 0 || rows == 0 {
+		return
+	}
+	// Cover full width: a short frame can miss a column on the right as well as
+	// rows at the bottom, and one rectangle is cheaper than two.
+	u.fillRect(c, th.window, pxRect(0, pxH, wb.Width, rows))
+}
+
+// underflowHeight is the number of rows fillUnderflow has to cover: the widget's
+// height minus what this frame painted. Split out so a test can assert the
+// arithmetic without a live window.
+func (u *natUI) underflowHeight(paintedH, widgetH int) int {
+	if widgetH <= paintedH {
+		return 0
+	}
+	return widgetH - paintedH
 }

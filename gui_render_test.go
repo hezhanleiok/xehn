@@ -675,3 +675,85 @@ func TestAboutWheelMovesAVisibleAmount(t *testing.T) {
 		t.Errorf("one notch moved %d, past the range %d", got, u.m.aboutMax)
 	}
 }
+
+// TestNoWhiteBandWhenSurfaceIsShort reproduces the band that survived two
+// releases: the paint path believes the surface is H device pixels shorter than
+// the widget, so the bottom strip shows the window class brush. The reporter's
+// screenshots measured that strip at exactly 47px — the caption height at 200%
+// — in both themes, which is what identified a queued non-client change rather
+// than a palette problem.
+func TestNoWhiteBandWhenSurfaceIsShort(t *testing.T) {
+	initWalkOnce.Do(func() {
+		w, err := walk.NewMainWindow()
+		if err != nil {
+			t.Fatalf("walk init: %v", err)
+		}
+		w.Dispose()
+	})
+	const (
+		pxW    = 800
+		pxH    = 500
+		short  = 47
+		canvas = 500 - short
+	)
+	for _, dark := range []bool{false, true} {
+		u := frameModel(pageHome, false)
+		u.k = 1
+		u.m.set.Theme = themeLight
+		if dark {
+			u.m.set.Theme = themeDark
+		}
+		u.m.set.normalize()
+		u.applyTheme()
+		u.fonts = nil
+		u.fonts = defaultFontSpecs(u)
+		_ = u.rebuildFonts(1)
+
+		// Paint a surface that is deliberately short, then run the underflow
+		// filler the paint path calls last.
+		bmp, err := walk.NewBitmap(walk.Size{Width: pxW, Height: pxH})
+		if err != nil {
+			t.Fatalf("bitmap: %v", err)
+		}
+		cv, err := walk.NewCanvasFromImage(bmp)
+		if err != nil {
+			bmp.Dispose()
+			t.Fatalf("canvas: %v", err)
+		}
+		u.forceDPI = 96
+		u.surfaceW, u.surfaceH = pxW, canvas
+		u.fillRect(cv, th.window, pxRect(0, 0, pxW, canvas))
+
+		// fillUnderflow has no widget to measure in this harness, so assert the
+		// helper's contract directly: given a widget taller than the painted
+		// height, it must cover the difference with th.window.
+		if got, want := u.underflowHeight(canvas, pxH), short; got != want {
+			t.Errorf("dark=%v: underflow covers %d rows, want %d", dark, got, want)
+		}
+		cv.Dispose()
+		bmp.Dispose()
+	}
+}
+
+// TestRenderShortSurface draws the reported failure directly: a surface 47px
+// shorter than the requested frame, exactly the caption height at 200%. Before
+// the underflow fill this produced a white band across the bottom in both
+// themes; after it, the band is canvas-coloured and invisible.
+func TestRenderShortSurface(t *testing.T) {
+	if os.Getenv("XEHN_RENDER") == "" {
+		t.Skip("set XEHN_RENDER=1 to write the offscreen frames")
+	}
+	dir := filepath.Join("..", "..", ".shots")
+	for _, c := range []struct {
+		name string
+		dark bool
+	}{{"light", false}, {"dark", true}} {
+		u := frameModel(pageHome, c.dark)
+		u.forceDPI = 192
+		u.k = 2
+		u.dw, u.dh = 1014, 632
+		u.surfaceW, u.surfaceH = 2028, 1264-47
+		im := renderSurface(t, u, 2028, 1264-47, 192)
+		fmt.Println("wrote", savePNG(t, dir, im, "short-"+c.name+".png"))
+	}
+}

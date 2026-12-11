@@ -4094,15 +4094,20 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	// which is why "侧栏底部没有版本号" and the white band always appeared
 	// together.
 	if u.cw != nil {
-		// One-shot self-heal: if the widget is smaller than the client area, the
-		// resize notification was missed (it happens when the caption strip runs
-		// after Show). Re-fit it here rather than painting a short surface — the
-		// SetBoundsPixels triggers WM_WINDOWPOSCHANGED, so this costs one frame
-		// and never repeats.
+		// Take the widget's own rectangle as the surface, and only ever GROW it
+		// to the form's client area — never shrink. Two independent reports of a
+		// bottom band survived because this compared against
+		// ClientBoundsPixels(), which answers with the pre-strip height while
+		// the caption change is still queued; the comparison then looked equal
+		// and no re-fit happened at all.
 		wb := u.cw.BoundsPixels()
-		if wb.Width != b.Width || wb.Height != b.Height {
-			u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: b.Width, Height: b.Height})
-			wb = u.cw.BoundsPixels()
+		if w, h := u.clientSizeNow(); w > wb.Width || h > wb.Height {
+			u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: w, Height: h})
+			if nb := u.cw.BoundsPixels(); nb.Width >= wb.Width && nb.Height >= wb.Height {
+				wb = nb
+			} else {
+				wb = walk.Rectangle{X: 0, Y: 0, Width: w, Height: h}
+			}
 		}
 		if wb.Width > 10 && wb.Height > 10 {
 			b = wb
@@ -4175,6 +4180,14 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	// The modal, if any, is the last thing drawn: one extra pass over the
 	// page, and it is the only way a prompt can share this window's palette.
 	u.paintOverlay(c)
+	// Last-resort band killer. Everything above paints to a rectangle it believes
+	// is the surface; if that belief is ever short — a caption strip that has not
+	// been processed yet, a DPI change mid-frame, a widget clamped by the OS — the
+	// remainder shows whatever the window class brush is (white). Filling the
+	// rest of the REAL widget with the canvas colour makes that physically
+	// impossible, at the cost of one rectangle fill that is a no-op in the normal
+	// case (zero height).
+	u.fillUnderflow(c, pxW, pxH)
 	if diagFile != "" {
 		u.beginSpanFrame()
 		// 总 − 页面 is the wallpaper, so the pair covers the whole frame without
