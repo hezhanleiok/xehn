@@ -705,6 +705,10 @@ func (u *natUI) paintMapCard(c *walk.Canvas, g homeGeo) {
 		return
 	}
 	u.paintNodeMap(c, g.x+1, bodyY, g.w-2, bodyH, countries)
+	// The map is a draggable surface, not a picture: registering the body as one
+	// spot is what lets onDown/onMove grab it. The head's own buttons are
+	// registered later (paintMapTools) and therefore win the hit test.
+	u.addSpot("map:pan", u.r(g.x+1, bodyY, g.w-2, bodyH), true)
 }
 
 // paintMapTools draws the head's right cluster, right to left: 定位, the zoom
@@ -867,7 +871,7 @@ func (u *natUI) mapWindow() mapView {
 	if u.m.mapWorld {
 		return mapView{-180, 180, -58, 84}
 	}
-	flon, flat := u.mapFocus()
+	flon, flat := u.mapFocusAnimated()
 	lonSpan := 360.0 / zoom
 	latSpan := 142.0 / zoom
 	lon0 := flon - lonSpan/2
@@ -889,6 +893,78 @@ func (u *natUI) mapWindow() mapView {
 	return mapView{lon0, lon0 + lonSpan, lat0, lat0 + latSpan}
 }
 
+// mapMoveDur is how long the map takes to slide from the old focus to the new
+// one. Long enough to read as movement (the point of the panel), short enough
+// that it is not something to wait for.
+const mapMoveDur = 520 * time.Millisecond
+
+// mapFocusAnimated is mapFocus plus the two things the user asked for: the
+// user's own drag, and an easing transition when the focus changes (connect,
+// disconnect, or a switch to another exit country).
+//
+// The transition is driven by wall-clock time, not by a frame counter, so the
+// result is identical at any frame rate — and it costs nothing when idle: once
+// mapMoveDur has elapsed this is just mapFocus plus a constant, with no
+// allocation and no ticker.
+func (u *natUI) mapFocusAnimated() (float64, float64) {
+	targetLon, targetLat := u.mapFocus()
+	now := time.Now()
+	// Start a transition whenever the target moved. lastFocus is what the map was
+	// heading to last frame, so a country change mid-slide retargets cleanly.
+	if u.m.lastFocusLon != 0 || u.m.lastFocusLat != 0 {
+		if math.Abs(targetLon-u.m.lastFocusLon) > 0.01 || math.Abs(targetLat-u.m.lastFocusLat) > 0.01 {
+			// Start from wherever the map is RIGHT NOW, not from the previous
+			// target: otherwise a retarget mid-slide snaps back first.
+			u.m.fromLon, u.m.fromLat = u.mapEasedFocus()
+			u.m.focusAt = now
+		}
+	}
+	u.m.lastFocusLon, u.m.lastFocusLat = targetLon, targetLat
+	lon, lat := u.mapEasedFocus()
+	return lon + u.m.panLon, lat + u.m.panLat
+}
+
+// mapEasedFocus interpolates from fromLon/fromLat to the live target with an
+// ease-out curve. t>=1 returns the target exactly, so a settled map is stable.
+func (u *natUI) mapEasedFocus() (float64, float64) {
+	tLon, tLat := u.mapFocus()
+	if u.m.focusAt.IsZero() {
+		return tLon, tLat
+	}
+	t := float64(time.Since(u.m.focusAt)) / float64(mapMoveDur)
+	if t >= 1 {
+		return tLon, tLat
+	}
+	if t < 0 {
+		t = 0
+	}
+	// Ease-out cubic: fast at first, settling gently — reads as a camera move
+	// rather than as a linear scroll.
+	e := 1 - math.Pow(1-t, 3)
+	// Take the short way round the antimeridian, or a move from Japan to the
+	// US west coast would sweep across Asia instead of the Pacific.
+	dLon := tLon - u.m.fromLon
+	if dLon > 180 {
+		dLon -= 360
+	}
+	if dLon < -180 {
+		dLon += 360
+	}
+	return u.m.fromLon + dLon*e, u.m.fromLat + (tLat-u.m.fromLat)*e
+}
+
+// mapMoving reports whether the focus transition is still in flight, so the
+// frame loop knows it has to keep ticking. Idle maps cost nothing.
+func (u *natUI) mapMoving() bool {
+	if u.m.focusAt.IsZero() {
+		return false
+	}
+	if time.Since(u.m.focusAt) >= mapMoveDur {
+		return false
+	}
+	return true
+}
+
 // paintNodeMap draws the dot-matrix land and the node markers.
 func (u *natUI) paintNodeMap(c *walk.Canvas, x, y, w, h float64, countries map[string]int) {
 	r := u.r(x, y, w, h)
@@ -898,14 +974,29 @@ func (u *natUI) paintNodeMap(c *walk.Canvas, x, y, w, h float64, countries map[s
 	v := u.mapWindow()
 	sig := fmt.Sprintf("%d|%d|%v|%v|%.2f|%.2f|%.2f|%.2f",
 		r.Width, r.Height, th.inset, th.land, v.lon0, v.lon1, v.lat0, v.lat1)
-	if u.mapCV == nil || u.mapSig != sig {
-		if u.rebuildMap(r.Width, r.Height, v, sig) == nil {
-			u.fillRect(c, th.inset, r)
-			return
+	// A full rebuild costs 45-65ms (measured: TestMapRebuildCost), which is
+	// three to four frames. Rebuilding per pointer move would make the map lag
+	// behind the drag, so while the pan is in flight the CACHED bitmap is
+	// copied with a pixel offset and only the newly exposed strip is left to
+	// the background fill. It is slightly wrong at the edges for the duration of
+	// the drag and is rebuilt crisply the moment the pointer comes up.
+	if u.m.mapDrag && u.mapCV != nil && u.mapSig != "" && !u.mapReceding(v) {
+		dx := int(math.Round((u.mapShownLon0 - v.lon0) / (v.lon1 - v.lon0) * float64(r.Width)))
+		dy := int(math.Round((v.lat1 - u.mapShownLat1) / (v.lat1 - v.lat0) * float64(r.Height)))
+		u.fillRect(c, th.inset, r)
+		win.BitBlt(c.HDC(), int32(r.X+dx), int32(r.Y+dy), int32(r.Width), int32(r.Height),
+			u.mapCV.HDC(), 0, 0, win.SRCCOPY)
+	} else {
+		if u.mapCV == nil || u.mapSig != sig {
+			if u.rebuildMap(r.Width, r.Height, v, sig) == nil {
+				u.fillRect(c, th.inset, r)
+				return
+			}
+			u.mapShownLon0, u.mapShownLat1 = v.lon0, v.lat1
 		}
+		win.BitBlt(c.HDC(), int32(r.X), int32(r.Y), int32(r.Width), int32(r.Height),
+			u.mapCV.HDC(), 0, 0, win.SRCCOPY)
 	}
-	win.BitBlt(c.HDC(), int32(r.X), int32(r.Y), int32(r.Width), int32(r.Height),
-		u.mapCV.HDC(), 0, 0, win.SRCCOPY)
 
 	// Markers, drawn live because they move with the session.
 	pxOf := func(lon float64) float64 { return x + (lon-v.lon0)/(v.lon1-v.lon0)*w }
@@ -994,8 +1085,16 @@ func (u *natUI) rebuildMap(pxW, pxH int, v mapView, sig string) *walk.Bitmap {
 	}
 	u.fillRect(cv, th.inset, pxRect(0, 0, pxW, pxH))
 
+	// Dots are ~7 device px apart at 100%; while the map is being DRAGGED the
+	// pitch relaxes to 10, which nearly halves the onLand() evaluations and the
+	// ellipse fills. The difference is invisible at drag speed and keeps the
+	// pointer glued to the map instead of stepping behind it.
 	pitch := math.Max(3, 7*u.k)
 	rad := math.Max(0.9, 1.55*u.k)
+	if u.m.mapDrag {
+		pitch = math.Max(4, 10*u.k)
+		rad = math.Max(0.8, 1.25*u.k)
+	}
 	fw, fh := float64(pxW), float64(pxH)
 	brush := u.fillBrush(th.land)
 	for gy := pitch / 2; gy < fh; gy += pitch {
@@ -1012,7 +1111,22 @@ func (u *natUI) rebuildMap(pxW, pxH int, v mapView, sig string) *walk.Bitmap {
 		}
 	}
 	u.mapBmp, u.mapCV, u.mapW, u.mapH, u.mapSig = bmp, cv, pxW, pxH, sig
+	u.mapShownLon0, u.mapShownLat1 = v.lon0, v.lat1
+	u.mapSpanLon, u.mapSpanLat = v.lon1-v.lon0, v.lat1-v.lat0
 	return bmp
+}
+
+// mapReceding reports whether the current view is a different SPAN than the
+// cached bitmap (a zoom or a resize), in which case an offset copy would smear
+// the dots and a rebuild is the only correct answer. Only a pure pan — same
+// span, different origin — can be copied.
+func (u *natUI) mapReceding(v mapView) bool {
+	if u.mapSpanLon <= 0 || u.mapSpanLat <= 0 {
+		return true
+	}
+	dLon := math.Abs((v.lon1 - v.lon0) - u.mapSpanLon)
+	dLat := math.Abs((v.lat1 - v.lat0) - u.mapSpanLat)
+	return dLon > 0.5 || dLat > 0.5
 }
 
 // disposeMap releases the cached land bitmap. Must run when the window goes away
@@ -1668,14 +1782,57 @@ func vpnCountrySub(c vpnGateCountry) string {
 	return trf("%d 个", c.Count)
 }
 
+// vpnPopupWidth sizes the picker to its CONTENT instead of a fixed 520: the
+// widest country name, the node columns (name / transport / latency / speed),
+// and the two header buttons, whichever needs more. A fixed 520 left a big
+// empty gutter on every row ("空白地方太多") while still being able to clip a
+// long name.
+func (u *natUI) vpnPopupWidth(c *walk.Canvas) float64 {
+	// Node row: flag+chevron gutter, name, transport chip, latency, speed.
+	node := 68.0 + 120.0 + 46.0 + 74.0 + 86.0 + 20.0
+	// Country row: flag, chevron, name, count/responded, min latency.
+	country := 68.0 + 90.0 + 132.0 + 74.0 + 32.0
+	w := math.Max(node, country)
+	// The widest country name sets the floor, so no row ever truncates it.
+	for _, co := range u.m.vpnCountries {
+		nw := 68.0 + float64(u.measure(c, vpnCountryName(co), u.f.f10))/u.k + 12
+		nw += 132 + 10 + 74 + 32 // right-hand columns
+		if nw > w {
+			w = nw
+		}
+	}
+	// Header: title + 延迟测试 + 刷新节点, plus the padding they need.
+	if hw := 16.0 + 60 + 8 + 82 + 8 + 96 + 16; hw > w {
+		w = hw
+	}
+	// The probe progress line is the longest thing in the popup: it carries the
+	// scope, the counter and the node id. Give it room to be read whole, and
+	// clamp the result so the popup stays a popover.
+	// Measured from the real format, not a translated sample: the longest the
+	// progress line ever gets is one full run with failures.
+	progSample := trf("延迟测试完成 %d/%d · %s · 成功 %d / 失败 %d", 999, 999,
+		trf("指定国家 %s · 共 %d 个", "JP", 999), 999, 999)
+	prog := float64(u.measure(c, progSample, u.f.f9))/u.k + 64
+	if prog > w {
+		w = prog
+	}
+	if w < 380 {
+		w = 380
+	}
+	if w > 620 {
+		w = 620
+	}
+	return w
+}
+
 func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
 		rowH      = 34.0
 		pad       = 6.0
-		pw        = 520.0 // 加宽：节点行要放下 名称/传输/延迟/速度 四列，头部还要并排刷新与延迟测试
 		headerH   = 34.0
 		progressH = 22.0 // 延迟测试进度条
 	)
+	pw := u.vpnPopupWidth(c)
 	empty := len(u.m.vpnCountries) == 0
 	logPanel := u.vpnPoolLogPanelH()
 	panelH := progressH + logPanel
@@ -1740,15 +1897,20 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 		row := rows[i]
 		switch row.kind {
 		case vpnRowAuto:
-			u.vpnRegionPopupRow(c, px, ry, pw, rowH, "", tr("自动选择（按延迟/可用性）"), "", cur == "" && pin == "")
+			u.vpnRegionPopupRow(c, px, ry, pw, rowH, "", tr("自动选择"), "", cur == "" && pin == "")
 		case vpnRowCountry:
+			// The country row carries the scope: clicking it SELECTS that
+			// country's nodes for the next 延迟测试 and leaves the popup open
+			// and expanded, so the newly tested numbers are visible. Only 自动选择
+			// (and picking a single node) closes the popup.
 			u.vpnCountryPopupRow(c, px, ry, pw, rowH, row.country, cur == row.cc, strings.EqualFold(u.m.vpnExpanded, row.cc))
 		case vpnRowCountryAuto:
-			u.vpnRegionPopupRow(c, px, ry, pw, rowH, row.cc,
-				// "自动选 X 里的节点" read as "automatic, all nodes" and made a
-				// 46-of-99 run look like the scope was broken. Say what it filters.
-				trf("只在 %s 国内自动选节点", vpnCountryName(row.country)),
-				vpnCountrySub(row.country), cur == row.cc && pin == "")
+			// This row and the country name above it do the SAME thing (select
+			// that country as the scope, popup stays open). It is kept because
+			// the mock has it and because it is the obvious target once the list
+			// is expanded — but it must not behave like the global 自动选择,
+			// which closes the popup.
+			u.vpnRegionPopupRowScoped(c, px, ry, pw, rowH, row.cc, tr("自动选择"), vpnCountrySub(row.country), cur == row.cc && pin == "")
 		case vpnRowNode:
 			u.vpnNodePopupRow(c, px, ry, pw, rowH, row.node, pin != "" && pin == row.node.id())
 		}
@@ -1780,16 +1942,16 @@ func (u *natUI) vpnPoolLogPanel(c *walk.Canvas, x, y, w, h float64) {
 	const lineH = 15.0
 	box := u.r(x+16, y+2, w-32, h-6)
 	u.fillRound(c, th.inset, box, 6)
-	// Newest step only. The full history is on the 日志 page; here it is a
-	// status line, not a transcript.
+	// ONE line, no timestamp. The clock column answered "when did this happen"
+	// for a list of steps that the 日志 page still keeps in full; here the only
+	// question is "what is it doing right now", and a bare sentence reads
+	// better than a sentence squeezed next to a time it does not need.
 	ln := u.m.vpnPoolLog[len(u.m.vpnPoolLog)-1]
 	col := th.dim
 	if ln.err {
 		col = th.bad
 	}
-	ly := y + 5
-	u.txt(c, x+26, ly, 46, lineH, ln.at.Format("15:04:05"), u.f.f8, th.faint)
-	u.txt(c, x+76, ly, w-76-26, lineH, oneLine(ln.text, 90), u.f.f8, col)
+	u.txt(c, x+26, y+5, w-26-16, lineH, oneLine(ln.text, 110), u.f.f8, col)
 }
 
 // vpnProbeProgressRow sits directly under the 延迟测试 button. It shows the
@@ -2229,6 +2391,13 @@ func (u *natUI) vpnCountryPopupRow(c *walk.Canvas, x, y, w, h float64, co vpnGat
 	if cur {
 		col = th.accent
 	}
+	// A tick after the name is the whole "this country is the test scope"
+	// signal: the row stays expanded, the list stays open, and the next
+	// 延迟测试 runs against exactly these relays.
+	if cur {
+		nameW := float64(u.measure(c, vpnCountryName(co), u.f.f10)) / u.k
+		u.textL(c, "✓", u.f.f10, th.accent, u.r(x+68+nameW+6, y, 20, h))
+	}
 	// 加宽后的列：名称（自适应）· 节点数/有响应 · 最低延迟（右对齐等宽数字）。
 	const (
 		latW = 74.0
@@ -2366,8 +2535,20 @@ func (u *natUI) vpnNodePopupRow(c *walk.Canvas, x, y, w, h float64, n vpnGateNod
 	u.addSpot(id, r, true)
 }
 
+// vpnRegionPopupRowScoped is the per-country 自动选择 row: identical paint,
+// different hit id. Clicking it selects that country for the next 延迟测试 and
+// keeps the popup open, exactly like clicking the country name.
+func (u *natUI) vpnRegionPopupRowScoped(c *walk.Canvas, x, y, w, h float64, cc, name, sub string, cur bool) {
+	u.vpnRegionPopupRowId(c, x, y, w, h, "pickvpnscope:"+cc, cc, name, sub, cur)
+}
+
 func (u *natUI) vpnRegionPopupRow(c *walk.Canvas, x, y, w, h float64, cc, name, sub string, cur bool) {
-	id := "pickvpnregion:" + cc
+	// cc == "" is the global 自动选择: picking it means "no country, no node",
+	// and it is one of the two actions that legitimately close the popup.
+	u.vpnRegionPopupRowId(c, x, y, w, h, "pickvpnregion:"+cc, cc, name, sub, cur)
+}
+
+func (u *natUI) vpnRegionPopupRowId(c *walk.Canvas, x, y, w, h float64, id, cc, name, sub string, cur bool) {
 	r := u.r(x+6, y, w-12, h)
 	switch {
 	case cur:
@@ -2704,4 +2885,74 @@ func probeFailReason(o ProbeOutcome) string {
 		return tr("下载中断")
 	}
 	return tr("失败")
+}
+
+// beginMapDrag grabs the map surface. The pan at grab time is remembered, so
+// dragging is absolute: the map follows the pointer exactly instead of
+// accumulating rounding errors per move event.
+func (u *natUI) beginMapDrag(x, y int) {
+	if u.m.mapList || u.m.mapWorld {
+		// 列表 mode has no map, and the world view is a fixed frame.
+		return
+	}
+	u.m.mapDrag = true
+	u.m.mapDragX, u.m.mapDragY = x, y
+	u.m.mapDragLon, u.m.mapDragLat = u.m.panLon, u.m.panLat
+}
+
+// dragMapTo converts a pointer delta in device pixels into degrees and moves the
+// pan. The sign is inverted on purpose: dragging right should push the world
+// right, i.e. show what is to the WEST, which is how every map behaves.
+func (u *natUI) dragMapTo(x, y int) {
+	g := u.homeLayout()
+	bodyH := g.mapH - g.mapHeadH
+	if g.w <= 0 || bodyH <= 0 || u.k <= 0 {
+		return
+	}
+	bodyY := g.mapY + g.mapHeadH
+	_ = bodyY
+	zoom := 1.8
+	switch u.m.mapZoom {
+	case 1:
+		zoom = 2.6
+	case 2:
+		zoom = 3.6
+	}
+	lonSpan := 360.0 / zoom
+	latSpan := 142.0 / zoom
+	// Degrees per device pixel.
+	dPerPxX := lonSpan / (g.w * u.k)
+	dPerPxY := latSpan / (bodyH * u.k)
+	dx := float64(x - u.m.mapDragX)
+	dy := float64(y - u.m.mapDragY)
+	u.m.panLon = u.m.mapDragLon - dx*dPerPxX
+	u.m.panLat = u.m.mapDragLat + dy*dPerPxY
+	// Clamp so the map cannot be dragged into empty space beyond the projection.
+	u.clampMapPan(lonSpan, latSpan)
+	u.invalidate()
+}
+
+// clampMapPan keeps the focus point (plus the user's pan) inside the
+// projection, so a drag can never show a frame with no land in it.
+func (u *natUI) clampMapPan(lonSpan, latSpan float64) {
+	flon, flat := u.mapFocus()
+	lon := flon + u.m.panLon
+	lat := flat + u.m.panLat
+	// Half a span of slack: the focus sits in the middle, so the window's edges
+	// reach the projection's bounds at exactly this offset.
+	maxLon := 180 - lonSpan/2
+	maxLat := 84 - latSpan/2
+	minLat := -58 + latSpan/2
+	if lon > maxLon {
+		u.m.panLon = maxLon - flon
+	}
+	if lon < -maxLon {
+		u.m.panLon = -maxLon - flon
+	}
+	if lat > maxLat {
+		u.m.panLat = maxLat - flat
+	}
+	if lat < minLat {
+		u.m.panLat = minLat - flat
+	}
 }

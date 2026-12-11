@@ -216,6 +216,35 @@ type natModel struct {
 	mapList  bool
 	mapZoom  int
 	mapWorld bool // 定位 pressed: frame the whole world instead of the focus
+	// Map panning and the focus transition.
+	//
+	// panLon/panLat are user drags in degrees, added on top of the focus point:
+	// dragging the map moves the world under the pointer without changing what
+	// the session's focus is, so pressing 定位 snaps straight back.
+	panLon, panLat float64
+	// Drag state: where the pointer grabbed and what the pan was at that moment.
+	mapDrag       bool
+	mapDragX      int
+	mapDragY      int
+	mapDragLon    float64
+	mapDragLat    float64
+	// Focus animation. fromLon/fromLat are the point the map is leaving,
+	// focusAt is when the move started, and the map eases from the old focus to
+	// the new one over mapMoveDur so connecting visibly SLIDES instead of
+	// cutting to a new frame.
+	fromLon, fromLat float64
+	focusAt          time.Time
+	lastFocusLon     float64
+	lastFocusLat     float64
+	// aboutScroll is the About page's vertical offset. Its content is taller
+	// than the body at every window size the client opens at, and the page had
+	// NO scroll state at all — so the rows below the fold were unreachable and
+	// the wheel did nothing ("关于页面下拉拉不动").
+	aboutScroll int
+	aboutMax    int
+	// aboutDrag / aboutGrabDY track a press on the About scrollbar's handle.
+	aboutDrag   bool
+	aboutGrabDY float64
 	// vpnCacheTried guards the one-off worker parse of the 2 MB VPN Gate cache.
 	vpnCacheTried bool
 
@@ -479,6 +508,11 @@ type natUI struct {
 	// (white) background after a dark/light switch — the bitmap is never
 	// rebuilt unless something in this string changes.
 	mapSig string
+	// The cached bitmap covers mapSpanLon/Lat degrees starting at
+	// mapShownLon0/mapShownLat1. A pure pan can be copied with a pixel offset;
+	// a different span (zoom, resize) needs a rebuild.
+	mapShownLon0, mapShownLat1 float64
+	mapSpanLon, mapSpanLat     float64
 	// ovLogo is the modal header's app mark, decoded and scaled once. A modals
 	// repaint every time the caret blinks, so re-decoding the PNG per frame is
 	// exactly the kind of per-frame work the frame budget cannot afford.
@@ -1830,8 +1864,20 @@ func (u *natUI) spinLoop() {
 				return
 			}
 			if u.m.page == "home" {
+				// The breathing glow needs ~7.5fps. The map's focus transition is
+				// time-based, so it needs a frame every tick while it is in
+				// flight — and nothing at all once it settles. Asking for the map
+				// even when idle is what would turn an idle client into a CPU
+				// heater.
 				u.m.spin++
-				if u.m.spin%8 == 0 && !hidden {
+				if hidden {
+					return
+				}
+				if u.mapMoving() {
+					u.invalidate()
+					return
+				}
+				if u.m.spin%8 == 0 {
 					u.invalidate()
 				}
 				return
@@ -2822,16 +2868,33 @@ func (u *natUI) action(id string) {
 	case strings.HasPrefix(id, "subdel:"):
 		u.deleteSubscription(strings.TrimPrefix(id, "subdel:"))
 	case strings.HasPrefix(id, "vpncountry:"):
+		// Clicking a COUNTRY NAME does two things and closes nothing:
+		//
+		//  1. expands that country (so its relays and their numbers are on screen),
+		//  2. SELECTS it as the scope of the next 延迟测试.
+		//
+		// The scope has to be a click on the name, not on the "自动选择" row under
+		// it: testing one country then required opening a menu inside a menu, and
+		// the popup closed on every selection so the freshly measured numbers
+		// could not be seen. 自动选择 (and picking a single node) are the only two
+		// actions that close the popup — they answer "I am done choosing".
 		cc := strings.TrimPrefix(id, "vpncountry:")
-		if strings.EqualFold(m.vpnExpanded, cc) {
-			m.vpnExpanded = ""
-		} else {
-			m.vpnExpanded = cc
-			for i, row := range u.vpnPopupRows() {
-				if row.kind == vpnRowCountry && row.cc == cc {
-					u.vpnEnsureRowVisible(i)
-					break
-				}
+		m.vpnExpanded = cc
+		if !strings.EqualFold(m.set.OpenVPNRegion, cc) || m.set.OpenVPNNode != "" {
+			u.mutateSettings(func(s *clientSettings) {
+				s.OpenVPNRegion = cc
+				s.OpenVPNNode = ""
+			})
+			clearPinnedRelay()
+			// A live session must not be re-routed behind the user's back while
+			// they are still browsing the list: the region only shapes the next
+			// connect / the next 切换. Reconnecting happens on 自动选择 or on a
+			// node pick.
+		}
+		for i, row := range u.vpnPopupRows() {
+			if row.kind == vpnRowCountry && row.cc == cc {
+				u.vpnEnsureRowVisible(i)
+				break
 			}
 		}
 		u.invalidate()
@@ -2856,7 +2919,24 @@ func (u *natUI) action(id string) {
 			}
 		}
 		u.invalidate()
+	case strings.HasPrefix(id, "pickvpnscope:"):
+		// The per-country 自动选择 row: same effect as clicking the country
+		// name — select the scope, stay open. Never closes the popup.
+		cc := strings.TrimPrefix(id, "pickvpnscope:")
+		m.vpnExpanded = cc
+		if !strings.EqualFold(m.set.OpenVPNRegion, cc) || m.set.OpenVPNNode != "" {
+			u.mutateSettings(func(s *clientSettings) {
+				s.OpenVPNRegion = cc
+				s.OpenVPNNode = ""
+			})
+			clearPinnedRelay()
+		}
+		u.invalidate()
 	case strings.HasPrefix(id, "pickvpnregion:"):
+		// Reached from 自动选择 only (a country name selects in place and keeps
+		// the popup open). Closing here is the point: 自动选择 answers "I am done
+		// choosing", so the popup collapses and the choice is visible on the
+		// row behind it.
 		cc := strings.TrimPrefix(id, "pickvpnregion:")
 		m.dropOpen = ""
 		if m.set.OpenVPNRegion != cc || m.set.OpenVPNNode != "" {
@@ -3626,6 +3706,14 @@ func (u *natUI) onDown(x, y int) {
 			u.beginLogDrag(y)
 			return
 		}
+		if s.id == "about:scrollbar" {
+			u.beginAboutDrag(y)
+			return
+		}
+		if s.id == "map:pan" {
+			u.beginMapDrag(x, y)
+			return
+		}
 		u.action(s.id)
 		return
 	}
@@ -3681,6 +3769,7 @@ func (u *natUI) dropSpotOpen(id string) bool {
 		return id == "drop:region" || strings.HasPrefix(id, "pickregion:")
 	case "vpnregion":
 		return id == "drop:vpnregion" || strings.HasPrefix(id, "pickvpnregion:") ||
+			strings.HasPrefix(id, "pickvpnscope:") ||
 			strings.HasPrefix(id, "vpncountry:") || strings.HasPrefix(id, "pickvpnnode:") ||
 			id == "vpnrefresh" || id == "vpnprobe"
 	case "proto":
@@ -3730,6 +3819,26 @@ func (u *natUI) onMove(x, y int, b walk.MouseButton) {
 			u.scrollDrag = false
 		} else {
 			u.dragScrollTo(y)
+			return
+		}
+	}
+	if u.m.aboutDrag {
+		if b == 0 {
+			u.m.aboutDrag = false
+		} else {
+			u.dragAboutTo(y)
+			return
+		}
+	}
+	if u.m.mapDrag {
+		if b == 0 {
+			u.m.mapDrag = false
+			// The drag used the coarse dot pitch; force one crisp rebuild now
+			// that the pointer is up.
+			u.mapSig = ""
+			u.invalidate()
+		} else {
+			u.dragMapTo(x, y)
 			return
 		}
 	}
@@ -3848,6 +3957,17 @@ func (u *natUI) onWheel(x, y int, b walk.MouseButton) {
 	if u.m.page == pageSettings {
 		u.m.setScroll -= delta / 2
 		u.clampSetScroll()
+		u.invalidate()
+		return
+	}
+	if u.m.page == pageAbout {
+		u.m.aboutScroll -= delta / 40
+		if u.m.aboutScroll < 0 {
+			u.m.aboutScroll = 0
+		}
+		if u.m.aboutScroll > u.m.aboutMax {
+			u.m.aboutScroll = u.m.aboutMax
+		}
 		u.invalidate()
 		return
 	}

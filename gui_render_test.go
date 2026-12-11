@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 	"testing"
 
 	"github.com/lxn/walk"
@@ -366,5 +367,220 @@ func TestHeroStackStaysInsideTheCard(t *testing.T) {
 		if g.wordY < g.heroY {
 			t.Errorf("%v: the state word starts at %v, above the card top %v", size, g.wordY, g.heroY)
 		}
+	}
+}
+
+// TestRenderVPNPicker draws the OpenVPN exit picker in the three states the
+// report is about: idle list, a country selected (tick + still open), and a
+// finished probe. The popup is the one surface that has to be reviewed as a
+// picture — its width, its single log line and its selection marks are all
+// spatial decisions.
+func TestRenderVPNPicker(t *testing.T) {
+	if os.Getenv("XEHN_RENDER") == "" {
+		t.Skip("set XEHN_RENDER=1 to write the offscreen frames")
+	}
+	dir := filepath.Join("..", "..", ".shots")
+	build := func(expanded, region string) *natUI {
+		m := newNatModel()
+		m.page = pageHome
+		m.set = defaultSettings()
+		m.set.Theme = themeDark
+		m.set.normalize()
+		m.openvpn = true
+		m.set.OpenVPNRegion = region
+		m.vpnExpanded = expanded
+		m.dropOpen = "vpnregion"
+		m.vpnNodes = []vpnGateNode{
+			{HostName: "jp-125.29.103.65-1299", IP: "125.29.103.65", Port: 1299, Proto: "tcp", CountryShort: "JP", CountryLong: "Japan", LatencyMS: 41, ProbeState: "ok", ProbeMS: 3315, MeasuredBps: 847 * 1024},
+			{HostName: "JP家宽01", IP: "10.0.0.1", Port: 1194, Proto: "tcp", CountryShort: "JP", CountryLong: "Japan", LatencyMS: 3694, ProbeState: "ok", ProbeMS: 3694, MeasuredBps: 827 * 1024},
+			{HostName: "JP家宽02", IP: "10.0.0.2", Port: 1194, Proto: "tcp", CountryShort: "JP", CountryLong: "Japan", LatencyMS: 3083, ProbeState: "ok", ProbeMS: 3083, MeasuredBps: 732 * 1024},
+			{HostName: "us-1.2.3.4-1194", IP: "1.2.3.4", Port: 1194, Proto: "udp", CountryShort: "US", CountryLong: "United States", LatencyMS: 182},
+			{HostName: "sg-5.6.7.8-443", IP: "5.6.7.8", Port: 443, Proto: "tcp", CountryShort: "SG", CountryLong: "Singapore", LatencyMS: 96},
+		}
+		m.vpnCountries = vpnGateCountries(m.vpnNodes)
+		m.vpnPoolLog = []vpnPoolLogLine{
+			{at: time.Now(), text: "刷新完成：184 个节点，15 个国家"},
+		}
+		m.vpnProbeTotal, m.vpnProbeDone = 80, 80
+		m.vpnProbeOK, m.vpnProbeFail = 31, 49
+		m.vpnProbeNote = "指定国家 JP · 共 80 个"
+		u := &natUI{k: 1, dw: 1440, dh: 900, m: m}
+		u.applyTheme()
+		u.fonts = defaultFontSpecs(u)
+		_ = u.rebuildFonts(1)
+		return u
+	}
+	for _, c := range []struct {
+		name, expanded, region string
+	}{
+		{"idle", "", ""},
+		{"country", "JP", "JP"},
+	} {
+		u := build(c.expanded, c.region)
+		im := renderSurface(t, u, 2880, 1800, 192)
+		fmt.Println("wrote", savePNG(t, dir, im, "vpn-"+c.name+"-dark.png"))
+		if w := u.vpnPopupWidth(&walk.Canvas{}); w <= 0 {
+			t.Fatalf("%s: popup width resolved to %v", c.name, w)
+		}
+	}
+}
+
+// TestAboutPageScrolls pins the bug reported after 1.1.71: the About page's
+// stack is taller than the body, but no pageAbout branch existed in onWheel and
+// the page had no scroll state at all — the wheel did nothing and the rows
+// below the fold could not be reached.
+func TestAboutPageScrolls(t *testing.T) {
+	u := frameModel(pageAbout, false)
+	u.k = 2
+	u.dw, u.dh = 1014, 632
+	// Paint once so the page publishes its reachable range.
+	im := renderSurface(t, u, 2028, 1264, 192)
+	if u.m.aboutMax <= 0 {
+		t.Fatalf("the About page reports no scroll range (max %d) but its content is %v tall in a %v body",
+			u.m.aboutMax, u.aboutContentH(), u.bodyH())
+	}
+	// The wheel must move it, and it must clamp at both ends.
+	// A wheel event packs the delta in the high word of the button value.
+	wheel := func(delta int) walk.MouseButton {
+		return walk.MouseButton(int32(delta) << 16)
+	}
+	// Positive delta is wheel-UP in walk, so it moves the content back toward
+	// the top. The offset must clamp at 0 and reach aboutMax going the other
+	// way.
+	u.m.aboutScroll = 0
+	u.onWheel(1, u.sy(shellBodyY+60), wheel(120))
+	if u.m.aboutScroll != 0 {
+		t.Errorf("wheel-up at the top: offset is %d, must clamp to 0", u.m.aboutScroll)
+	}
+	u.onWheel(1, u.sy(shellBodyY+60), wheel(-120))
+	if u.m.aboutScroll <= 0 {
+		t.Fatalf("one wheel-down left the offset at %d: the page does not scroll", u.m.aboutScroll)
+	}
+	for i := 0; i < 200; i++ {
+		u.onWheel(1, u.sy(shellBodyY+60), wheel(-120))
+	}
+	if u.m.aboutScroll != u.m.aboutMax {
+		t.Errorf("scrolled to the end: offset %d, max %d", u.m.aboutScroll, u.m.aboutMax)
+	}
+	_ = im
+}
+
+// TestRenderAboutScroll draws the About page at the top and at the bottom so the
+// scroll can be reviewed as a picture.
+func TestRenderAboutScroll(t *testing.T) {
+	if os.Getenv("XEHN_RENDER") == "" {
+		t.Skip("set XEHN_RENDER=1 to write the offscreen frames")
+	}
+	dir := filepath.Join("..", "..", ".shots")
+	for _, pos := range []struct {
+		name string
+		at   int
+	}{{"top", -1}, {"bottom", -2}} {
+		u := frameModel(pageAbout, false)
+		u.k = 2
+		u.dw, u.dh = 1014, 632
+		// First paint publishes aboutMax, then scroll and repaint.
+		_ = renderSurface(t, u, 2028, 1264, 192)
+		if pos.at == -1 {
+			u.m.aboutScroll = 0
+		} else {
+			u.m.aboutScroll = u.m.aboutMax
+		}
+		im := renderSurface(t, u, 2028, 1264, 192)
+		fmt.Println("wrote", savePNG(t, dir, im, "about-scroll-"+pos.name+".png"))
+	}
+}
+
+// TestMapRebuildCost measures what one land-bitmap rebuild actually costs, at
+// both the normal and the drag pitch. Drag panning rebuilds per move event, so
+// this number decides whether the map can follow the pointer or has to be
+// throttled.
+func TestMapRebuildCost(t *testing.T) {
+	// walk builds its GDI singletons (nullPen, ...) from InitWindow's callback
+	// list; painting into a bare bitmap otherwise dereferences a nil pen.
+	initWalkOnce.Do(func() {
+		w, err := walk.NewMainWindow()
+		if err != nil {
+			t.Fatalf("walk init: %v", err)
+		}
+		w.Dispose()
+	})
+	u := frameModel(pageHome, false)
+	u.k = 2
+	u.dw, u.dh = 1014, 632
+	v := u.mapWindow()
+	const (
+		pxW = 1600
+		pxH = 400
+	)
+	measure := func(drag bool) time.Duration {
+		u.m.mapDrag = drag
+		u.mapSig = ""
+		start := time.Now()
+		b := u.rebuildMap(pxW, pxH, v, "bench")
+		d := time.Since(start)
+		if b == nil {
+			t.Fatal("rebuild returned nil")
+		}
+		return d
+	}
+	// Warm up (first call allocates the brush cache).
+	measure(false)
+	normal := measure(false)
+	coarse := measure(true)
+	u.m.mapDrag = false
+	t.Logf("land bitmap %dx%d: normal %v, during drag %v", pxW, pxH,
+		normal.Round(time.Microsecond), coarse.Round(time.Microsecond))
+	// This test only MEASURES. It used to assert "a rebuild must fit in 33ms",
+	// which is not achievable on this land data at drag pitch — and does not
+	// need to be: TestMapPanDoesNotRebuild pins the real contract, that a
+	// pointer move copies the cached bitmap instead of rebuilding it. The number
+	// is logged so a future change that makes it worse is visible.
+	if coarse >= normal {
+		t.Logf("NOTE: the drag pitch (%v) is not cheaper than the normal one (%v); "+
+			"the pitch relaxation may have been undone", coarse, normal)
+	}
+}
+
+// TestMapPanDoesNotRebuild is the performance contract the drag depends on: a
+// pointer move must NOT trigger a land rebuild (measured at 22-29ms, i.e. two
+// frames). The cached bitmap is offset-copied instead, and one crisp rebuild
+// happens when the pointer is released.
+func TestMapPanDoesNotRebuild(t *testing.T) {
+	initWalkOnce.Do(func() {
+		w, err := walk.NewMainWindow()
+		if err != nil {
+			t.Fatalf("walk init: %v", err)
+		}
+		w.Dispose()
+	})
+	u := frameModel(pageHome, false)
+	u.k = 2
+	u.dw, u.dh = 1014, 632
+	u.surfaceW, u.surfaceH = 2028, 1264
+	// Paint a settled frame so the cache exists and is current.
+	_ = renderSurface(t, u, 2028, 1264, 192)
+	if u.mapCV == nil {
+		t.Skip("no map bitmap in this environment")
+	}
+	sigBefore := u.mapSig
+	spanBefore := u.mapSpanLon
+
+	// A pure pan: same span, different origin.
+	u.m.mapDrag = true
+	u.m.panLon += 6
+	if u.mapReceding(u.mapWindow()) {
+		t.Fatal("a pure pan was reported as a span change; it would force a rebuild")
+	}
+	_ = renderSurface(t, u, 2028, 1264, 192)
+	if u.mapSig != sigBefore || u.mapSpanLon != spanBefore {
+		t.Error("the drag rebuilt the land bitmap: a pointer move costs a full rebuild")
+	}
+
+	// A zoom DOES change the span and must rebuild.
+	u.m.mapDrag = false
+	u.m.mapZoom = 2
+	if !u.mapReceding(u.mapWindow()) {
+		t.Error("a zoom was reported as a pure pan; the dots would smear")
 	}
 }

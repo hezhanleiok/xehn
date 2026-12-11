@@ -3,6 +3,7 @@
 package main
 
 import (
+	"math"
 	"strings"
 
 	"github.com/lxn/walk"
@@ -123,22 +124,47 @@ func (u *natUI) aboutContentH() float64 {
 }
 
 // paintAbout is the About page body.
+//
+// It SCROLLS. The stack is taller than the body at every window size the client
+// opens at (hero + six groups), so without an offset the rows below the fold
+// simply could not be reached — and the wheel did nothing, because no pageAbout
+// branch existed in onWheel. The body is clipped to its own rectangle so a row
+// sliding up never paints over the header or the rail's version line.
 func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
-	u.paintAboutHero(c, x, y, w)
-	cy := y + aboutHeroH
-	for _, g := range u.aboutGroups() {
-		cy += aboutGap
-		cy = u.paintAboutGroup(c, x, cy, w, g)
+	total := u.aboutContentH() + aboutGap + 24
+	body := u.bodyH()
+	max := int(math.Round(total - body))
+	if max < 0 {
+		max = 0
 	}
+	u.m.aboutMax = max
+	if u.m.aboutScroll > max {
+		u.m.aboutScroll = max
+	}
+	if u.m.aboutScroll < 0 {
+		u.m.aboutScroll = 0
+	}
+	off := float64(u.m.aboutScroll)
 
-	// Footer: the sentence the startup notice opens with, kept on the page so it
-	// is still there after the notice has been dismissed. Only drawn when the
-	// stack above it left room — a clipped licence line is worse than none.
-	fy := cy + aboutGap + 4
-	if fy+20 <= y+u.bodyH() {
+	clipR := u.r(x, y, w, body)
+	startSpots := len(u.sp)
+	u.clipCanvas(c, clipR, func() {
+		u.paintAboutHero(c, x, y-off, w)
+		cy := y - off + aboutHeroH
+		for _, g := range u.aboutGroups() {
+			cy += aboutGap
+			cy = u.paintAboutGroup(c, x, cy, w, g)
+		}
+
+		// Footer: the sentence the startup notice opens with, kept on the page so
+		// it is still there after the notice has been dismissed.
+		fy := cy + aboutGap + 4
 		u.txt(c, x+2, fy, w-4, 18,
 			tr("本软件开源免费，仅供学习交流使用，禁止售卖！"), u.f.f9, th.faint)
-	}
+	})
+	// A row scrolled above the body must not take clicks over the page header.
+	u.clipSpots(startSpots, clipR)
+	u.paintAboutScrollbar(c, off, float64(max), body)
 }
 
 // paintAboutHero is the centred brand card: mark, name, badges, one-line
@@ -257,4 +283,89 @@ func (u *natUI) paintAboutRow(c *walk.Canvas, x, y, w float64, r aboutRow) {
 	if r.id != "" && r.actLabel == "" {
 		u.addSpot(r.id, u.r(x+6, y+3, w-12, aboutRowH-6), true)
 	}
+}
+
+// paintAboutScrollbar draws the About page's own scroll indicator, in the same
+// 4px style as the settings page so the two pages read as one client. Without
+// it a scrollable page looks broken: the content moves but nothing says how
+// much is left.
+func (u *natUI) paintAboutScrollbar(c *walk.Canvas, off, total, body float64) {
+	if total <= 0 {
+		return
+	}
+	trackX := u.dw - 12
+	top := shellBodyY + 2
+	trackH := body - 4
+	thumbH := trackH * body / (body + total)
+	if thumbH < 42 {
+		thumbH = 42
+	}
+	thumbY := top
+	if total > 0 {
+		thumbY = top + (off/total)*(trackH-thumbH)
+	}
+	u.fillRound(c, mix(th.line, th.card, 0.45), u.r(trackX, top, 4, trackH), 2)
+	u.fillRound(c, mix(th.accent, th.card, 0.28), u.r(trackX, thumbY, 4, thumbH), 2)
+	u.addSpot("about:scrollbar", u.r(trackX-7, top, 18, trackH), true)
+}
+
+// beginAboutDrag starts a press on the About scrollbar: inside the handle it
+// keeps the grab offset, outside it jumps the handle to the pointer first.
+func (u *natUI) beginAboutDrag(py int) {
+	if u.m.aboutMax <= 0 {
+		return
+	}
+	top, trackH, thumbY, thumbH := u.aboutScrollGeom()
+	_ = top
+	y := u.uy(py) - capH
+	if y >= thumbY && y <= thumbY+thumbH {
+		u.m.aboutGrabDY = y - thumbY
+	} else {
+		u.m.aboutGrabDY = thumbH / 2
+	}
+	u.m.aboutDrag = true
+	_ = trackH
+	u.dragAboutTo(py)
+}
+
+// aboutScrollGeom mirrors the geometry paintAboutScrollbar draws, so the handle
+// cannot drift away from where it is painted.
+func (u *natUI) aboutScrollGeom() (top, trackH, thumbY, thumbH float64) {
+	top = shellBodyY + 2
+	trackH = u.bodyH() - 4
+	total := float64(u.m.aboutMax)
+	thumbH = trackH * u.bodyH() / (u.bodyH() + total)
+	if thumbH < 42 {
+		thumbH = 42
+	}
+	off := float64(u.m.aboutScroll)
+	if total > 0 {
+		thumbY = top + (off/total)*(trackH-thumbH)
+	} else {
+		thumbY = top
+	}
+	return
+}
+
+// dragAboutTo maps the pointer onto the About page's scroll offset.
+func (u *natUI) dragAboutTo(py int) {
+	if u.m.aboutMax <= 0 {
+		return
+	}
+	_, trackH, _, thumbH := u.aboutScrollGeom()
+	y := u.uy(py) - capH
+	top := y - u.m.aboutGrabDY - (shellBodyY + 2)
+	span := trackH - thumbH
+	if span < 1 {
+		return
+	}
+	r := top / span
+	if r < 0 {
+		r = 0
+	}
+	if r > 1 {
+		r = 1
+	}
+	u.m.aboutScroll = int(r * float64(u.m.aboutMax))
+	u.invalidate()
 }
