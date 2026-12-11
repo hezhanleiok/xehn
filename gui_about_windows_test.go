@@ -10,15 +10,19 @@ import "testing"
 // rather than a path on this disk.
 
 func TestAboutLayoutFitsBody(t *testing.T) {
-	u := &natUI{m: newNatModel()}
+	// Measure against the real window height, not the 700 grid: bodyH() is what
+	// the page actually gets, and it is shorter than the grid whenever the
+	// window opens below 700 design units.
+	u := &natUI{dh: 700, m: newNatModel()}
 	total := u.aboutContentH()
+	body := u.bodyH()
 	// The footer line is drawn only when it fits; the stack itself must leave
 	// room for it at the default grid, or the licence sentence disappears.
-	if total+aboutGap+4+18 > shellBodyH {
-		t.Fatalf("about content is %v tall plus the footer, body is %v: the stack overruns", total, shellBodyH)
+	if total+aboutGap+4+18 > body {
+		t.Fatalf("about content is %v tall plus the footer, body is %v: the stack overruns", total, body)
 	}
-	if total < shellBodyH*0.5 {
-		t.Fatalf("about content is only %v of a %v body: the page is mostly empty", total, shellBodyH)
+	if total < body*0.5 {
+		t.Fatalf("about content is only %v of a %v body: the page is mostly empty", total, body)
 	}
 }
 

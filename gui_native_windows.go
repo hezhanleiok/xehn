@@ -213,8 +213,11 @@ type natModel struct {
 
 	// Home map card: which half of the 地图/列表 switch is showing, and how far
 	// the map is zoomed (0 = whole world, 1 = 1.8x, 2 = 2.8x around the focus).
-	mapList bool
-	mapZoom int
+	mapList  bool
+	mapZoom  int
+	mapWorld bool // 定位 pressed: frame the whole world instead of the focus
+	// vpnCacheTried guards the one-off worker parse of the 2 MB VPN Gate cache.
+	vpnCacheTried bool
 
 	// Shell state: which page, which tab inside it, and the node list's own
 	// view (search text, filter, sort, how many rows fit).
@@ -1046,7 +1049,12 @@ func (u *natUI) invalidate() {
 // queue stays short enough that a click is picked up on the next frame.
 // Reports whether the region was accepted.
 func (u *natUI) invalidateRect(r walk.Rectangle) bool {
-	if u.mw == nil || r.Width <= 0 || r.Height <= 0 {
+	// The dirty rectangle must go to the WIDGET, not the form: every pixel is
+	// painted by the custom widget's WM_PAINT, so invalidating the form only
+	// makes the form erase itself with its own background brush and hand a
+	// black (dark theme) or white (light theme) rectangle to the screen until
+	// the next full frame — the "点击时闪黑框" report.
+	if u.cw == nil || r.Width <= 0 || r.Height <= 0 {
 		return false
 	}
 	rc := win.RECT{
@@ -1055,7 +1063,7 @@ func (u *natUI) invalidateRect(r walk.Rectangle) bool {
 		Right:  int32(r.X + r.Width),
 		Bottom: int32(r.Y + r.Height),
 	}
-	return win.InvalidateRect(u.mw.Handle(), &rc, false)
+	return win.InvalidateRect(u.cw.Handle(), &rc, false)
 }
 
 // paintSlowFrame is the budget one frame has before the animation loop stops
@@ -2138,16 +2146,30 @@ func (u *natUI) fetchVPNGatePoolFromOtherEgress() ([]vpnGateNode, string, error)
 // request, no classification lookup and no TCP probe: startup, switch toggle
 // and opening the region picker must never fetch or measure anything. Only the
 // 刷新 button may fetch live data, and only 延迟测试 may measure a node.
+// loadVPNGateCacheOnly loads the cached pool WITHOUT touching the disk on the
+// caller's thread. The cache file is ~2 MB of base64 OpenVPN profiles, and
+// unmarshalling it took 200-300ms — on the GUI thread that was the longest
+// frame in the log ("最长 316ms") and the reason opening the region picker felt
+// dead. It is parsed once per run on a worker; later calls reuse the result.
 func (u *natUI) loadVPNGateCacheOnly() {
-	nodes, _ := loadVPNGateCache()
-	if len(nodes) == 0 {
+	if u.m.vpnCacheTried {
 		return
 	}
-	u.m.vpnNodes = nodes
-	u.m.vpnCountries = vpnGateCountries(nodes)
-	// A fresh read carries no measurements: rows show 未检测 until the user
-	// runs the manual OpenVPN handshake/speed test.
-	u.m.vpnMeasured = false
+	u.m.vpnCacheTried = true
+	go func() {
+		nodes, _ := loadVPNGateCache()
+		if len(nodes) == 0 {
+			return
+		}
+		u.sync(func() {
+			u.m.vpnNodes = nodes
+			u.m.vpnCountries = vpnGateCountries(nodes)
+			// A fresh read carries no measurements: rows show 未检测 until the
+			// user runs the manual OpenVPN handshake/speed test.
+			u.m.vpnMeasured = false
+			u.invalidate()
+		})
+	}()
 }
 
 // fetchVPNGatePool pulls the node list and classifies it off the GUI thread.
@@ -3938,19 +3960,16 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	u.winW = float64(pxW) / u.k
 	u.dw = u.winW
 	u.dh = float64(pxH)/u.k - capH
-	// Every page is authored on a fixed 700-tall grid. When the window is
-	// shorter than that, shrink the whole page to fit instead of clipping.
-	// The factor stays in u.k after paint, so hit-testing matches the frame the
-	// user sees. Home shares the same factor: its sidebar, type and content
-	// must stay the same size as the other pages at the same window size.
-	if u.dh < 700 {
-		u.k *= u.dh / 700
-		u.dw = float64(pxW) / u.k
-		u.dh = float64(pxH)/u.k - capH
+	// Type follows the DISPLAY, never the window. The old code shrank k by
+	// dh/700 whenever the window was shorter than the 700-tall design grid, so
+	// on a 200% screen with a window that could not open 1400 physical pixels
+	// tall the whole UI — fonts included — was drawn at ~77%. That is the
+	// "缩放了 200% 字体还是很小" report: shrinking the WINDOW must never shrink
+	// the type. Pages adapt (their heights come from u.dh), type does not.
+	if u.dh < 200 {
+		u.dh = 200
 	}
-	// Type follows the window, not the display: k already carries the DPI, so
-	// dividing it out leaves the pure zoom the font ramp must follow.
-	u.scaleFonts(u.k * 96.0 / float64(dpi))
+	u.scaleFonts(1)
 	if diagFile != "" {
 		u.span("预备", paintStart)
 	}

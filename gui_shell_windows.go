@@ -42,10 +42,9 @@ const (
 	shellHeadH = 28.5
 	shellBodyY = shellHeadH + 8
 
-	// shellBodyH is the height every page's content box may use: from the head's
-	// underside down to 14px above the window foot, so the last card and its
-	// shadow stay inside.
-	shellBodyH = 700 - shellBodyY - 14
+	// shellBodyFoot is the breathing room under a page's last card, so its
+	// shadow stays inside the window.
+	shellBodyFoot = 14.0
 
 	// Nav rows: 56 high and 7 apart at 1440, i.e. 42/5 here, at radius 10.
 	navRowH   = 42.0
@@ -58,6 +57,20 @@ const (
 func (u *natUI) sidebarW() float64 { return railW }
 
 func (u *natUI) contentX() float64 { return u.sidebarW() + shellPadX }
+
+// bodyH is the height a page's content box may use, measured from the live
+// window rather than from the design grid. It used to be the constant
+// 700-shellBodyY-14, which is only correct when the window happens to be
+// exactly 700 design units tall: on a shorter window every page overflowed
+// (and the settings page's scrollbar lied about the range), and on a taller one
+// the cards stopped short of the foot.
+func (u *natUI) bodyH() float64 {
+	h := u.dh - shellBodyY - shellBodyFoot
+	if h < 160 {
+		h = 160
+	}
+	return h
+}
 
 // contentW is the page column width in design units. It reads the live window,
 // so maximising widens the cards instead of leaving a blank strip.

@@ -109,15 +109,9 @@ func (u *natUI) actionPages(id string) {
 		}
 		u.invalidate()
 	case id == "map:locate":
-		// 定位 = "show me where I am": zoom in on the active node, or return to
-		// the whole world when nothing is up.
-		if m.connected {
-			if m.mapZoom == 0 {
-				m.mapZoom = 1
-			}
-		} else {
-			m.mapZoom = 0
-		}
+		// 定位 = "show me where I am". The map already follows the exit, so this
+		// is the toggle between the framed view and the whole world.
+		m.mapWorld = !m.mapWorld
 		m.mapList = false
 		u.invalidate()
 

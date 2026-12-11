@@ -123,22 +123,61 @@ func TestRingFractionMatchesTheMock(t *testing.T) {
 			t.Errorf("%s: arc is %v of the circle, want %v", c.name, got, c.want)
 		}
 	}
-	// Connecting animates: two moments a quarter period apart must differ, or
-	// the arc is frozen and reads as a hung attempt. (Half a period would not
-	// do: both ends of that span sit on the same sine zero crossing.)
-	a, _ := u.ringFraction(0.0, false, true, false, false)
-	b, _ := u.ringFraction(0.4, false, true, false, false)
-	if math.Abs(a-b) < 0.02 {
-		t.Errorf("the connecting arc does not move (%v vs %v)", a, b)
+	// Connecting animates by TRAVELLING, not by changing length: a fixed sweep
+	// at constant speed. A length that breathes reads as rocking back and forth.
+	a, sa := u.ringFraction(0.0, false, true, false, false)
+	b, sb := u.ringFraction(0.4, false, true, false, false)
+	if a != b {
+		t.Errorf("the connecting arc changes length (%v vs %v); it must stay fixed", a, b)
 	}
-	if a < 0.18 || a > 0.63 || b < 0.18 || b > 0.63 {
-		t.Errorf("the connecting arc left its 18%%-62%% band (%v, %v)", a, b)
+	if sa == sb {
+		t.Errorf("the connecting arc does not travel (start %v at both moments)", sa)
+	}
+	if a < 0.15 || a > 0.62 {
+		t.Errorf("the connecting arc covers %v, outside the mock's 15%%-62%% sweep", a)
 	}
 }
 
 // TestMapOnlyPlotsKnownCountries pins the honesty rule: a node whose country has
 // no coordinates gets no marker, and every country that does have coordinates is
 // a real two-letter code.
+// TestMapFocusFollowsTheSession pins the one thing that makes the map worth
+// drawing: connecting must move it. Before a tunnel the map frames the machine's
+// own country; once the exit is abroad it frames the exit. A map that never
+// moves is a picture.
+func TestMapFocusFollowsTheSession(t *testing.T) {
+	m := newNatModel()
+	m.localCC = "CN"
+	u := &natUI{k: 1, dw: 1080, dh: 700, m: m}
+
+	lonCN, latCN := u.mapFocus()
+	if lonCN < 90 || lonCN > 130 {
+		t.Fatalf("idle focus is at lon %v, not the machine's own country", lonCN)
+	}
+
+	// A live session in Japan must move the frame to Japan, not leave it in CN.
+	m.connected = true
+	m.status.Country = "JP"
+	lonJP, latJP := u.mapFocus()
+	if lonJP < 130 || lonJP > 150 {
+		t.Fatalf("connected focus is at lon %v, not the exit country", lonJP)
+	}
+	if lonJP == lonCN && latJP == latCN {
+		t.Fatal("the map did not move when the exit changed country")
+	}
+	// The projection window must actually contain the focus, or the marker is
+	// painted outside the card.
+	v := u.mapWindow()
+	if lonJP < v.lon0 || lonJP > v.lon1 || latJP < v.lat0 || latJP > v.lat1 {
+		t.Fatalf("the focus (%v,%v) is outside its own map window %+v", lonJP, latJP, v)
+	}
+	// 定位 switches to the whole world, which must contain any focus.
+	m.mapWorld = true
+	if w := u.mapWindow(); w.lon1-w.lon0 < 350 {
+		t.Fatalf("world view spans only %v degrees", w.lon1-w.lon0)
+	}
+}
+
 func TestMapOnlyPlotsKnownCountries(t *testing.T) {
 	if _, _, ok := countryLonLat("ZZ"); ok {
 		t.Error("an unknown country must not resolve to a position")

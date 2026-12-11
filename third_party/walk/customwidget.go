@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+//go:build windows
 // +build windows
 
 package walk
@@ -38,6 +39,12 @@ type CustomWidget struct {
 	invalidatesOnResize bool
 	paintMode           PaintMode
 	charFunc            func(rune)
+
+	// Cached double-buffer surface: a compatible DC and its bitmap, rebuilt
+	// only when the widget's size changes. See bufferedPaint.
+	bufDC      win.HDC
+	bufBMP     win.HBITMAP
+	bufW, bufH int32
 }
 
 // SetCharFunc installs a handler for WM_CHAR: the translated character stream
@@ -171,6 +178,9 @@ func (cw *CustomWidget) WndProc(hwnd win.HWND, msg uint32, wParam, lParam uintpt
 			return 1
 		}
 
+	case win.WM_DESTROY:
+		cw.releaseBuffer()
+
 	case win.WM_PRINTCLIENT:
 		win.SendMessage(hwnd, win.WM_PAINT, wParam, lParam)
 
@@ -206,25 +216,13 @@ func (cw *CustomWidget) WndProc(hwnd win.HWND, msg uint32, wParam, lParam uintpt
 }
 
 // bufferedPaint draws widget on a memory buffer. updateBounds are in native pixels.
+//
+// XEHN patch: the DC and its compatible bitmap are CACHED, not rebuilt per
+// frame. Creating a 2050x1146 compatible bitmap costs ~9 MB of allocation and
+// 20-40 ms of zeroing; doing that on every WM_PAINT is why a single frame was
+// logged at 316 ms and why clicks queued behind frames. Both are recreated only
+// when the surface size changes, and released by releaseBuffer on WM_DESTROY.
 func (cw *CustomWidget) bufferedPaint(canvas *Canvas, updateBounds Rectangle) error {
-	hdc := win.CreateCompatibleDC(canvas.hdc)
-	if hdc == 0 {
-		return newError("CreateCompatibleDC failed")
-	}
-	defer win.DeleteDC(hdc)
-
-	buffered := Canvas{hdc: hdc, doNotDispose: true}
-	if _, err := buffered.init(); err != nil {
-		return err
-	}
-	// XEHN patch: the buffered canvas is abandoned each frame, so any metafile
-	// MeasureTextPixels lazily creates on it (measureTextMetafile) was never
-	// closed/deleted — one enhanced metafile (GDI handle + memory) leaked per
-	// repaint until the process hit its 10000-handle GDI quota and all drawing
-	// failed. Dispose releases that metafile; doNotDispose keeps the DC owned by
-	// the DeleteDC defer above.
-	defer buffered.Dispose()
-
 	w, h := int32(updateBounds.Width), int32(updateBounds.Height)
 	if w < 1 {
 		w = 1
@@ -232,13 +230,43 @@ func (cw *CustomWidget) bufferedPaint(canvas *Canvas, updateBounds Rectangle) er
 	if h < 1 {
 		h = 1
 	}
-	hbmp := win.CreateCompatibleBitmap(canvas.hdc, w, h)
-	if hbmp == 0 {
-		return lastError("CreateCompatibleBitmap failed")
+	// The cached surface must cover the whole widget, not just this frame's
+	// dirty rectangle: a partial-buffer would clip anything drawn outside it.
+	full := cw.BoundsPixels()
+	fw, fh := int32(full.Width), int32(full.Height)
+	if fw < w {
+		fw = w
 	}
-	defer win.DeleteObject(win.HGDIOBJ(hbmp))
+	if fh < h {
+		fh = h
+	}
 
-	oldbmp := win.SelectObject(buffered.hdc, win.HGDIOBJ(hbmp))
+	if cw.bufDC == 0 || cw.bufBMP == 0 || cw.bufW != fw || cw.bufH != fh {
+		cw.releaseBuffer()
+		hdc := win.CreateCompatibleDC(canvas.hdc)
+		if hdc == 0 {
+			return newError("CreateCompatibleDC failed")
+		}
+		hbmp := win.CreateCompatibleBitmap(canvas.hdc, fw, fh)
+		if hbmp == 0 {
+			win.DeleteDC(hdc)
+			return lastError("CreateCompatibleBitmap failed")
+		}
+		cw.bufDC, cw.bufBMP, cw.bufW, cw.bufH = hdc, hbmp, fw, fh
+	}
+
+	buffered := Canvas{hdc: cw.bufDC, doNotDispose: true}
+	if _, err := buffered.init(); err != nil {
+		return err
+	}
+	// XEHN patch: the buffered canvas is reused each frame, so any metafile
+	// MeasureTextPixels lazily creates on it (measureTextMetafile) must be
+	// released — one enhanced metafile (GDI handle + memory) per repaint until
+	// the process hit its 10000-handle quota and all drawing failed. Dispose
+	// releases that metafile; doNotDispose keeps the DC, which is now cached.
+	defer buffered.Dispose()
+
+	oldbmp := win.SelectObject(buffered.hdc, win.HGDIOBJ(cw.bufBMP))
 	if oldbmp == 0 {
 		return newError("SelectObject failed")
 	}
@@ -262,6 +290,20 @@ func (cw *CustomWidget) bufferedPaint(canvas *Canvas, updateBounds Rectangle) er
 	}
 
 	return err
+}
+
+// releaseBuffer frees the cached paint surface. Called on size change (to
+// rebuild) and on WM_DESTROY (to return the handles).
+func (cw *CustomWidget) releaseBuffer() {
+	if cw.bufDC != 0 {
+		win.DeleteDC(cw.bufDC)
+		cw.bufDC = 0
+	}
+	if cw.bufBMP != 0 {
+		win.DeleteObject(win.HGDIOBJ(cw.bufBMP))
+		cw.bufBMP = 0
+	}
+	cw.bufW, cw.bufH = 0, 0
 }
 
 func (*CustomWidget) CreateLayoutItem(ctx *LayoutContext) LayoutItem {

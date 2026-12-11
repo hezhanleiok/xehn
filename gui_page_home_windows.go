@@ -370,10 +370,11 @@ func (u *natUI) ringFraction(t float64, connected, connecting, winding, failed b
 	case winding:
 		return 0.30, top
 	case connecting:
-		// Grows and shrinks between 18% and 62% while slowly travelling, which
-		// is unmistakably "working" without claiming a progress it does not have.
-		ph := 0.5 + 0.5*math.Sin(2*math.Pi*t/1.6)
-		return 0.18 + 0.44*ph, top + math.Mod(t*70, 360)
+		// A constant-length arc travelling at constant speed. The previous
+		// version modulated the length with a sine AND rotated the start, so the
+		// arc visibly rocked back and forth ("正一下倒一下"); a fixed sweep that
+		// only rotates reads as a spinner, which is what an unpriced wait is.
+		return 0.30, top + math.Mod(t*220, 360)
 	default:
 		// Idle draws NO arc. The mock's idle frame has an 88/392 dash, but on
 		// screen it reads as "a fifth of the way connected" on a button that is
@@ -485,10 +486,9 @@ func (u *natUI) paintInfoBar(c *walk.Canvas, g homeGeo) {
 	capY := g.infoY + g.infoH/2 - 16
 	valY := capY + capH2 + 6
 
-	// Cell 1: exit IP (the LAN address while idle), with a copy affordance.
-	// Text and icon are laid out as ONE centred group: centring the text inside
-	// a box that was then given a right-edge icon put the icon on top of the
-	// last digits, which read as a dark blot over the address.
+	// Cell 1: exit IP (the LAN address while idle). The mock draws the address
+	// alone; the copy affordance is the whole cell's click target, so no icon
+	// sits next to the digits (it read as a smudge on the address).
 	cellX := g.x
 	ipLabel := tr("本机 IP")
 	if u.m.connected {
@@ -503,14 +503,7 @@ func (u *natUI) paintInfoBar(c *walk.Canvas, g homeGeo) {
 		if len(ip) > 20 {
 			font = u.f.fmono
 		}
-		tw := float64(u.measure(c, ip, font)) / u.k
-		const (
-			iconS = 10.0
-			iconG = 6.0
-		)
-		gx := cellX + (cw-(tw+iconG+iconS))/2
-		u.textL(c, ip, font, th.text, u.r(gx, valY, tw+2, 20))
-		u.icon(c, "copy", gx+tw+iconG, valY+(20-iconS)/2, iconS, th.faint)
+		u.textC(c, ip, font, th.text, u.r(cellX, valY, cw, 20))
 		u.addSpot("copyip", u.r(cellX, g.infoY, cw, g.infoH), true)
 	}
 
@@ -734,28 +727,42 @@ func (u *natUI) paintMapList(c *walk.Canvas, x, y, w, h float64, countries map[s
 // re-centres on the node you are actually exiting through.
 type mapView struct{ lon0, lon1, lat0, lat1 float64 }
 
-// mapFocus is the point the zoom and 定位 centre on: the active node's country,
-// or the middle of the world when nothing is up.
+// mapFocus is the point the map is centred on, and it follows the session: the
+// EXIT country once a tunnel is up, the machine's own country before that. That
+// is the whole point of the panel — connecting must visibly move the map from
+// "here" to "there", and a map that never moves is a picture, not a map.
+//
+// It deliberately does not fall back to m.status.Country while disconnected:
+// that field still holds the previous session's exit, which is how the info bar
+// once claimed "192.168.x.x · 美国".
 func (u *natUI) mapFocus() (float64, float64) {
 	cc, _ := u.displayGeo()
-	if cc == "" {
-		cc = u.m.status.Country
+	if !u.m.connected {
+		// displayGeo already returns the local country while idle; only look at
+		// the exit when a tunnel is actually up.
+		cc = u.m.localCC
 	}
 	if lon, lat, ok := countryLonLat(cc); ok {
 		return lon, lat
 	}
-	return 0, 20
+	return 15, 25 // middle of the populated world, not the empty Pacific
 }
 
 func (u *natUI) mapWindow() mapView {
-	zoom := 1.0
+	// The map is always framed on the focus country — 1.8x is the default view,
+	// so the exit moving shows up as the land sliding under the marker instead
+	// of a dot moving across a world that fills the card anyway. 定位 drops back
+	// to the whole world.
+	zoom := 1.8
 	switch u.m.mapZoom {
-	case 1:
+	case 0:
 		zoom = 1.8
+	case 1:
+		zoom = 2.6
 	case 2:
-		zoom = 2.8
+		zoom = 3.6
 	}
-	if zoom <= 1 {
+	if u.m.mapWorld {
 		return mapView{-180, 180, -58, 84}
 	}
 	flon, flat := u.mapFocus()
@@ -1651,13 +1658,18 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 // vpnPoolLogPanelH is the height the refresh log needs right now. Zero hides
 // the panel entirely: an idle picker with nothing to say must not carry an
 // empty box, which is what makes a popover look unfinished.
+// vpnPoolLogPanelH is the height of the refresh tail: ONE line, always.
+//
+// It used to grow a row per step (5-8 rows on a real refresh), which pushed the
+// country list down by more than 100px every time the button was pressed — the
+// list visibly jumped and the popup had to be re-read. A single line with the
+// newest step answers "is it still working?" without moving anything.
 func (u *natUI) vpnPoolLogPanelH() float64 {
-	n := len(u.m.vpnPoolLog)
-	if n == 0 {
+	if len(u.m.vpnPoolLog) == 0 {
 		return 0
 	}
 	const lineH = 15.0
-	return 8 + float64(n)*lineH + 4
+	return 8 + lineH + 4
 }
 
 // vpnPoolLogPanel draws the 刷新节点 progress tail directly under the probe
@@ -1668,16 +1680,16 @@ func (u *natUI) vpnPoolLogPanel(c *walk.Canvas, x, y, w, h float64) {
 	const lineH = 15.0
 	box := u.r(x+16, y+2, w-32, h-6)
 	u.fillRound(c, th.inset, box, 6)
-	ly := y + 6
-	for _, ln := range u.m.vpnPoolLog {
-		col := th.dim
-		if ln.err {
-			col = th.bad
-		}
-		u.txt(c, x+26, ly, 46, lineH, ln.at.Format("15:04:05"), u.f.f8, th.faint)
-		u.txt(c, x+76, ly, w-76-26, lineH, ln.text, u.f.f8, col)
-		ly += lineH
+	// Newest step only. The full history is on the 日志 page; here it is a
+	// status line, not a transcript.
+	ln := u.m.vpnPoolLog[len(u.m.vpnPoolLog)-1]
+	col := th.dim
+	if ln.err {
+		col = th.bad
 	}
+	ly := y + 5
+	u.txt(c, x+26, ly, 46, lineH, ln.at.Format("15:04:05"), u.f.f8, th.faint)
+	u.txt(c, x+76, ly, w-76-26, lineH, oneLine(ln.text, 90), u.f.f8, col)
 }
 
 // vpnProbeProgressRow sits directly under the 延迟测试 button. It shows the

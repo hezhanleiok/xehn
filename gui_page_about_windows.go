@@ -132,7 +132,7 @@ func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
 	// is still there after the notice has been dismissed. Only drawn when the
 	// stack above it left room — a clipped licence line is worse than none.
 	fy := cy + aboutGap + 4
-	if fy+20 <= y+shellBodyH {
+	if fy+20 <= y+u.bodyH() {
 		u.txt(c, x+2, fy, w-4, 18,
 			tr("本软件开源免费，仅供学习交流使用，禁止售卖！"), u.f.f9, th.faint)
 	}
