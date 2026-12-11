@@ -566,6 +566,12 @@ type natUI struct {
 	// fields make the client log that difference itself.
 	geomFrames int
 	geomLastH  int
+
+	// classBrush is the HBRUSH currently installed as the window class's
+	// background (a raw GDI handle: walk does not expose brush handles). The
+	// class owns it; this field exists so a palette change can release the old
+	// one instead of leaking a handle per theme switch.
+	classBrush uintptr
 }
 
 // s scales a length (width, height, radius) from the design grid to pixels.

@@ -541,3 +541,49 @@ func (u *natUI) diagGeometry(tag string) {
 		www, www2, wx, wy, nw, nh, u.surfaceW, u.surfaceH, u.k, capH,
 		cliH-www2)
 }
+
+// installCanvasClassBackground replaces the window class's background brush with
+// the canvas colour.
+//
+// This is the last line of defence for the bottom band, and the only one that
+// acts BEFORE the first paint instead of after it. walk registers its window
+// classes with a white (COLOR_WINDOW) brush, so any pixel the custom widget does
+// not cover is painted WHITE by the system — which is why the band was pure
+// rgb(255,255,255) in the dark theme, a colour that exists nowhere in the
+// palette.
+//
+// SetClassLongPtrW writes the class brush, which affects the whole process and
+// every frame painted from then on, including the very first one. A class brush
+// cannot be per-instance, so the other windows of the same class (the overlays)
+// get the same colour — they paint their own surfaces anyway.
+func (u *natUI) installCanvasClassBackground() {
+	if u.mw == nil {
+		return
+	}
+	hwnd := uintptr(u.mw.Handle())
+	// GCLP_HBRBACKGROUND is -10; as uintptr that is all-ones minus nine.
+	const gclpHBRBackground = ^uintptr(9)
+	r, g, b := th.window.R(), th.window.G(), th.window.B()
+	// COLORREF is 0x00BBGGRR.
+	colorRef := uintptr(uint32(r) | uint32(g)<<8 | uint32(b)<<16)
+	gdi32 := windows.NewLazySystemDLL("gdi32.dll")
+	brush, _, _ := gdi32.NewProc("CreateSolidBrush").Call(colorRef)
+	if brush == 0 {
+		return
+	}
+	user32 := windows.NewLazySystemDLL("user32.dll")
+	prev, _, _ := user32.NewProc("SetClassLongPtrW").
+		Call(hwnd, gclpHBRBackground, brush)
+	if prev == 0 {
+		gdi32.NewProc("DeleteObject").Call(brush)
+		return
+	}
+	// The class now owns `brush`; the previous one is released so a theme change
+	// does not leak a handle per switch. Leaking the CURRENT brush is required —
+	// deleting it would leave the class with a dangling handle and the system
+	// would fall back to... white, which is the bug.
+	if u.classBrush != 0 {
+		gdi32.NewProc("DeleteObject").Call(u.classBrush)
+	}
+	u.classBrush = brush
+}

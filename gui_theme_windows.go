@@ -208,6 +208,9 @@ func (u *natUI) applyTheme() {
 		if br, err := walk.NewSolidColorBrush(th.window); err == nil {
 			u.mw.SetBackground(br)
 		}
+		// And the CLASS brush, which is what the system paints uncovered pixels
+		// with — the source of the pure-white band that survived three attempts.
+		u.installCanvasClassBackground()
 	}
 	setDarkTitleBar(u.mw, darkNow(u.m.set))
 	u.setFrameColor()
