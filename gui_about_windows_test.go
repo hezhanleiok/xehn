@@ -10,19 +10,27 @@ import "testing"
 // rather than a path on this disk.
 
 func TestAboutLayoutFitsBody(t *testing.T) {
-	// Measure against the real window height, not the 700 grid: bodyH() is what
-	// the page actually gets, and it is shorter than the grid whenever the
-	// window opens below 700 design units.
-	u := &natUI{dh: 700, m: newNatModel()}
+	// The mock draws the About page at 1440x900 with overflow:hidden: the hero
+	// plus two groups are visible and the rest is clipped, deliberately (the
+	// real page scrolls). What must hold here is that the page is not so tall
+	// that the hero itself gets clipped, and not so short that it is empty.
+	u := &natUI{dh: 900, m: newNatModel()}
 	total := u.aboutContentH()
 	body := u.bodyH()
-	// The footer line is drawn only when it fits; the stack itself must leave
-	// room for it at the default grid, or the licence sentence disappears.
-	if total+aboutGap+4+18 > body {
-		t.Fatalf("about content is %v tall plus the footer, body is %v: the stack overruns", total, body)
+	if aboutHeroH > body {
+		t.Fatalf("the hero alone (%v) does not fit the body (%v)", aboutHeroH, body)
 	}
-	if total < body*0.5 {
+	if total < body*0.9 {
 		t.Fatalf("about content is only %v of a %v body: the page is mostly empty", total, body)
+	}
+	// The first group must be reachable without scrolling.
+	groups := u.aboutGroups()
+	if len(groups) == 0 {
+		t.Fatal("no groups")
+	}
+	first := aboutHeroH + aboutGap + aboutCapH + aboutCapGap + float64(len(groups[0].rows))*aboutRowH
+	if first > body {
+		t.Fatalf("the hero plus the first group ends at %v, past the body %v", first, body)
 	}
 }
 

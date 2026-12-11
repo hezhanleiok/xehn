@@ -11,19 +11,19 @@ func TestDefaultClientSize(t *testing.T) {
 		workW, workH, fw, fh int32
 		wantW, wantH         int32
 	}{
-		// Roomy 100% screen: the preferred 1280x860 logical window.
-		{"96dpi", 96, 1920, 1040, 16, 16, 1280, 860},
-		// 150%: width hits the preferred 1920, height is capped at 85%.
-		{"144dpi", 144, 2560, 1504, 24, 24, 1920, 1258},
-		// 200% on a big screen: both axes capped by the work area, independently.
+		// Roomy 100% screen: the mock's own 1440x900, which is also the
+		// family standard for a Windows client of this kind.
+		{"96dpi", 96, 1920, 1040, 16, 16, 1440, 870},
+		// 150%: 1440 at 1.5 is 2160, so the work area's 80% cap wins.
+		{"144dpi", 144, 2560, 1504, 24, 24, 2029, 1258},
+		// 200% on a big screen: both axes capped by the work area.
 		{"192dpi-capped", 192, 2560, 1504, 24, 24, 2029, 1258},
-		// 200% on 1080p: the 80%/85% caps fall below the logical floor, so the
-		// floor wins and the window opens at 880x560 logical.
-		{"192dpi-1080p", 192, 1920, 1080, 24, 24, 1760, 1056},
-		// Small laptop: width is lifted to the 880 logical floor.
-		{"96dpi-small", 96, 1024, 768, 16, 16, 880, 639},
+		// 200% on 1080p: the caps fall below the 960x600 logical floor.
+		{"192dpi-1080p", 192, 1920, 1080, 24, 24, 1896, 1056},
+		// Small laptop: width is lifted to the 960 logical floor.
+		{"96dpi-small", 96, 1024, 768, 16, 16, 960, 639},
 		// Tiny screen: the floor gives way to the physical work area.
-		{"96dpi-tiny", 96, 800, 600, 16, 16, 784, 560},
+		{"96dpi-tiny", 96, 800, 600, 16, 16, 784, 584},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

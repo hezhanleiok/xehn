@@ -12,8 +12,12 @@ import (
 )
 
 const (
-	designW = 1080.0
-	designH = 700.0 + capH
+	// The design grid is the mock, 1:1: one design unit is one mock CSS pixel,
+	// which is also one DIP. That is the whole point — the mock is authored at
+	// 1440x900 CSS px, so 1440x900 DIPs reproduces it exactly, and a font that
+	// is 15px in the mock is 15/96 inch on screen at any DPI.
+	designW = 1440.0
+	designH = 900.0
 )
 
 // The window is adaptive: it opens near 1280x860 logical pixels, resizes freely
@@ -21,17 +25,20 @@ const (
 // one fixed ratio. These are the preferred startup size and the smallest layout
 // the pages support, all in 96-DPI logical pixels.
 const (
-	defaultW = 1280.0
-	defaultH = 860.0
-	minW     = 880.0
-	minH     = 560.0
+	// The mock's own aspect ratio (16:10), which is also what a Windows client
+	// of this family uses. The window opens at the design size where the work
+	// area allows it, and shrinks from there.
+	defaultW = 1440.0
+	defaultH = 900.0
+	minW     = 960.0
+	minH     = 600.0
 )
 
 // The window has no OS caption: the reference draws only three round buttons in
 // the top-right corner over the same background as the page, and no title text
 // on the left. capH is that band, in design units; every page is offset below it
 // (see natUI.sy), so nothing has to know the caption exists.
-const capH = 34.0
+const capH = 34.0  // the mock's caption band, in design units (= CSS px)
 
 // Caption button metrics: three 46x34 hit areas flush with the right edge.
 const (

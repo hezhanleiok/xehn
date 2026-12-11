@@ -21,16 +21,17 @@ import (
 // QUIC 拦截) because "is it on?" is a fair question, and answers it in place
 // rather than sending them to a page that no longer exists.
 const (
-	setCardGap   = 15.0 // caption + gap between two groups
-	setCapH      = 12.0 // the group caption above a card
-	setRowH      = 37.5
-	setGroupGap  = 6.0
-	setRowPadX   = 13.5
-	setCtrlW     = 171.0 // widest control; narrower rows shrink only the box
-	setCtrlH     = 25.5
-	setFieldWide = 132.0
-	setFieldMid  = 111.0
-	setFieldSlim = 81.0
+	// The mock's own numbers (1440 grid, 1:1): 20 / 16 / 50 / 8 / 18 / 228 / 34.
+	setCardGap   = 20.0 // caption + gap between two groups
+	setCapH      = 16.0 // the group caption above a card
+	setRowH      = 50.0
+	setGroupGap  = 8.0
+	setRowPadX   = 18.0
+	setCtrlW     = 228.0 // widest control; narrower rows shrink only the box
+	setCtrlH     = 34.0
+	setFieldWide = 176.0
+	setFieldMid  = 148.0
+	setFieldSlim = 108.0
 )
 
 // setRow describes one row of the settings column. kind picks the control, and

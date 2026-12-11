@@ -367,11 +367,16 @@ type natUI struct {
 	ox, oy int
 	dw, dh float64
 	winW   float64
-	// surfaceH is the painted surface's height in DEVICE pixels, recorded by
-	// paint. The rail and its version line hang off the real surface, not off
-	// the form's client rectangle (which is briefly shorter right after the
-	// caption strip is applied).
+	// surfaceW/surfaceH are the painted surface's size in DEVICE pixels,
+	// recorded by paint. The rail and its version line hang off the real
+	// surface, not off the form's client rectangle (which is briefly shorter
+	// right after the caption strip is applied). The offscreen renderer sets
+	// them before painting, because it has no form to ask.
+	surfaceW int
 	surfaceH int
+	// forceDPI pins the paint DPI for the offscreen renderer; zero means "ask
+	// the canvas", which is what a real window does.
+	forceDPI int
 	// nodesHeadLeft is where the node page's head tools may start drawing: the
 	// title and the mode switch end here. The tool group is laid out right to
 	// left and stops at this edge, so a narrow window drops a tool rather than
@@ -675,31 +680,7 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	// straight into the ladder is what made every label a third too large. The
 	// floor is 7pt: below that Chinese glyphs turn to mush even though the mock
 	// asks for it.
-	u.fonts = []fontSpec{
-		{&u.f.f8, uiFont, 7, 0},                // 11px caption / hint
-		{&u.f.f9, uiFont, 7, 0},                // 12.5px label, list text
-		{&u.f.f10, uiFont, 8, 0},               // 13.5px body
-		{&u.f.f10b, uiFont, 8, walk.FontBold},  // 13.5px body, emphasised
-		{&u.f.f11b, uiFont, 8, walk.FontBold},  // 14px card title
-		{&u.f.f12b, uiFont, 8, walk.FontBold},  // 15px stat value, tab
-		{&u.f.f12, uiFont, 7, 0},               // 12.5px small
-		{&u.f.f13, uiFont, 7, 0},               // 13px sidebar status
-		{&u.f.f13b, uiFont, 8, walk.FontBold},  // 15px brand, button word
-		{&u.f.f14, uiFont, 8, 0},               // 15px list row name
-		{&u.f.f15, uiFont, 10, 0},              // 17px nav labels
-		{&u.f.f15b, uiFont, 11, walk.FontBold}, // 20px page title
-		{&u.f.f16b, uiFont, 10, walk.FontBold}, // 17px sidebar item
-		{&u.f.f17, uiFont, 10, 0},              // 17px node table rows
-		{&u.f.f17b, uiFont, 11, walk.FontBold}, // 19px big value (IP, rate, ms)
-		{&u.f.f18b, uiFont, 11, walk.FontBold}, // 20px display
-		{&u.f.f22b, uiFont, 12, walk.FontBold}, // 22px display, large
-		{&u.f.f25b, uiFont, 15, walk.FontBold}, // 26px hero
-		{&u.f.f30b, uiFont, 17, walk.FontBold}, // 30px hero, large
-		{&u.f.fmono, "Consolas", 7, 0},         // 12px mono
-		{&u.f.fmonoM, "Consolas", 7, 0},        // 12.5px mono (log rows, latency)
-		{&u.f.fmonoL, "Consolas", 9, 0},        // 16px mono (session clock)
-		{&u.f.fmonoV, "Consolas", 11, 0},       // 19px mono (IP / ms / rates)
-	}
+	u.fonts = defaultFontSpecs(u)
 	if err := u.rebuildFonts(1); err != nil {
 		mw.Dispose()
 		return err
@@ -3912,6 +3893,11 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	frameOK := false
 	defer func() {
 		if rec := recover(); rec != nil {
+			// Test hook: an offscreen renderer needs the stack, not a swallowed
+			// panic. Never set in a shipped run.
+			if os.Getenv("XEHN_RENDER") != "" {
+				panic(rec)
+			}
 			paintPanics++
 			if paintPanics <= 3 {
 				u.appendLog(fmt.Sprintf("界面绘制异常（已跳过该帧）: %v", rec), 2, false, false)
@@ -3926,7 +3912,18 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 			}
 		}
 	}()
-	b := u.mw.ClientBoundsPixels()
+	// b is the rectangle this frame must cover. Normally it is the form's client
+	// area; the offscreen renderer (gui_render_test.go) has no form, so the
+	// surface it was told to paint into is used instead. Reading through the
+	// nil pointer here panicked, the deferred recover swallowed it, and every
+	// offscreen frame came out pure black — which is how "I can't see the bug"
+	// turned into shipping it twice.
+	var b walk.Rectangle
+	if u.mw != nil {
+		b = u.mw.ClientBoundsPixels()
+	} else {
+		b = walk.Rectangle{Width: u.surfaceW, Height: u.surfaceH}
+	}
 	// The surface this paint owns is the WIDGET's, not the form's. They differ
 	// for exactly one moment — right after stripCaptionBar removes WS_CAPTION
 	// the client area grows and the widget is re-fitted on the next
@@ -3968,6 +3965,13 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	if dpi <= 0 {
 		dpi = 96
 	}
+	// The offscreen renderer has no monitor to ask, and a compatible DC reports
+	// the desktop's DPI — not the 200% the frame is meant to represent. Without
+	// this override the frame was laid out at k=1 and only covered the top-left
+	// 1080x700 of a 2050x1146 surface (which looked like "half black").
+	if u.forceDPI > 0 {
+		dpi = u.forceDPI
+	}
 	u.k = float64(dpi) / 96.0
 	u.ox = 0
 	u.oy = 0
@@ -3975,7 +3979,7 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	// sidebar paint so only paintShell's page body ever moves.
 	u.ax, u.ay = 0, 0
 	u.winW = float64(pxW) / u.k
-	u.surfaceH = pxH
+	u.surfaceW, u.surfaceH = pxW, pxH
 	u.dw = u.winW
 	u.dh = float64(pxH)/u.k - capH
 	// Type follows the DISPLAY, never the window. The old code shrank k by
@@ -4648,3 +4652,46 @@ func sizeText(b int64) string {
 // its version line) use it instead of the form's client rectangle, which can be
 // one caption shorter during the first frames.
 func (u *natUI) surfacePxH() int { return u.surfaceH }
+
+// defaultFontSpecs is the one type ramp: sizes are the mock's CSS pixels times
+// 0.5625 (0.75 to the 1080 grid, 0.75 more from pixels to points), floored at
+// 7pt so Chinese glyphs stay legible. It lives in its own function so the
+// offscreen renderer builds exactly the faces the window does.
+func defaultFontSpecs(u *natUI) []fontSpec {
+	// One design unit is one mock pixel; one Windows point is 4/3 of those. So a
+	// face the mock draws at Npx is NewFont(N*3/4). The ladder used to multiply
+	// by 0.75 TWICE (mock px -> 1080 grid, then grid px -> points), which is why
+	// every label came out at 56% of the approved size even at 100% scaling.
+	pt := func(mockPx float64) int {
+		v := int(math.Round(mockPx * 0.75))
+		if v < 7 {
+			v = 7
+		}
+		return v
+	}
+	return []fontSpec{
+		{&u.f.f8, uiFont, pt(11), 0},                  // caption / hint
+		{&u.f.f9, uiFont, pt(12.5), 0},                // label, list text
+		{&u.f.f10, uiFont, pt(13.5), 0},               // body
+		{&u.f.f10b, uiFont, pt(13.5), walk.FontBold},  // body, emphasised
+		{&u.f.f11b, uiFont, pt(14.5), walk.FontBold},  // card title
+		{&u.f.f12b, uiFont, pt(15), walk.FontBold},    // stat value, tab
+		{&u.f.f12, uiFont, pt(12.5), 0},               // small
+		{&u.f.f13, uiFont, pt(13), 0},                 // sidebar status
+		{&u.f.f13b, uiFont, pt(15), walk.FontBold},    // brand, button word
+		{&u.f.f14, uiFont, pt(15), 0},                 // list row name
+		{&u.f.f15, uiFont, pt(17), 0},                 // nav labels
+		{&u.f.f15b, uiFont, pt(20), walk.FontBold},    // page title
+		{&u.f.f16b, uiFont, pt(17), walk.FontBold},    // sidebar item
+		{&u.f.f17, uiFont, pt(17), 0},                 // node table rows
+		{&u.f.f17b, uiFont, pt(19), walk.FontBold},    // big value (IP, rate, ms)
+		{&u.f.f18b, uiFont, pt(20), walk.FontBold},    // display
+		{&u.f.f22b, uiFont, pt(22), walk.FontBold},    // display, large
+		{&u.f.f25b, uiFont, pt(26), walk.FontBold},    // hero
+		{&u.f.f30b, uiFont, pt(30), walk.FontBold},    // hero, large
+		{&u.f.fmono, "Consolas", pt(12), 0},           // small mono
+		{&u.f.fmonoM, "Consolas", pt(12.5), 0},        // log rows, latency
+		{&u.f.fmonoL, "Consolas", pt(16), 0},          // session clock
+		{&u.f.fmonoV, "Consolas", pt(19), 0},          // IP / ms / rates
+}
+}

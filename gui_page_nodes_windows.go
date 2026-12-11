@@ -743,7 +743,7 @@ type nodeCols struct {
 func nodeColsFor(w float64) nodeCols {
 	// Fixed: the flag well and the pin well. Everything else shares the rest in
 	// the mock's ratio (262:206:188:186:150 at 1440 wide).
-	c := nodeCols{flag: 25.5, pin: 33}
+	c := nodeCols{flag: 34, pin: 44}
 	rest := w - c.flag - c.pin
 	if rest < 320 {
 		rest = 320
@@ -768,15 +768,15 @@ func (u *natUI) paintNodes(c *walk.Canvas) {
 	sub := u.m.set.ConnMode == "subscription"
 
 	u.cardPlain(c, x, y, w, h)
-	headH := 28.5
+	headH := 38.0
 	u.paintNodeTableHead(c, x, y, w, headH, sub)
 	u.hline(c, x+1, y+headH, w-2, th.line)
 
-	filterH := 30.0
+	filterH := 40.0
 	u.paintNodeFilterRow(c, x, y+headH, w, filterH, sub)
 	u.hline(c, x+1, y+headH+filterH, w-2, th.line)
 
-	footH := 22.5
+	footH := 30.0
 	bodyY := y + headH + filterH
 	bodyH := h - headH - filterH - footH
 	if bodyH < 40 {
@@ -791,27 +791,27 @@ func (u *natUI) paintNodes(c *walk.Canvas) {
 // action buttons, laid out right to left from the head's right edge.
 func (u *natUI) paintNodesHeadTools(c *walk.Canvas, x, w float64) {
 	sub := u.m.set.ConnMode == "subscription"
-	h := 25.5
-	y := 1.5
+	h := 34.0
+	y := 2.0
 
 	// Right to left: add (sub) / refresh / sort / 测速 / search / source pill.
 	rx := x + w
 	if sub {
-		bw := 25.5
+		bw := 34.0
 		rx -= bw
 		u.m.ctrlRect = walk.Rectangle{X: int(rx), Y: int(y), Width: int(bw), Height: int(h)}
 		u.headIconButton(c, rx, y, bw, "drop:addmenu", "add", true, th.accent, th.accentText)
 		rx -= 8
 	}
-	rx -= 25.5
+	rx -= 34.0
 	refreshID := "rescannow"
 	if sub {
 		refreshID = "subrefresh"
 	}
-	u.headIconButton(c, rx, y, 25.5, refreshID, "refresh", !u.m.working && !u.m.connecting, th.card, th.dim)
+	u.headIconButton(c, rx, y, 34.0, refreshID, "refresh", !u.m.working && !u.m.connecting, th.card, th.dim)
 	rx -= 8
-	rx -= 25.5
-	u.headIconButton(c, rx, y, 25.5, "nodesort:toggle", "list", true, th.card, th.dim)
+	rx -= 34.0
+	u.headIconButton(c, rx, y, 34.0, "nodesort:toggle", "list", true, th.card, th.dim)
 	rx -= 8
 
 	// 测速 button.
@@ -820,7 +820,7 @@ func (u *natUI) paintNodesHeadTools(c *walk.Canvas, x, w float64) {
 	if sub {
 		testID = "subdelay"
 	}
-	tw := float64(u.measure(c, testLabel, u.f.f10))/u.k + 25.5
+	tw := float64(u.measure(c, testLabel, u.f.f10))/u.k + 34
 	rx -= tw
 	enabled := !u.subDelayBusy.Load() && !u.m.working && !u.m.connecting
 	u.headButton(c, rx, y, tw, h, pageHeadAction{testID, testLabel, "bolt", false, enabled})
@@ -833,9 +833,9 @@ func (u *natUI) paintNodesHeadTools(c *walk.Canvas, x, w float64) {
 		left = x + 120
 	}
 	if rx-left > 150 {
-		sw := 150.0
+		sw := 250.0
 		if rx-left > 400 {
-			sw = 180
+			sw = 300
 		}
 		if rx-left-sw < 150 {
 			sw = rx - left - 8
@@ -935,7 +935,7 @@ var nodeRegions = []struct{ id, label string }{
 // paintNodeFilterRow is the chip row plus the two quick toggles and the sort
 // control.
 func (u *natUI) paintNodeFilterRow(c *walk.Canvas, x, y, w, h float64, sub bool) {
-	chipH := 19.5
+	chipH := 26.0
 	cy := y + (h-chipH)/2
 	cx := x + 14
 	for _, r := range nodeRegions {
@@ -1004,7 +1004,7 @@ func (u *natUI) paintNodeFilterRow(c *walk.Canvas, x, y, w, h float64, sub bool)
 
 // paintNodeRows draws the scrolling list.
 func (u *natUI) paintNodeRows(c *walk.Canvas, x, y, w, h float64, sub bool) {
-	const rowH = 39.0
+	const rowH = 52.0
 	rows := u.modeRows(sub)
 	if len(rows) == 0 {
 		msg := tr("无匹配节点")

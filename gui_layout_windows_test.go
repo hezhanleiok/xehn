@@ -20,20 +20,21 @@ import (
 // the hero was sized as a fraction of the window instead of the mock's fixed
 // 322, which pushed every line below it down and inflated the ring by 25%.
 func TestHomeMatchesTheMockGeometry(t *testing.T) {
-	u := &natUI{k: 1, dw: 1080, dh: 700, m: newNatModel()}
+	u := &natUI{k: 1, dw: 1440, dh: 900, m: newNatModel()}
 	g := u.homeLayout()
+	// The mock's own numbers, 1:1 — the grid IS the mock now.
 	cases := []struct {
 		name string
 		got  float64
 		want float64
 	}{
-		{"hero height", g.heroH, 241.5},
-		{"info bar height", g.infoH, 66},
-		{"ring diameter", g.ringSize, 127.5},
-		{"protocol pill width", g.ddW, 300},
-		{"protocol pill height", g.ddH, 34.5},
-		{"map head height", g.mapHeadH, 34.5},
-		{"gap between cards", g.infoY - (g.heroY + g.heroH), 9},
+		{"hero height", g.heroH, 322},
+		{"info bar height", g.infoH, 88},
+		{"ring diameter", g.ringSize, 170},
+		{"protocol pill width", g.ddW, 400},
+		{"protocol pill height", g.ddH, 46},
+		{"map head height", g.mapHeadH, 46},
+		{"gap between cards", g.infoY - (g.heroY + g.heroH), 12},
 	}
 	for _, c := range cases {
 		if math.Abs(c.got-c.want) > 0.01 {
@@ -42,8 +43,8 @@ func TestHomeMatchesTheMockGeometry(t *testing.T) {
 	}
 	// The failed state is the mock's 366-tall card, not the idle one plus slack.
 	u.m.connFail = true
-	if got := u.homeLayout().heroH; math.Abs(got-274.5) > 0.01 {
-		t.Errorf("failed-state hero height is %v, the mock draws 274.5", got)
+	if got := u.homeLayout().heroH; math.Abs(got-366) > 0.01 {
+		t.Errorf("failed-state hero height is %v, the mock draws 366", got)
 	}
 }
 

@@ -80,72 +80,68 @@ func (u *natUI) homeLayout() homeGeo {
 	g.wwarp = u.m.proto == protoWWarp
 
 	const (
-		// The mock's main column: padding 16/26/20 with a 12px gap, scaled by
-		// 0.75 onto this client's grid.
-		padTop    = 12.0
-		padBottom = 15.0
-		gap       = 9.0
+		// The mock's main column, 1:1: padding 16 / 26 / 20 with a 12px gap.
+		padTop    = 16.0
+		padBottom = 20.0
+		gap       = 12.0
 	)
-	// The hero and the info bar are FIXED heights in the mock (322 / 88 at 1440,
-	// i.e. 241.5 / 66 here) and the map absorbs the slack. Sizing the hero as a
-	// fraction of the window was the single biggest drift from the approved art:
-	// at 700 tall it drew a 304-tall card where the mock draws 241.5, which
-	// pushed every line under it down and left the ring 25% too large.
-	g.infoH = 66
+	// The hero and the info bar are the mock's fixed 322 / 88 and the map takes
+	// the slack. They are NOT fractions of the window: sizing the hero from the
+	// window pushed every line under it down whenever the window was taller
+	// than the mock, which is how the layouts drifted apart in the first place.
+	g.infoH = 88
 	g.heroY = padTop
-	g.heroH = 241.5
+	g.heroH = 322
 	if g.failed {
-		g.heroH = 274.5
+		g.heroH = 366
 	}
-	avail := u.dh - padTop - padBottom - g.infoH - 2*gap
-	// Very short windows cannot hold the poster stack at its mock size: give the
-	// map a floor and let the hero give way, never the other way round.
-	if maxHero := avail - 110; g.heroH > maxHero {
-		g.heroH = maxHero
+	// Short windows give way at the map, never at the hero.
+	if avail := u.dh - padTop - padBottom - g.infoH - 2*gap; g.heroH > avail-150 {
+		g.heroH = avail - 150
 	}
-	if g.heroH < 176 {
-		g.heroH = 176
+	if g.heroH < 200 {
+		g.heroH = 200
 	}
 
-	// Hero internals, straight from the mock: a 19px word line, a 12.5px line
+	// Hero internals, straight from the mock: a 19px state word, a 12.5px line
 	// 7 below it, the 170px key 14 under that, then the 400x46 pill 18 under the
 	// key. The failed state adds a 46px retry button 18 below the pill.
 	const (
-		wordH  = 19.5
-		gap1   = 5.0
-		subH   = 11.0
-		gap2   = 10.5
-		gap3   = 13.5
-		pillH  = 34.5
-		retryH = 34.5
-		retryG = 13.5
+		wordH  = 26.0
+		gap1   = 7.0
+		subH   = 14.0
+		gap2   = 14.0
+		gap3   = 18.0
+		pillH  = 46.0
+		retryH = 46.0
+		retryG = 18.0
 	)
 	overhead := wordH + gap1 + subH + gap2 + gap3 + pillH
 	if g.failed {
 		overhead += retryG + retryH
 		g.showRetry = true
 	}
-	ring := 127.5
+	ring := 170.0
 	if maxRing := g.heroH - overhead - 8; ring > maxRing {
 		ring = maxRing
 	}
-	if ring < 84 {
-		ring = 84
+	if ring < 110 {
+		ring = 110
 	}
 	g.ringSize = ring
-	g.ringW = math.Max(6, ring*0.0706) // the mock's 12 on a 170 circle
+	g.ringW = math.Max(8, ring*12.0/170.0) // the mock's 12 on a 170 circle
 	g.discR = ring/2 - g.ringW/2 - 1
 
 	stackH := overhead + ring
 	top := g.heroY + (g.heroH-stackH)/2
-	if top < g.heroY+4 {
-		top = g.heroY + 4
+	if top < g.heroY+6 {
+		top = g.heroY + 6
 	}
 	g.wordY, g.wordH = top, wordH
 	g.uptimeY, g.uptimeH = top+wordH+gap1, subH
 	g.discCY = top + wordH + gap1 + subH + gap2 + ring/2
 	g.ddH = pillH
-	g.ddW = math.Min(300, g.w-24)
+	g.ddW = math.Min(400, g.w-30)
 	g.ddX = g.cx - g.ddW/2
 	g.ddY = top + wordH + gap1 + subH + gap2 + ring + gap3
 	g.retryH = retryH
@@ -157,9 +153,9 @@ func (u *natUI) homeLayout() homeGeo {
 	if g.mapH < 96 {
 		g.mapH = 96
 	}
-	g.mapHeadH = 34.5
-	if g.mapH < 130 {
-		g.mapHeadH = 28
+	g.mapHeadH = 46
+	if g.mapH < 170 {
+		g.mapHeadH = 34
 	}
 	return g
 }
@@ -233,7 +229,7 @@ func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
 	case g.failed:
 		word, col = tr("连接失败"), th.bad
 	}
-	u.textC(c, word, u.f.f17, col, u.r(g.x, g.wordY, g.w, g.wordH))
+	u.textC(c, word, u.f.f17b, col, u.r(g.x, g.wordY, g.w, g.wordH))
 
 	// Second line: the session clock once up, the elapsed attempt while one is
 	// running, the last attempt's duration otherwise.
@@ -267,23 +263,23 @@ func (u *natUI) paintHomeLine(c *walk.Canvas, g homeGeo) {
 	box := u.r(g.x+16, g.uptimeY, g.w-32, g.uptimeH)
 	switch {
 	case u.m.connected && !connecting:
-		u.textC(c, clockText(sessionUptime(u.m.status)), u.f.fmono, th.faint, box)
+		u.textC(c, clockText(sessionUptime(u.m.status)), u.f.fmonoM, th.faint, box)
 	case connecting && !u.m.connected && !u.m.connectAt.IsZero():
 		d := time.Since(u.m.connectAt)
 		s := int64(d.Seconds())
-		u.textC(c, trf("用时 %02d:%02d", s/60, s%60), u.f.fmono, th.faint, box)
+		u.textC(c, trf("用时 %02d:%02d", s/60, s%60), u.f.fmonoM, th.faint, box)
 	case u.m.connected && connecting:
-		u.textC(c, tr("本次连接 ")+clockText(sessionUptime(u.m.status)), u.f.fmono, th.faint, box)
+		u.textC(c, tr("本次连接 ")+clockText(sessionUptime(u.m.status)), u.f.fmonoM, th.faint, box)
 	case g.failed:
 		line := trf("用时 %.1f 秒", u.m.connFailDur.Seconds())
 		if note := oneLine(u.m.connFailMsg, 46); note != "" {
 			line += " · " + note
 		}
-		u.textC(c, line, u.f.fmono, th.faint, box)
+		u.textC(c, line, u.f.fmonoM, th.faint, box)
 	case u.m.connFailDur > 0:
-		u.textC(c, trf("上次连接用时 %.1f 秒", u.m.connFailDur.Seconds()), u.f.fmono, th.faint, box)
+		u.textC(c, trf("上次连接用时 %.1f 秒", u.m.connFailDur.Seconds()), u.f.fmonoM, th.faint, box)
 	default:
-		u.textC(c, tr("点击圆形按键开始连接"), u.f.fmono, th.faint, box)
+		u.textC(c, tr("点击圆形按键开始连接"), u.f.fmonoM, th.faint, box)
 	}
 }
 

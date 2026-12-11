@@ -27,29 +27,26 @@ import (
 // rail keeps its width at every window size and the page column absorbs the
 // extra pixels instead.
 const (
-	// railW is the pane width: the mock draws 208 at 1440, which is exactly 156
-	// on this client's 1080-wide grid. It used to be widened to 176 to keep the
-	// old (larger) type from ellipsising; with the type ramp on the mock's scale
-	// the approved width fits again.
-	railW = 156.0
+	// railW is the pane width, straight from the mock: 208 at 1440.
+	railW = 208.0
 
-	// Page column padding: the mock's 26 / 20 / 16, scaled to 19.5 / 15 / 12.
-	shellPadX = 19.5
-	shellPadY = 12.0
+	// Page column padding: the mock's own 26 / 20 / 16.
+	shellPadX = 26.0
+	shellPadY = 16.0
 
 	// The page head band: a 20px title, a 12px subtitle on the same baseline,
 	// and the page's actions on the right edge. The body starts right below it.
-	shellHeadH = 28.5
-	shellBodyY = shellHeadH + 8
+	shellHeadH = 52.0
+	shellBodyY = shellHeadH + 11
 
 	// shellBodyFoot is the breathing room under a page's last card, so its
 	// shadow stays inside the window.
-	shellBodyFoot = 14.0
+	shellBodyFoot = 20.0
 
-	// Nav rows: 56 high and 7 apart at 1440, i.e. 42/5 here, at radius 10.
-	navRowH   = 42.0
-	navRowGap = 5.0
-	navRowR   = 8.0
+	// Nav rows: the mock's 56 high, 7 apart, radius 10.
+	navRowH   = 56.0
+	navRowGap = 7.0
+	navRowR   = 10.0
 )
 
 // sidebarW is the rail width. Constant on purpose: stepping it with the window
@@ -241,8 +238,8 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 
 	// Brand: the mark centred at the top, the wordmark under it. The mock's
 	// logo is 76 at 1440 (57 here) and the wordmark is 13px tracked out 2px.
-	const logoW = 57.0
-	brandTop := 15.0
+	const logoW = 76.0
+	brandTop := 20.0
 	u.drawLogo(c, (sw-logoW)/2, brandTop, logoW)
 	logoH := logoW * logoAspect
 	nameY := brandTop + logoH + 4
@@ -251,10 +248,10 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 	// Navigation. The active row is the only one with a backing; the rest are
 	// icon + label in --t2, brightening to --t1 on hover.
 	const (
-		navPadX = 9.0  // the mock's 12
-		navInX  = 12.0 // the row's own 16
-		navIcon = 16.5 // the mock's 22
-		navGap  = 10.5 // icon-to-label, the mock's 14
+		navPadX = 12.0 // the mock's page nav padding
+		navInX  = 16.0 // the row's own padding
+		navIcon = 22.0 // the mock's icon size
+		navGap  = 14.0 // icon-to-label
 	)
 	navY := nameY + 16 + 10
 	for i, n := range navItems {
@@ -275,9 +272,15 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 	}
 
 	// Foot: a hairline and the running version, centred — the mock's 42px band.
-	fullH := u.dh + capH
+	//
+	// footY is a DESIGN coordinate and every design y goes through sy(), which
+	// adds capH to reach the surface. Adding capH here as well pushed the whole
+	// band one title bar below the window, so the version line was clipped away
+	// on every size — the "侧栏没有版本号" report. Use the body height (dh already
+	// excludes the caption) and let sy() do the offset once.
+	fullH := u.dh
 	if b := u.surfacePxH(); b > 0 {
-		fullH = float64(b) / u.k
+		fullH = float64(b)/u.k - capH
 	}
 	footH := 31.5
 	footY := fullH - footH
