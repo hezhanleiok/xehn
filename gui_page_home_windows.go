@@ -85,64 +85,130 @@ func (u *natUI) homeLayout() homeGeo {
 		padBottom = 20.0
 		gap       = 12.0
 	)
-	// The hero and the info bar are the mock's fixed 322 / 88 and the map takes
-	// the slack. They are NOT fractions of the window: sizing the hero from the
-	// window pushed every line under it down whenever the window was taller
-	// than the mock, which is how the layouts drifted apart in the first place.
-	g.infoH = 88
+	// Vertical budget. The mock's 322 / 88 are the heights at ITS window
+	// (1440x900). Applying them as absolutes to a 1014x632 window made the hero
+	// 51% of the page instead of 36% and left the map a 90px sliver — the
+	// "启动按钮占的区域太大 / 地图被压缩没了" report.
+	//
+	// So the two fixed blocks keep the mock's PROPORTION and the map keeps a
+	// guaranteed share. Clamped at both ends: never so tall that the map dies,
+	// never so short that the ring and the pill do not fit.
+	avail := u.dh - padTop - padBottom
+	g.infoH = math.Round(avail * 0.098) // 88/900
+	if g.infoH < 64 {
+		g.infoH = 64
+	}
+	if g.infoH > 92 {
+		g.infoH = 92
+	}
 	g.heroY = padTop
-	g.heroH = 322
+	// 36% of the body, the mock's own ratio, but always leaving the map at
+	// least 26% of the page.
+	heroShare := avail * 0.358
 	if g.failed {
-		g.heroH = 366
+		heroShare = avail * 0.407
 	}
-	// Short windows give way at the map, never at the hero.
-	if avail := u.dh - padTop - padBottom - g.infoH - 2*gap; g.heroH > avail-150 {
-		g.heroH = avail - 150
+	if maxHero := avail - g.infoH - 2*gap - math.Max(avail*0.26, 150); heroShare > maxHero {
+		heroShare = maxHero
 	}
-	if g.heroH < 200 {
-		g.heroH = 200
-	}
+	g.heroH = math.Round(heroShare)
 
-	// Hero internals, straight from the mock: a 19px state word, a 12.5px line
-	// 7 below it, the 170px key 14 under that, then the 400x46 pill 18 under the
-	// key. The failed state adds a 46px retry button 18 below the pill.
-	const (
-		wordH  = 26.0
-		gap1   = 7.0
-		subH   = 14.0
-		gap2   = 14.0
-		gap3   = 18.0
-		pillH  = 46.0
-		retryH = 46.0
-		retryG = 18.0
-	)
-	overhead := wordH + gap1 + subH + gap2 + gap3 + pillH
+	// Hero internals, from the mock: a 26px state word, a 14px line 7 below it,
+	// the 170px key 14 under that, then the 400x46 pill 18 under the key. The
+	// failed state adds a 46px retry button 18 below the pill.
+	//
+	// The key is whatever is LEFT after the text lines, the pill and the gaps,
+	// so the stack always fits the card exactly. Gaps tighten first (they are
+	// decoration), the key shrinks second (it is the page's primary control).
+	const wordH, subH, pillH, retryH, retryG = 26.0, 14.0, 46.0, 46.0, 18.0
+	// heroPadB is the clearance the pill keeps from the card's bottom edge. The
+	// mock puts the pill 26 above it; anything under ~14 reads as touching.
+	heroPadB := 26.0
+	gap1, gap2, gap3 := 7.0, 14.0, 18.0
+	controls := wordH + subH + pillH
 	if g.failed {
-		overhead += retryG + retryH
+		controls += retryG + retryH
 		g.showRetry = true
 	}
-	ring := 170.0
-	if maxRing := g.heroH - overhead - 8; ring > maxRing {
-		ring = maxRing
+
+	// Tighten the gaps when the card is short enough that the mock's 170 key
+	// would not fit; keep a floor so the blocks never touch.
+	if g.heroH-(controls+gap1+gap2+gap3+170) < 0 {
+		deficit := controls + gap1 + gap2 + gap3 + 170 - g.heroH
+		take := math.Min(deficit, 9.0) // gap3 18 -> 9
+		gap3 -= take
+		deficit -= take
+		if deficit > 0 {
+			take = math.Min(deficit, 6.0) // gap2 14 -> 8
+			gap2 -= take
+			deficit -= take
+		}
+		if deficit > 0 {
+			take = math.Min(deficit, 3.0) // gap1 7 -> 4
+			gap1 -= take
+			deficit -= take
+		}
+		if deficit > 0 {
+			// Nothing left but the key: it takes the remaining cut, down to a
+			// legibility floor. The card is then grown to keep the stack inside.
+			g.heroH = math.Min(math.Max(g.heroH, controls+gap1+gap2+gap3+110), g.heroH+deficit)
+		}
 	}
-	if ring < 110 {
-		ring = 110
+	// The key's size is capped as a SHARE of the card's width as well as an
+	// absolute 148. The mock's 170 was drawn on a 1440 page; on a 1014-wide
+	// window the same 170 dominates the card ("启动按钮太大了"). 0.19 of the
+	// card width keeps the mock's visual weight at every size.
+	ringCap := math.Min(148, g.w*0.19)
+	if ringCap < 96 {
+		ringCap = 96
+	}
+	ring := g.heroH - (controls + gap1 + gap2 + gap3)
+	if ring > ringCap {
+		ring = ringCap
+	}
+	if ring < 96 {
+		ring = 96
+	}
+	// The card is exactly its contents (plus a 2px hairline of clearance), so
+	// nothing can be painted outside it. It was 4px short here before: the
+	// stack's last element ended past the card's bottom edge and the pill was
+	// clipped by it.
+	if need := controls + gap1 + gap2 + gap3 + ring + 2; need > g.heroH {
+		g.heroH = need
 	}
 	g.ringSize = ring
 	g.ringW = math.Max(8, ring*12.0/170.0) // the mock's 12 on a 170 circle
 	g.discR = ring/2 - g.ringW/2 - 1
 
-	stackH := overhead + ring
+	// The stack plus the card's own bottom padding is what the card must hold.
+	// heroPadB is not optional decoration: without it the pill sits ON the
+	// card's bottom edge ("快和第一个卡片的底边重合了").
+	stackH := controls + gap1 + gap2 + gap3 + ring
+	if h := g.heroY + stackH + heroPadB - g.heroY; h > g.heroH {
+		g.heroH = h
+	}
 	top := g.heroY + (g.heroH-stackH)/2
-	if top < g.heroY+6 {
-		top = g.heroY + 6
+	// Centring, but never so high that the bottom padding is spent on the top.
+	if lim := g.heroY + g.heroH - stackH - heroPadB; top > lim {
+		top = lim
+	}
+	if top < g.heroY+8 {
+		top = g.heroY + 8
 	}
 	g.wordY, g.wordH = top, wordH
 	g.uptimeY, g.uptimeH = top+wordH+gap1, subH
 	g.discCY = top + wordH + gap1 + subH + gap2 + ring/2
 	g.ddH = pillH
+	// The pill is sized to its CONTENT (paintHomeDropdown measures it and
+	// publishes the result back into g.ddW's own field): the mock's fixed 400
+	// was drawn on a 1440 page, and on a 1014 window it reads as an empty bar
+	// with a word in the middle. ddW here is only the fallback used before the
+	// first measurement.
 	g.ddW = math.Min(400, g.w-30)
 	g.ddX = g.cx - g.ddW/2
+	// The pill sits gap3 under the key, and the card reserves its own bottom
+	// padding below it — the pill used to touch the card's bottom edge, which
+	// is what "快和第一个卡片的底边重合了" describes.
 	g.ddY = top + wordH + gap1 + subH + gap2 + ring + gap3
 	g.retryH = retryH
 	g.retryY = g.ddY + pillH + retryG
@@ -237,6 +303,12 @@ func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
 
 	u.paintRingKey(c, g)
 
+	// Measure the pill's content and centre it, so the pill hugs what it says
+	// instead of being a 400-wide bar with a word in the middle.
+	if w, ok := u.homeDropdownWidth(c, g); ok {
+		g.ddW = w
+		g.ddX = g.cx - w/2
+	}
 	u.paintHomeDropdown(c, g.ddX, g.ddY, g.ddW, g.ddH)
 
 	if g.showRetry {
@@ -383,6 +455,40 @@ func (u *natUI) ringFraction(t float64, connected, connecting, winding, failed b
 // ---------------------------------------------------------------------------
 // Protocol / node pill
 // ---------------------------------------------------------------------------
+
+// homeDropdownWidth measures the pill's natural width: the widest label it can
+// show in this mode, plus the icon, the caption and its own padding. Reported in
+// design units, clamped to a sane range so a long node name cannot turn the pill
+// into a bar that spans the card.
+func (u *natUI) homeDropdownWidth(c *walk.Canvas, g homeGeo) (float64, bool) {
+	if g.ddH <= 0 {
+		return 0, false
+	}
+	// widest = the content that will actually be drawn, not a fixed guess.
+	var label string
+	caption := tr("协议")
+	if u.m.set.ConnMode == "subscription" {
+		name, _, _, _ := u.homeActiveProxy()
+		label = tr("自动选择")
+		if name != "" {
+			label = clipName(name)
+		}
+	} else {
+		label = protoDisplayName(u.m.proto)
+	}
+	tw := float64(u.measure(c, label, u.f.f14))/u.k
+	cw := float64(u.measure(c, caption, u.f.f8))/u.k
+	// icon 13.5 + gap 6.75 + label + 6 + caption, then 96 of pill padding and
+	// the chevron well.
+	w := 13.5 + 6.75 + tw + 6 + cw + 96
+	if w < 240 {
+		w = 240
+	}
+	if max := math.Min(400, g.w-30); w > max {
+		w = max
+	}
+	return w, true
+}
 
 // paintHomeDropdown is the wide pill under the key. In subscription mode it is
 // the front-node picker — flag (or the auto bolt) + name + measured latency,
@@ -1000,10 +1106,8 @@ func (u *natUI) paintDropdownPopups(c *walk.Canvas) {
 		g := u.homeLayout()
 		u.paintHomeNodePopup(c, g.ddX, g.ddY, g.ddW, g.ddH)
 	case "connmode":
-		// The connection mode is a segmented switch on the node page's own head
-		// now, so there is no popup to anchor. Kept as a no-op so a stale
-		// dropOpen value from a previous frame cannot wedge the dropdown state.
-		u.m.dropOpen = ""
+		ax, ay, aw, ah := u.connModeAnchor()
+		u.paintConnModePopup(c, ax, ay, aw, ah)
 	case "addmenu":
 		ax, ay, aw, ah := u.modeAddAnchor()
 		u.paintAddMenuPopup(c, ax, ay, aw, ah)

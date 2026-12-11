@@ -183,6 +183,59 @@ func TestRenderFrames(t *testing.T) {
 	}
 }
 
+// TestRenderUserWindow renders the shape the reports come from: a 200% display
+// whose work area only allows a ~1014x632 logical client (the "hero takes half
+// the page, the map is squeezed flat" configuration). A faithful 1440x900 frame
+// proves nothing about it, so this size is pinned separately.
+func TestRenderUserWindow(t *testing.T) {
+	if os.Getenv("XEHN_RENDER") == "" {
+		t.Skip("set XEHN_RENDER=1 to write the offscreen frames")
+	}
+	// 2028x1264 device pixels at 200% = 1014x632 logical, the user's client.
+	const (
+		pxW = 2028
+		pxH = 1264
+	)
+	dir := filepath.Join("..", "..", ".shots")
+	for _, page := range []string{pageHome, pageNodes} {
+		u := frameModel(page, false)
+		im := renderSurface(t, u, pxW, pxH, 192)
+		p := savePNG(t, dir, im, "user-"+page+"-light.png")
+		fmt.Println("wrote", p)
+	}
+	// And the proportions must hold at that size: the hero may not eat the page.
+	u := frameModel(pageHome, false)
+	u.forceDPI = 192
+	u.surfaceW, u.surfaceH = pxW, pxH
+	u.k = 2
+	u.dw, u.dh = float64(pxW)/2, float64(pxH)/2-capH
+	g := u.homeLayout()
+	body := u.dh
+	if frac := g.heroH / body; frac > 0.45 {
+		t.Errorf("the hero takes %.0f%% of a %.0f-tall page; at most 45%% is a layout", frac*100, body)
+	}
+	if frac := g.mapH / body; frac < 0.24 {
+		t.Errorf("the map only gets %.0f%% of a %.0f-tall page; it needs 24%% to be a map", frac*100, body)
+	}
+}
+
+// TestRenderOpenMenus draws the node page with its connection-mode menu open,
+// so the popup is reviewed as a picture instead of trusted as code.
+func TestRenderOpenMenus(t *testing.T) {
+	if os.Getenv("XEHN_RENDER") == "" {
+		t.Skip("set XEHN_RENDER=1 to write the offscreen frames")
+	}
+	const (
+		pxW = 2028
+		pxH = 1264
+	)
+	dir := filepath.Join("..", "..", ".shots")
+	u := frameModel(pageNodes, false)
+	u.m.dropOpen = "connmode"
+	im := renderSurface(t, u, pxW, pxH, 192)
+	fmt.Println("wrote", savePNG(t, dir, im, "user-nodes-menu-light.png"))
+}
+
 // TestNoUnpaintedBottomRow is the regression the screenshots kept proving:
 // whatever the window size, the LAST row of pixels must not be the window
 // class's background colour. A white (or black) strip along the bottom is a
@@ -286,4 +339,32 @@ func closeTo(a, b color.RGBA) bool {
 		return int(y) - int(x)
 	}
 	return d(a.R, b.R) <= 2 && d(a.G, b.G) <= 2 && d(a.B, b.B) <= 2
+}
+
+// TestHeroStackStaysInsideTheCard is the clipping bug the screenshots caught:
+// at a 1014x632 client the proportional card was shorter than its own contents,
+// so the key was painted outside the white card and the protocol pill was cut
+// in half by the card's edge.
+func TestHeroStackStaysInsideTheCard(t *testing.T) {
+	for _, size := range [][2]float64{
+		{1440, 900}, {1014, 632}, {960, 600}, {1280, 800}, {1920, 1080},
+	} {
+		u := &natUI{k: 1, dw: size[0], dh: size[1], m: newNatModel()}
+		g := u.homeLayout()
+		if g.discCY-g.ringSize/2 < g.heroY {
+			t.Errorf("%v: the key starts at %v, above the card top %v",
+				size, g.discCY-g.ringSize/2, g.heroY)
+		}
+		bottom := g.ddY + g.ddH
+		if g.showRetry {
+			bottom = g.retryY + g.retryH
+		}
+		if bottom > g.heroY+g.heroH {
+			t.Errorf("%v: the stack ends at %v, past the card bottom %v",
+				size, bottom, g.heroY+g.heroH)
+		}
+		if g.wordY < g.heroY {
+			t.Errorf("%v: the state word starts at %v, above the card top %v", size, g.wordY, g.heroY)
+		}
+	}
 }

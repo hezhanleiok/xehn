@@ -512,6 +512,8 @@ var enStrings = map[string]string{
 	"共享认证用户名":                     "Sharing username",
 	"共享认证密码":                      "Sharing password",
 	"留空不验证":                       "Empty means no authentication",
+	"内置端点，按延迟选择":                 "Built-in endpoints, picked by latency",
+	"使用导入的订阅节点":                   "Use the imported subscription nodes",
 	"留空表示不验证，局域网内任何人都能用":          "Empty means no authentication — anyone on the LAN can use it",
 	"开启局域网共享后可设置":                 "Available once LAN sharing is on",
 	"用户名和密码需同时填写才会开启共享（现在未开启）":    "Fill both the username and the password to turn sharing on (currently off)",

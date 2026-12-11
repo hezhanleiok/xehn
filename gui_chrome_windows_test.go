@@ -11,17 +11,17 @@ func TestDefaultClientSize(t *testing.T) {
 		workW, workH, fw, fh int32
 		wantW, wantH         int32
 	}{
-		// Roomy 100% screen: the mock's own 1440x900, which is also the
-		// family standard for a Windows client of this kind.
-		{"96dpi", 96, 1920, 1040, 16, 16, 1440, 870},
-		// 150%: 1440 at 1.5 is 2160, so the work area's 80% cap wins.
-		{"144dpi", 144, 2560, 1504, 24, 24, 2029, 1258},
-		// 200% on a big screen: both axes capped by the work area.
-		{"192dpi-capped", 192, 2560, 1504, 24, 24, 2029, 1258},
+		// Roomy 100% screen: the mock's own 1440x900 exactly.
+		{"96dpi", 96, 1920, 1040, 16, 16, 1440, 900},
+		// 150%: 1440 at 1.5 is 2160 and 94% of the width allows it, so the
+		// design size wins and the window is DPI-scaled, not shrunk.
+		{"144dpi", 144, 2560, 1504, 24, 24, 2160, 1350},
+		// 200% on a big screen: the height cap bites first.
+		{"192dpi-capped", 192, 2560, 1504, 24, 24, 2384, 1362},
 		// 200% on 1080p: the caps fall below the 960x600 logical floor.
 		{"192dpi-1080p", 192, 1920, 1080, 24, 24, 1896, 1056},
 		// Small laptop: width is lifted to the 960 logical floor.
-		{"96dpi-small", 96, 1024, 768, 16, 16, 960, 639},
+		{"96dpi-small", 96, 1024, 768, 16, 16, 960, 692},
 		// Tiny screen: the floor gives way to the physical work area.
 		{"96dpi-tiny", 96, 800, 600, 16, 16, 784, 584},
 	}

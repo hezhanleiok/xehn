@@ -147,16 +147,21 @@ func frameDeltas(hwnd uintptr) (int32, int32) {
 }
 
 // defaultClientSize is the startup client area in physical pixels: the
-// preferred 1280x860 logical window scaled by the display DPI, shrunk to fit
-// the work area (80% wide, 85% tall) but never below the 880x560 logical floor
+// preferred 1440x900 logical window scaled by the display DPI, shrunk to fit
+// the work area (94% wide, 92% tall) but never below the 960x600 logical floor
 // unless the screen itself is smaller. Width and height shrink independently —
 // the layout is adaptive, so the window carries no fixed aspect ratio.
 func defaultClientSize(dpi float64, workW, workH, fw, fh int32) (int32, int32) {
 	availW := math.Max(float64(workW-fw), 1)
 	availH := math.Max(float64(workH-fh), 1)
 	k := dpi / 96
-	cw := math.Min(availW*0.8, defaultW*k)
-	ch := math.Min(availH*0.85, defaultH*k)
+	// 94% / 92% of the work area, not 80 / 85. On a 200% display the available
+	// logical width is only ~1014, and 80% of it (811) is far below the design's
+	// 1440 — the client opened at 1014x632, where a faithful 1440x900 layout has
+	// no room to breathe. The window now takes nearly the whole work area and
+	// caps at the design size, so a big screen opens at 1440x900 exactly.
+	cw := math.Min(availW*0.94, defaultW*k)
+	ch := math.Min(availH*0.92, defaultH*k)
 	cw = math.Max(cw, math.Min(minW*k, availW))
 	ch = math.Max(ch, math.Min(minH*k, availH))
 	return int32(math.Round(cw)), int32(math.Round(ch))

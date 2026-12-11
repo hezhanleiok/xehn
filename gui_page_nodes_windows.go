@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -922,8 +923,13 @@ func (u *natUI) paintNodeTableHead(c *walk.Canvas, x, y, w, h float64, sub bool)
 	u.textR(c, tr("固定"), u.f.f8, th.faint, u.r(x+w-14-cols.pin, y, cols.pin, h))
 }
 
-// nodeRegions is the chip row's order. The ids are the filter keys; a node whose
-// country is not in a region (an unknown code) only shows under 全部.
+// nodeRegions is the chip row's order for SUBSCRIPTION mode only.
+//
+// WARP mode has no chips at all: the endpoint list is a flat, latency-sorted
+// list of servers, and slicing it into 亚洲/欧洲/美洲 was never part of the
+// approved design — it made a 60-row table look like a taxonomy exercise and
+// cost the reader a click to see everything. The region filter survives only
+// where it earns its place: a large imported subscription.
 var nodeRegions = []struct{ id, label string }{
 	{"all", "全部"},
 	{"asia", "亚洲"},
@@ -933,37 +939,37 @@ var nodeRegions = []struct{ id, label string }{
 }
 
 // paintNodeFilterRow is the chip row plus the two quick toggles and the sort
-// control.
+// control. In WARP mode the chip row is omitted entirely and the quick filters
+// start at the left edge.
 func (u *natUI) paintNodeFilterRow(c *walk.Canvas, x, y, w, h float64, sub bool) {
 	chipH := 26.0
 	cy := y + (h-chipH)/2
 	cx := x + 14
-	for _, r := range nodeRegions {
-		label := tr(r.label)
-		cw := float64(u.measure(c, label, u.f.f9))/u.k + 26
-		box := u.r(cx, cy, cw, chipH)
-		active := u.m.nodeFilter == r.id
-		switch {
-		case active:
-			u.fillRound(c, th.accentSoft, box, pillRad(chipH))
-		case u.m.hover == "nodefilter:"+r.id:
-			u.fillRound(c, th.cardHover, box, pillRad(chipH))
+	if sub {
+		for _, r := range nodeRegions {
+			label := tr(r.label)
+			cw := float64(u.measure(c, label, u.f.f9))/u.k + 26
+			box := u.r(cx, cy, cw, chipH)
+			active := u.m.nodeFilter == r.id
+			switch {
+			case active:
+				u.fillRound(c, th.accentSoft, box, pillRad(chipH))
+			case u.m.hover == "nodefilter:"+r.id:
+				u.fillRound(c, th.cardHover, box, pillRad(chipH))
+			}
+			if !active {
+				u.strokeRound(c, th.line, box, pillRad(chipH))
+			}
+			col := th.dim
+			if active {
+				col = th.accent
+			}
+			u.textC(c, label, u.f.f9, col, box)
+			u.addSpot("nodefilter:"+r.id, box, true)
+			cx += cw + 8
 		}
-		if !active {
-			u.strokeRound(c, th.line, box, pillRad(chipH))
-		}
-		col := th.dim
-		if active {
-			col = th.accent
-		}
-		u.textC(c, label, u.f.f9, col, box)
-		u.addSpot("nodefilter:"+r.id, box, true)
-		cx += cw + 8
+		cx += 6
 	}
-
-	// Quick filters, as two small pills so a region chip and "only reachable"
-	// can be combined.
-	cx += 6
 	for _, q := range []struct {
 		id, label string
 		on        bool
@@ -1314,8 +1320,9 @@ func nodeRegionOf(cc string) string {
 }
 
 // nodeRowPassesCC applies the region chip and the two quick filters to one row.
+// The region test only applies in subscription mode, where the chips exist.
 func (u *natUI) nodeRowPassesCC(cc string, working, pinned bool) bool {
-	if u.m.nodeFilter != "" && u.m.nodeFilter != "all" {
+	if u.m.set.ConnMode == "subscription" && u.m.nodeFilter != "" && u.m.nodeFilter != "all" {
 		if nodeRegionOf(cc) != u.m.nodeFilter {
 			return false
 		}
@@ -1461,42 +1468,107 @@ func (u *natUI) paintAddMenuPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 // two-way choice, and a card with a dropdown for two items was a menu to open
 // before you could make the choice.
 func (u *natUI) paintConnModeSwitch(c *walk.Canvas, x, y, h float64) float64 {
-	type seg struct{ mode, icon, label string }
-	segs := []seg{
-		{"warp", "globe", tr("WARP 模式")},
-		{"subscription", "list", tr("订阅模式")},
+	// A DROPDOWN, not a segmented control. The approved design puts the current
+	// mode in the head with a chevron beside it; a two-segment switch spends
+	// twice the width advertising a choice the user makes once, and it kept
+	// getting mistaken for a filter for the table below it.
+	sub := u.m.set.ConnMode == "subscription"
+	label := tr("WARP 模式")
+	icon := "globe"
+	if sub {
+		label = tr("订阅模式")
+		icon = "list"
 	}
-	pad := 3.0
-	// Measure first: the switch's width is the sum of its segments, so the
-	// background can be drawn behind them in one pass.
-	ws := make([]float64, len(segs))
-	total := pad * 2
-	for i, s := range segs {
-		ws[i] = float64(u.measure(c, s.label, u.f.f10))/u.k + 16 + 7 + 18
-		total += ws[i]
-		if i > 0 {
-			total += 2
+	iconW := 16.0
+	chevW := 14.0
+	tw := float64(u.measure(c, label, u.f.f10)) / u.k
+	w := tw + 10 + iconW + 8 + chevW + 14
+
+	box := u.r(x, y, w, h)
+	open := u.m.dropOpen == "connmode"
+	switch {
+	case open:
+		u.fillRound(c, th.accentSoft, box, ctrlRadius)
+		u.strokeRound(c, th.accentLine, box, ctrlRadius)
+	case u.m.hover == "drop:connmode":
+		u.fillRound(c, th.cardHover, box, ctrlRadius)
+		u.strokeRound(c, th.line, box, ctrlRadius)
+	default:
+		u.strokeRound(c, th.line, box, ctrlRadius)
+	}
+	col := th.text
+	if open {
+		col = th.accent
+	}
+	u.icon(c, icon, x+7, y+(h-iconW)/2, iconW, col)
+	u.txt(c, x+7+iconW+8, y, tw+4, h, label, u.f.f10, col)
+	// Chevron flips when the menu is open, the way every other dropdown on this
+	// client behaves.
+	// The chevron points down when closed and up when open, the way every
+	// dropdown on this client behaves.
+	chy := y + h/2 - 2
+	if open {
+		u.thickLine(c, col, x+w-14-chevW+3+9*0.18, chy+9*0.34, x+w-14-chevW+3+9*0.50, chy+9*0.66, 1.8)
+		u.thickLine(c, col, x+w-14-chevW+3+9*0.50, chy+9*0.66, x+w-14-chevW+3+9*0.82, chy+9*0.34, 1.8)
+	} else {
+		u.icon(c, "chevron", x+w-14-chevW+3, chy, 9, col)
+	}
+	u.m.ctrlRect = walk.Rectangle{X: int(x), Y: int(y), Width: int(w), Height: int(h)}
+	u.addSpot("drop:connmode", box, true)
+	return w
+}
+
+// connModeAnchor is the dropdown's own rectangle, published by
+// paintConnModeSwitch as it draws. Reading it back keeps the menu under the
+// control that opened it instead of a recomputed offset.
+func (u *natUI) connModeAnchor() (x, y, w, h float64) {
+	r := u.m.ctrlRect
+	if r.Width <= 0 {
+		return u.contentX(), 4, 200, 30
+	}
+	return float64(r.X), float64(r.Y), float64(r.Width), float64(r.Height)
+}
+
+// paintConnModePopup is the menu the mode dropdown opens: two rows, one per
+// mode, with the active one marked. It replaces the segmented switch that used
+// to sit in the head.
+func (u *natUI) paintConnModePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
+	const (
+		rowH = 36.0
+		pad  = 6.0
+	)
+	items := []struct{ mode, label, hint, icon string }{
+		{"warp", tr("WARP 模式"), tr("内置端点，按延迟选择"), "globe"},
+		{"subscription", tr("订阅模式"), tr("使用导入的订阅节点"), "list"},
+	}
+	ph := pad*2 + float64(len(items))*rowH
+	pw := math.Max(aw, 232)
+	box := u.r(ax, ay+ah+6, pw, ph)
+	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
+	u.fillRound(c, th.card, box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
+
+	for i, it := range items {
+		ry := ay + ah + 6 + pad + float64(i)*rowH
+		id := "connmode:" + it.mode
+		r := u.r(ax+6, ry, pw-12, rowH)
+		if u.m.hover == id {
+			u.fillRound(c, th.cardHover, r, ctrlRadius)
 		}
-	}
-	r := u.r(x, y, total, h)
-	u.fillRound(c, th.inset, r, ctrlRadius)
-	u.strokeRound(c, th.line, r, ctrlRadius)
-	cx := x + pad
-	for i, s := range segs {
-		active := u.m.set.ConnMode == s.mode
-		sr := u.r(cx, y+pad, ws[i], h-2*pad)
-		iconCol, textCol := th.dim, th.dim
+		active := u.m.set.ConnMode == it.mode
+		iconCol, textCol := th.dim, th.text
 		if active {
-			u.fillRound(c, th.card, sr, ctrlRadius-2)
-			iconCol, textCol = th.accent, th.text
-		} else if u.m.hover == "connmode:"+s.mode {
-			u.fillRound(c, th.cardHover, sr, ctrlRadius-2)
-			textCol = th.text
+			iconCol, textCol = th.accent, th.accent
 		}
-		u.icon(c, s.icon, cx+10, y+h/2-8, 16, iconCol)
-		u.txt(c, cx+10+16+7, y, ws[i]-33, h, s.label, u.f.f10, textCol)
-		u.addSpot("connmode:"+s.mode, sr, true)
-		cx += ws[i] + 2
+		u.icon(c, it.icon, ax+16, ry+(rowH-16)/2, 16, iconCol)
+		u.txt(c, ax+16+16+9, ry, pw-16-16-9-30, 20, it.label, u.f.f10, textCol)
+		u.txt(c, ax+16+16+9, ry+19, pw-16-16-9-30, 14, it.hint, u.f.f8, th.faint)
+		if active {
+			// A small tick, drawn directly: the icon set has no check glyph.
+			cx, cy := ax+pw-26, ry+rowH/2
+			u.thickLine(c, th.accent, cx, cy, cx+4, cy+4, 1.9)
+			u.thickLine(c, th.accent, cx+4, cy+4, cx+11, cy-5, 1.9)
+		}
+		u.addSpot(id, r, true)
 	}
-	return total
 }
