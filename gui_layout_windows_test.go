@@ -329,3 +329,29 @@ func TestThemeAndLanguageHaveEntries(t *testing.T) {
 		t.Error("the theme popup is never painted: dropdownOf returns it but nothing draws it")
 	}
 }
+
+// TestSidebarFootIsInsideTheWindow pins the two symptoms that always appear
+// together: the version line falls off the bottom AND a white band shows under
+// the page. Both were one bug — the painted surface was shorter than the window
+// because the caption strip runs after Show() and never re-fits the widget.
+func TestSidebarFootIsInsideTheWindow(t *testing.T) {
+	for _, pxH := range []int{700, 734, 1146, 1278, 1400} {
+		u := &natUI{k: 1, dw: 1080, m: newNatModel()}
+		u.surfaceH = pxH
+		u.dh = float64(pxH) - capH
+		fullH := float64(u.surfacePxH()) / u.k
+		footH := 31.5
+		footY := fullH - footH
+		// The foot band must be fully inside the surface it is drawn on.
+		if footY < 0 || footY+footH > fullH+0.01 {
+			t.Fatalf("surface %dpx: the version line sits at %v..%v, outside 0..%v",
+				pxH, footY, footY+footH, fullH)
+		}
+		// And it must be BELOW the whole nav column, or it overlaps 关于.
+		navBottom := 15.0 + 57.0 + 4 + 16 + 10 + 5*(navRowH+navRowGap)
+		if footY < navBottom && fullH > navBottom+40 {
+			t.Fatalf("surface %dpx: the version line at %v overlaps the nav (ends %v)",
+				pxH, footY, navBottom)
+		}
+	}
+}

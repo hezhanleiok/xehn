@@ -88,10 +88,15 @@ func (u *natUI) stripCaptionBar() {
 		uintptr(swpNoMove|swpNoSize|swpNoZOrder|swpFrameChang))
 
 	// The client area just grew by the caption's height; the paint widget owns
-	// the whole client area, so re-fit it here instead of waiting for a resize.
+	// the whole client area, so re-fit it here instead of waiting for a resize
+	// notification that will not come (the size did not change — the non-client
+	// area did). Without this the widget stayed one caption shorter than the
+	// window, which showed up as a white band under the page and pushed the
+	// sidebar's version line off the bottom.
 	if u.cw != nil {
 		b := u.mw.ClientBoundsPixels()
 		u.cw.SetBoundsPixels(walk.Rectangle{Width: b.Width, Height: b.Height})
+		u.cw.Invalidate()
 	}
 
 	// Match the frame to the palette where the OS lets us: rounded corners and

@@ -221,9 +221,15 @@ func (u *natUI) navRowBg(c *walk.Canvas, r walk.Rectangle, page string, x, y, w,
 
 // paintSidebar is the rail: brand, nav, and the version pinned to the foot.
 func (u *natUI) paintSidebar(c *walk.Canvas) {
-	h := u.mw.ClientBoundsPixels().Height
-	if h < 10 {
-		h = 700
+	// The rail is a PANE: it must cover the window edge to edge. Taking the
+	// height from the widget (the surface being painted) rather than from the
+	// form keeps the rail and the version line flush with the bottom at every
+	// window size — the form's client rectangle is briefly shorter while the
+	// caption strip is applied, which left both a white band and a missing
+	// version line.
+	h := u.surfacePxH()
+	if h <= 0 {
+		h = u.sx(u.dh + capH)
 	}
 	sw := u.sidebarW()
 	sep := u.sx(sw)
@@ -270,6 +276,9 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 
 	// Foot: a hairline and the running version, centred — the mock's 42px band.
 	fullH := u.dh + capH
+	if b := u.surfacePxH(); b > 0 {
+		fullH = float64(b) / u.k
+	}
 	footH := 31.5
 	footY := fullH - footH
 	u.hline(c, 0, footY, sw-1, th.line)

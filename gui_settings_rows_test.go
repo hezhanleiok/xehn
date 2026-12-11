@@ -245,8 +245,14 @@ func TestExitRowsExposeBothExits(t *testing.T) {
 		if r.kind != setRowToggle {
 			t.Errorf("%q must be a switch, got kind %d", id, r.kind)
 		}
-		if r.sub == "" {
-			t.Errorf("%q has no sub line: a blocked switch with no reason reads as broken", id)
+		// A DISABLED switch owes the user a reason. An enabled one does not: the
+		// settings page no longer explains every control, and the second line
+		// only exists where a row cannot be used.
+		if !r.enabled && r.sub == "" {
+			t.Errorf("%q is disabled with no reason line: it reads as broken", id)
+		}
+		if r.enabled && r.sub != "" {
+			t.Errorf("%q is usable but still carries a note (%q)", id, r.sub)
 		}
 	}
 

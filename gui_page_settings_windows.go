@@ -87,46 +87,47 @@ func (u *natUI) settingsGroups() []setGroup {
 	// 常规
 	common := []setRowDef{
 		{kind: setRowToggle, id: "set:autostart", label: tr("开机自动启动"),
-			sub: tr("登录 Windows 后在后台启动，不弹出窗口"), on: s.AutoStart, enabled: true},
+			on: s.AutoStart, enabled: true},
 		{kind: setRowToggle, id: "set:autoconnect", label: tr("启动即连接"),
-			sub: tr("程序启动后自动连接上次使用的模式"), on: s.AutoConnect, enabled: true},
+			on: s.AutoConnect, enabled: true},
 		{kind: setRowToggle, id: "set:closetotray", label: tr("关闭时最小化到托盘"),
-			sub: tr("点击关闭按钮不退出程序，仅在托盘保留图标"), on: s.CloseToTray, enabled: true},
+			on: s.CloseToTray, enabled: true},
 		{kind: setRowSelect, id: "drop:theme", label: tr("界面主题"),
-			sub: tr("切换后立即生效"), value: themeLabel(s.Theme), boxW: setFieldMid, enabled: true},
+			value: themeLabel(s.Theme), boxW: setFieldMid, enabled: true},
 		{kind: setRowSelect, id: "drop:lang", label: tr("界面语言"),
-			sub: tr("切换后立即生效"), value: langLabel(s.Lang), boxW: setFieldMid, enabled: true},
+			value: langLabel(s.Lang), boxW: setFieldMid, enabled: true},
 	}
 
 	// 网络
 	famOK := u.familyV6OK()
-	famSub := tr("双栈会同时分配 IPv4 与 IPv6 地址，避免 IPv6 直连泄漏")
+	// The subtitle is kept ONLY when it is the reason a control is unavailable:
+	// silently greying a row out is what produced "开关点了没反应". Everything
+	// else is just a description of a label the user can read.
+	famNote := ""
 	switch {
 	case u.m.psiphon || u.m.openvpn:
-		famSub = tr("叠加出口仅支持 IPv4")
+		famNote = tr("叠加出口仅支持 IPv4")
 	case !famOK:
-		famSub = tr("当前协议仅支持 IPv4")
+		famNote = tr("当前协议仅支持 IPv4")
 	case sub:
-		famSub = tr("订阅节点需自身支持 IPv6")
+		famNote = tr("订阅节点需自身支持 IPv6")
 	}
 	net := []setRowDef{
 		{kind: setRowSelect, id: "drop:family", label: tr("IP 协议"),
-			sub: famSub, value: familyLabel(s.IPFamily), boxW: setFieldWide, enabled: famOK},
+			sub: famNote, value: familyLabel(s.IPFamily), boxW: setFieldWide, enabled: famOK},
 		{kind: setRowToggle, id: "set:capturetun", label: tr("TUN 模式"),
-			sub: tr("全局接管流量；关闭后仅使用系统代理，无法拦截裸 DNS"),
-			on:  s.CaptureMode == captureTun, enabled: true},
+			on: s.CaptureMode == captureTun, enabled: true},
 		{kind: setRowEdit, id: "set:mixedport", label: tr("混合端口"),
-			sub:   tr("本地 SOCKS / HTTP 代理监听端口"),
 			value: itoa(int64(s.MixedPort)), boxW: setFieldMid, enabled: true},
 		{kind: setRowToggle, id: "set:allowlan", label: tr("局域网共享"),
-			sub: u.lanSub(), on: s.AllowLan, enabled: true},
+			on: s.AllowLan, enabled: true},
 	}
 	if s.AllowLan {
 		net = append(net,
 			setRowDef{kind: setRowEdit, id: "set:lanuser", label: tr("共享认证用户名"),
-				sub: tr("留空表示不验证"), value: s.LanUser, boxW: setCtrlW, enabled: true},
+				sub: tr("留空不验证"), value: s.LanUser, boxW: setCtrlW, enabled: true},
 			setRowDef{kind: setRowEdit, id: "set:lanpass", label: tr("共享认证密码"),
-				sub: tr("留空表示不验证"), value: maskPassword(s.LanPass), boxW: setCtrlW, enabled: true},
+				sub: tr("留空不验证"), value: maskPassword(s.LanPass), boxW: setCtrlW, enabled: true},
 		)
 	}
 
@@ -138,18 +139,17 @@ func (u *natUI) settingsGroups() []setGroup {
 	routeSub := presetHint(s.ProxyMode)
 	route := []setRowDef{
 		{kind: setRowStatic, id: "", label: tr("DNS 防泄漏"),
-			sub:   tr("强制所有查询走隧道内的加密 DNS，境内解析器一律使用 DoH"),
 			value: tr("已内置启用"), on: true},
 		{kind: setRowSelect, id: "drop:preset", label: tr("分流规则"),
 			sub: routeSub, value: presetLabel(s.ProxyMode), boxW: setFieldMid, enabled: true},
 		{kind: setRowEdit, id: "set:domdirect", label: tr("直连域名"),
-			sub: tr("逗号分隔的域名后缀，命中后不走代理"), value: s.DomainDirect,
+			value: s.DomainDirect,
 			boxW: setCtrlW, enabled: s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect && s.ProxyMode != modeBlacklist},
 		{kind: setRowEdit, id: "set:domproxy", label: tr("代理域名"),
-			sub: tr("逗号分隔的域名后缀，命中后强制走代理"), value: s.DomainProxy,
+			value: s.DomainProxy,
 			boxW: setCtrlW, enabled: s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect},
 		{kind: setRowStatic, id: "", label: tr("QUIC 拦截"),
-			sub: tr("丢弃 UDP 443，防止浏览器绕过代理直连"), value: tr("已内置启用"), on: true},
+			value: tr("已内置启用"), on: true},
 	}
 
 	// 协议引擎. Endpoint selection only means anything in WARP mode: the
@@ -170,12 +170,11 @@ func (u *natUI) settingsGroups() []setGroup {
 		{kind: setRowSelect, id: "drop:rank", label: tr("端点选择"),
 			sub: rankSub, value: rankLabel(s.EndpointRank), boxW: setFieldWide, enabled: !sub},
 		{kind: setRowEdit, id: "set:picknode", label: tr("默认节点"),
-			sub: tr("留空表示自动选择"), value: nodeVal, boxW: setCtrlW, enabled: !sub},
+			value: nodeVal, boxW: setCtrlW, enabled: !sub},
 		{kind: setRowStatic, id: "", label: tr("内核版本"),
-			sub: tr("内置 Mihomo，随客户端分发"), value: orEmpty(u.m.coreVersion, tr("未探测"))},
+			value: orEmpty(u.m.coreVersion, tr("未探测"))},
 		{kind: setRowAction, id: "core:update", label: tr("检查内核更新"),
-			sub: tr("下载并替换内置内核，需先断开连接"), enabled: !u.m.connected && !u.m.coreBusy,
-			value: tr("检查")},
+			enabled: !u.m.connected && !u.m.coreBusy, value: tr("检查")},
 	}
 
 	return []setGroup{
@@ -199,18 +198,9 @@ func (u *natUI) exitRows(sub bool) []setRowDef {
 	psiOn := u.m.psiphon
 	ovpnOn := u.m.openvpn
 
-	psiSub := tr("先连基础协议，再叠加 Psiphon 出口")
-	if psiReason != "" {
-		psiSub = psiReason
-	} else if psiOn {
-		psiSub = tr("已叠加：出口流量经赛风隧道")
-	}
-	ovpnSub := tr("经 VPN Gate 公共节点出站 · 仅 IPv4")
-	if ovpnReason != "" {
-		ovpnSub = ovpnReason
-	} else if ovpnOn {
-		ovpnSub = tr("已叠加：出口流量经公共中继")
-	}
+	// Only the blocking reason is worth a line under the label; "已叠加" is
+	// already visible from the switch being on.
+	psiSub, ovpnSub := psiReason, ovpnReason
 
 	rows := []setRowDef{
 		{kind: setRowToggle, id: "psiphon", label: tr("Psiphon 出口"),
@@ -225,7 +215,6 @@ func (u *natUI) exitRows(sub bool) []setRowDef {
 	if psiOn && psiReason == "" {
 		rows = append(rows, setRowDef{
 			kind: setRowSelect, id: "drop:region", label: tr("赛风出口地区"),
-			sub:   tr("留空表示自动选择延迟最低的地区"),
 			value: regionLabel(u.m.set.PsiphonRegion), boxW: setFieldWide, enabled: true})
 	}
 	rows = append(rows, setRowDef{
@@ -234,7 +223,6 @@ func (u *natUI) exitRows(sub bool) []setRowDef {
 	if ovpnOn && ovpnReason == "" {
 		rows = append(rows, setRowDef{
 			kind: setRowSelect, id: "drop:vpnregion", label: tr("OpenVPN 出口地区"),
-			sub:   tr("留空表示按延迟自动挑一个国家"),
 			value: vpnRegionLabel(u.m.set.OpenVPNRegion), boxW: setFieldWide, enabled: true})
 	}
 	return rows
@@ -349,12 +337,19 @@ func (u *natUI) paintSetRow(c *walk.Canvas, x, y, w float64, row setRowDef) {
 		lcol, scol = th.faint, th.faint
 	}
 	labelW := w - 2*setRowPadX - row.ctrlW() - 24
-	hasSub := row.sub != ""
-	if hasSub {
-		u.txt(c, x+setRowPadX, y+13, labelW, 20, row.label, u.f.f10, lcol)
-		u.txt(c, x+setRowPadX, y+31, labelW, 16, row.sub, u.f.f8, scol)
+	if row.sub != "" {
+		// Only a blocking reason carries a second line, so the pair is centred
+		// as one block inside the row instead of always sitting high.
+		const (
+			lh = 17.0
+			sh = 13.0
+			ag = 1.0
+		)
+		top := y + (setRowH-(lh+ag+sh))/2
+		u.txt(c, x+setRowPadX, top, labelW, lh, row.label, u.f.f10, lcol)
+		u.txt(c, x+setRowPadX, top+lh+ag, labelW, sh, row.sub, u.f.f8, scol)
 	} else {
-		u.txt(c, x+setRowPadX, y+(setRowH-20)/2, labelW, 20, row.label, u.f.f10, lcol)
+		u.txt(c, x+setRowPadX, y, labelW, setRowH, row.label, u.f.f10, lcol)
 	}
 
 	switch row.kind {

@@ -367,6 +367,11 @@ type natUI struct {
 	ox, oy int
 	dw, dh float64
 	winW   float64
+	// surfaceH is the painted surface's height in DEVICE pixels, recorded by
+	// paint. The rail and its version line hang off the real surface, not off
+	// the form's client rectangle (which is briefly shorter right after the
+	// caption strip is applied).
+	surfaceH int
 	// nodesHeadLeft is where the node page's head tools may start drawing: the
 	// title and the mode switch end here. The tool group is laid out right to
 	// left and stops at this edge, so a narrow window drops a tool rather than
@@ -3922,16 +3927,28 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 		}
 	}()
 	b := u.mw.ClientBoundsPixels()
-	// The painted surface is the widget, and during a resize (or a DPI change)
-	// the form's client bounds can lag it by a few rows. Painting only the
-	// reported client height left the strip below it showing the window class's
-	// white background — the "底部一条白边" that survived both themes. Taking the
-	// larger of the two guarantees full coverage; anything past the widget is
-	// clipped by GDI.
+	// The surface this paint owns is the WIDGET's, not the form's. They differ
+	// for exactly one moment — right after stripCaptionBar removes WS_CAPTION
+	// the client area grows and the widget is re-fitted on the next
+	// SizeChanged — and painting to the form's rectangle during that gap left
+	// the bottom strip unpainted, showing the window class's white brush as a
+	// white band under both themes ("底部一条白边"). The sidebar's version line
+	// is positioned from u.dh, so the same short height pushed it off-screen,
+	// which is why "侧栏底部没有版本号" and the white band always appeared
+	// together.
 	if u.cw != nil {
-		if wb := u.cw.BoundsPixels(); wb.Width > b.Width || wb.Height > b.Height {
-			b.Width = max(b.Width, wb.Width)
-			b.Height = max(b.Height, wb.Height)
+		// One-shot self-heal: if the widget is smaller than the client area, the
+		// resize notification was missed (it happens when the caption strip runs
+		// after Show). Re-fit it here rather than painting a short surface — the
+		// SetBoundsPixels triggers WM_WINDOWPOSCHANGED, so this costs one frame
+		// and never repeats.
+		wb := u.cw.BoundsPixels()
+		if wb.Width != b.Width || wb.Height != b.Height {
+			u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: b.Width, Height: b.Height})
+			wb = u.cw.BoundsPixels()
+		}
+		if wb.Width > 10 && wb.Height > 10 {
+			b = wb
 		}
 	}
 	pxW := b.Width
@@ -3958,6 +3975,7 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	// sidebar paint so only paintShell's page body ever moves.
 	u.ax, u.ay = 0, 0
 	u.winW = float64(pxW) / u.k
+	u.surfaceH = pxH
 	u.dw = u.winW
 	u.dh = float64(pxH)/u.k - capH
 	// Type follows the DISPLAY, never the window. The old code shrank k by
@@ -4624,3 +4642,9 @@ func sizeText(b int64) string {
 	}
 	return strconv.FormatInt(b/1024, 10) + " KB"
 }
+
+// surfacePxH is the height, in device pixels, of the surface the current frame
+// is being painted on. Painters that must reach the window edge (the rail and
+// its version line) use it instead of the form's client rectangle, which can be
+// one caption shorter during the first frames.
+func (u *natUI) surfacePxH() int { return u.surfaceH }
