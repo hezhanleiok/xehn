@@ -757,3 +757,65 @@ func TestRenderShortSurface(t *testing.T) {
 		fmt.Println("wrote", savePNG(t, dir, im, "short-"+c.name+".png"))
 	}
 }
+
+// TestFontScaleAppliesWithoutRestart is the report "调节字号没有生效":
+// defaultFontSpecs bakes the rung into the point sizes, and rebuildFonts used
+// the cached spec slice, so a rung change only took effect on the next start.
+// Switching the rung and re-running the same path the click handler uses must
+// change the measured text width on the spot.
+func TestFontScaleAppliesWithoutRestart(t *testing.T) {
+	initWalkOnce.Do(func() {
+		w, err := walk.NewMainWindow()
+		if err != nil {
+			t.Fatalf("walk init: %v", err)
+		}
+		w.Dispose()
+	})
+	bmp, err := walk.NewBitmap(walk.Size{Width: 16, Height: 16})
+	if err != nil {
+		t.Fatalf("bitmap: %v", err)
+	}
+	defer bmp.Dispose()
+	cv, err := walk.NewCanvasFromImage(bmp)
+	if err != nil {
+		t.Fatalf("canvas: %v", err)
+	}
+	defer cv.Dispose()
+
+	// One instance, exactly like the running client: only the setting changes.
+	u := frameModel(pageHome, false)
+	u.k = 1
+	u.m.set.FontScale = fontMedium
+	u.fonts = nil
+	u.fonts = defaultFontSpecs(u)
+	if err := u.rebuildFonts(1); err != nil {
+		t.Fatalf("rebuild: %v", err)
+	}
+	medium := u.measure(cv, "设置 节点 Settings", u.f.f15)
+	if medium <= 0 {
+		t.Fatalf("measure returned %d", medium)
+	}
+
+	// This is what the click handler does — no restart anywhere.
+	u.m.set.FontScale = fontLarge
+	u.fontK = 0
+	u.scaleFonts(1)
+	u.measureMu.Lock()
+	u.measureCache = map[measureKey]int{}
+	u.measureMu.Unlock()
+	large := u.measure(cv, "设置 节点 Settings", u.f.f15)
+
+	u.m.set.FontScale = fontSmall
+	u.fontK = 0
+	u.scaleFonts(1)
+	u.measureMu.Lock()
+	u.measureCache = map[measureKey]int{}
+	u.measureMu.Unlock()
+	small := u.measure(cv, "设置 节点 Settings", u.f.f15)
+
+	if !(small < medium && medium < large) {
+		t.Fatalf("changing the rung live did not resize the text: small %d, medium %d, large %d",
+			small, medium, large)
+	}
+	t.Logf("live rung change: small %d, medium %d, large %d", small, medium, large)
+}

@@ -511,3 +511,33 @@ func (u *natUI) underflowHeight(paintedH, widgetH int) int {
 	}
 	return widgetH - paintedH
 }
+
+// diagGeometry writes the window/client/widget rectangles to the on-disk log.
+//
+// The bottom band cannot be reproduced offscreen: it depends on the order in
+// which the OS applies a non-client change relative to this process's message
+// loop. Reading the three real rectangles out of a live run is the only way to
+// know which one is short, and by how much. Called on the first few frames and
+// whenever the surface size changes.
+func (u *natUI) diagGeometry(tag string) {
+	if u.mw == nil {
+		return
+	}
+	hwnd := uintptr(u.mw.Handle())
+	var wr, cr winRect
+	proc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&wr)))
+	proc("GetClientRect").Call(hwnd, uintptr(unsafe.Pointer(&cr)))
+	winW, winH := int(wr.right-wr.left), int(wr.bottom-wr.top)
+	cliW, cliH := int(cr.right-cr.left), int(cr.bottom-cr.top)
+	wx, wy, www, www2 := 0, 0, 0, 0
+	if u.cw != nil {
+		wb := u.cw.BoundsPixels()
+		wx, wy, www, www2 = wb.X, wb.Y, wb.Width, wb.Height
+	}
+	nw, nh := u.clientSizeNow()
+	diagLogf("[geom] %s window=%dx%d client=%dx%d(%d,%d) widget=%dx%d@%d,%d "+
+		"clientSizeNow=%dx%d surface=%dx%d k=%.2f capH=%.1f gap=%d",
+		tag, winW, winH, cliW, cliH, int(cr.left), int(cr.top),
+		www, www2, wx, wy, nw, nh, u.surfaceW, u.surfaceH, u.k, capH,
+		cliH-www2)
+}

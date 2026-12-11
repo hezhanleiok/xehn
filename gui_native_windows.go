@@ -560,6 +560,12 @@ type natUI struct {
 	// stale connected:false snapshot last, and the freshly connected home page
 	// flipped back to the LAN IP and local flag until the next tick.
 	stateEpoch atomic.Int64
+
+	// geomFrames/geomLastH drive the first-frame geometry trace: the bottom band
+	// only exists while the surface is shorter than the widget, and these two
+	// fields make the client log that difference itself.
+	geomFrames int
+	geomLastH  int
 }
 
 // s scales a length (width, height, radius) from the design grid to pixels.
@@ -1010,6 +1016,15 @@ func (u *natUI) rebuildFonts(zoom float64) error {
 	if zoom <= 0 {
 		zoom = 1
 	}
+	// Refresh the SPECS first. defaultFontSpecs bakes in the 界面字号 rung
+	// (small/medium/large), so a cached slice keeps the point sizes from
+	// whenever it was built — which is why changing the setting did nothing
+	// until the next start. Rebuilding them here makes the change take effect on
+	// the next frame, without a cache key to keep in sync.
+	if u.m != nil {
+		u.disposeFonts()
+		u.fonts = defaultFontSpecs(u)
+	}
 	u.fontK = zoom
 	for _, spec := range u.fonts {
 		// The floor must stay low: at 200% DPI a 1:1 window needs zoom 0.5,
@@ -1204,6 +1219,13 @@ func (u *natUI) recordFrame(d time.Duration) {
 	u.frameMu.Unlock()
 	if report != "" {
 		diagLogf("[ui] %s", report)
+	}
+	// Geometry trace: the first frames are the only place the band can exist,
+	// and its height is the difference between two of these numbers.
+	if u.geomFrames < 12 || u.surfaceH != u.geomLastH {
+		u.geomFrames++
+		u.geomLastH = u.surfaceH
+		u.diagGeometry(fmt.Sprintf("paint#%d", u.geomFrames))
 	}
 }
 
