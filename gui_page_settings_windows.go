@@ -21,16 +21,16 @@ import (
 // QUIC 拦截) because "is it on?" is a fair question, and answers it in place
 // rather than sending them to a page that no longer exists.
 const (
-	setCardGap   = 20.0 // caption + gap between two groups
-	setCapH      = 16.0 // the group caption above a card
-	setRowH      = 50.0
-	setGroupGap  = 8.0
-	setRowPadX   = 18.0
-	setCtrlW     = 228.0 // widest control; narrower rows shrink only the box
-	setCtrlH     = 34.0
-	setFieldWide = 176.0
-	setFieldMid  = 148.0
-	setFieldSlim = 108.0
+	setCardGap   = 15.0 // caption + gap between two groups
+	setCapH      = 12.0 // the group caption above a card
+	setRowH      = 37.5
+	setGroupGap  = 6.0
+	setRowPadX   = 13.5
+	setCtrlW     = 171.0 // widest control; narrower rows shrink only the box
+	setCtrlH     = 25.5
+	setFieldWide = 132.0
+	setFieldMid  = 111.0
+	setFieldSlim = 81.0
 )
 
 // setRow describes one row of the settings column. kind picks the control, and
@@ -570,7 +570,7 @@ func familyLabel(f string) string {
 // synonym for one of the other two.
 func (u *natUI) paintThemePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = 44.0
+		rowH = 33.0
 		pad  = 6.0
 	)
 	items := []struct{ code, label, hint, icon string }{
@@ -583,7 +583,7 @@ func (u *natUI) paintThemePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(ax, py, aw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	cur := u.m.set.Theme
 	for i, it := range items {
@@ -609,7 +609,7 @@ func (u *natUI) paintThemePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 
 func (u *natUI) paintLangPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = 44.0
+		rowH = 33.0
 		pad  = 6.0
 	)
 	items := []struct{ code, label, hint string }{
@@ -621,7 +621,7 @@ func (u *natUI) paintLangPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(ax, py, aw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	cur := u.m.set.Lang
 	for i, it := range items {
@@ -700,7 +700,7 @@ func langLabel(l string) string {
 // paintRankPopup is the endpoint-selection dropdown (按延迟 / 按速度).
 func (u *natUI) paintRankPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = 48.0
+		rowH = 27.0
 		pad  = 6.0
 	)
 	items := []struct{ mode, label, hint string }{
@@ -712,7 +712,7 @@ func (u *natUI) paintRankPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(ax, py, aw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	cur := normalizeRank(u.m.set.EndpointRank)
 	for i, it := range items {
@@ -813,7 +813,7 @@ func (u *natUI) paintFamilyPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(ax, py, aw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	cur := u.m.set.IPFamily
 	v6ok := u.familyV6OK()
@@ -854,7 +854,7 @@ func (u *natUI) paintFamilyPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 // greyed-out row that only says "missing" leaves the user with nothing to do.
 func (u *natUI) paintPresetPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = 38.0
+		rowH = 28.5
 		pad  = 6.0
 	)
 	items := []string{modeBypass, modeBlacklist, modeGlobal, modeDirect, modeCustom}
@@ -863,7 +863,7 @@ func (u *natUI) paintPresetPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(ax, py, aw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	cur := u.m.set.ProxyMode
 	geo := geoDataReady()

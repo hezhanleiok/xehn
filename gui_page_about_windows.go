@@ -51,12 +51,12 @@ const (
 	// The page is a fixed stack that must fit the body box without scrolling:
 	// 210 hero + 125 (更新) + 263 (更多) = 598 of the 634 available, which leaves
 	// room for the licence line under it.
-	aboutRowH   = 46.0
-	aboutCapH   = 16.0
-	aboutCapGap = 7.0
-	aboutGap    = 10.0
-	aboutHeroH  = 210.0
-	aboutPadX   = 18.0
+	aboutRowH   = 45.0
+	aboutCapH   = 12.0
+	aboutCapGap = 5.0
+	aboutGap    = 7.5
+	aboutHeroH  = 205.0
+	aboutPadX   = 13.5
 )
 
 // aboutGroups is the page's single source of truth for its rows, so the layout
@@ -144,7 +144,7 @@ func (u *natUI) paintAboutHero(c *walk.Canvas, x, y, w float64) {
 	u.cardPlain(c, x, y, w, aboutHeroH)
 	cx := x + w/2
 
-	const logoW = 76.0
+	const logoW = 69.0
 	logoH := logoW * logoAspect
 	top := y + 20
 	u.drawLogo(c, cx-logoW/2, top, logoW)

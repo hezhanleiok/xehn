@@ -93,6 +93,34 @@ func (u *natUI) actionPages(id string) {
 		m.logTab = strings.TrimPrefix(id, "logtab:")
 		u.invalidate()
 
+	case id == "map:view:map", id == "map:view:list":
+		// Each half names the view it selects, so clicking the half already
+		// showing is a no-op rather than a flip.
+		m.mapList = id == "map:view:list"
+		u.invalidate()
+	case id == "map:zoomin":
+		if m.mapZoom < 2 {
+			m.mapZoom++
+		}
+		u.invalidate()
+	case id == "map:zoomout":
+		if m.mapZoom > 0 {
+			m.mapZoom--
+		}
+		u.invalidate()
+	case id == "map:locate":
+		// 定位 = "show me where I am": zoom in on the active node, or return to
+		// the whole world when nothing is up.
+		if m.connected {
+			if m.mapZoom == 0 {
+				m.mapZoom = 1
+			}
+		} else {
+			m.mapZoom = 0
+		}
+		m.mapList = false
+		u.invalidate()
+
 	case strings.HasPrefix(id, "nodefilter:"):
 		v := strings.TrimPrefix(id, "nodefilter:")
 		// The two quick toggles are independent of the region chip, so they flip

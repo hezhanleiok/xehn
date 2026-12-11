@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -79,77 +80,72 @@ func (u *natUI) homeLayout() homeGeo {
 	g.wwarp = u.m.proto == protoWWarp
 
 	const (
+		// The mock's main column: padding 16/26/20 with a 12px gap, scaled by
+		// 0.75 onto this client's grid.
 		padTop    = 12.0
-		padBottom = 12.0
-		gap       = 10.0
+		padBottom = 15.0
+		gap       = 9.0
 	)
-	// The info bar keeps the mock's proportions but is never allowed to eat the
-	// map: below 640 design px of body it drops to a single compact row.
-	g.infoH = 84
-	if u.dh < 640 {
-		g.infoH = 70
+	// The hero and the info bar are FIXED heights in the mock (322 / 88 at 1440,
+	// i.e. 241.5 / 66 here) and the map absorbs the slack. Sizing the hero as a
+	// fraction of the window was the single biggest drift from the approved art:
+	// at 700 tall it drew a 304-tall card where the mock draws 241.5, which
+	// pushed every line under it down and left the ring 25% too large.
+	g.infoH = 66
+	g.heroY = padTop
+	g.heroH = 241.5
+	if g.failed {
+		g.heroH = 274.5
 	}
 	avail := u.dh - padTop - padBottom - g.infoH - 2*gap
-	if avail < 200 {
-		avail = 200
+	// Very short windows cannot hold the poster stack at its mock size: give the
+	// map a floor and let the hero give way, never the other way round.
+	if maxHero := avail - 110; g.heroH > maxHero {
+		g.heroH = maxHero
 	}
-	g.heroY = padTop
-	g.heroH = avail * 0.45
-	if g.heroH < 236 {
-		g.heroH = 236
-	}
-	if g.heroH > 340 {
-		g.heroH = 340
-	}
-	if g.heroH > avail-120 {
-		g.heroH = avail - 120
+	if g.heroH < 176 {
+		g.heroH = 176
 	}
 
-	// Hero internals. The stack is measured, not hard-coded: the ring takes what
-	// is left after the two text lines and the pill, so the state word can never
-	// be pushed off the top of the card.
+	// Hero internals, straight from the mock: a 19px word line, a 12.5px line
+	// 7 below it, the 170px key 14 under that, then the 400x46 pill 18 under the
+	// key. The failed state adds a 46px retry button 18 below the pill.
 	const (
-		wordH  = 22.0
+		wordH  = 19.5
 		gap1   = 5.0
-		subH   = 14.0
-		gap2   = 12.0
-		gap3   = 14.0
-		pillH  = 40.0
-		retryH = 38.0
-		retryG = 10.0
+		subH   = 11.0
+		gap2   = 10.5
+		gap3   = 13.5
+		pillH  = 34.5
+		retryH = 34.5
+		retryG = 13.5
 	)
 	overhead := wordH + gap1 + subH + gap2 + gap3 + pillH
 	if g.failed {
 		overhead += retryG + retryH
 		g.showRetry = true
 	}
-	// The failed state carries an extra button, so it needs a taller card: the
-	// ring has a legibility floor and shrinking it to fit a button would trade a
-	// usable key for a crowded card.
-	if g.failed && g.heroH < overhead+88+16 {
-		g.heroH = overhead + 88 + 16
-	}
-	ring := g.heroH*0.58
-	if maxRing := g.heroH - overhead - 16; ring > maxRing {
+	ring := 127.5
+	if maxRing := g.heroH - overhead - 8; ring > maxRing {
 		ring = maxRing
 	}
-	if ring < 88 {
-		ring = 88
+	if ring < 84 {
+		ring = 84
 	}
 	g.ringSize = ring
-	g.ringW = math.Max(8, ring*0.071)
+	g.ringW = math.Max(6, ring*0.0706) // the mock's 12 on a 170 circle
 	g.discR = ring/2 - g.ringW/2 - 1
 
 	stackH := overhead + ring
 	top := g.heroY + (g.heroH-stackH)/2
-	if top < g.heroY+6 {
-		top = g.heroY + 6
+	if top < g.heroY+4 {
+		top = g.heroY + 4
 	}
 	g.wordY, g.wordH = top, wordH
 	g.uptimeY, g.uptimeH = top+wordH+gap1, subH
 	g.discCY = top + wordH + gap1 + subH + gap2 + ring/2
 	g.ddH = pillH
-	g.ddW = math.Min(400, g.w-24)
+	g.ddW = math.Min(300, g.w-24)
 	g.ddX = g.cx - g.ddW/2
 	g.ddY = top + wordH + gap1 + subH + gap2 + ring + gap3
 	g.retryH = retryH
@@ -161,9 +157,9 @@ func (u *natUI) homeLayout() homeGeo {
 	if g.mapH < 96 {
 		g.mapH = 96
 	}
-	g.mapHeadH = 40
-	if g.mapH < 150 {
-		g.mapHeadH = 32
+	g.mapHeadH = 34.5
+	if g.mapH < 130 {
+		g.mapHeadH = 28
 	}
 	return g
 }
@@ -237,7 +233,7 @@ func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
 	case g.failed:
 		word, col = tr("连接失败"), th.bad
 	}
-	u.textC(c, word, u.f.f14, col, u.r(g.x, g.wordY, g.w, g.wordH))
+	u.textC(c, word, u.f.f17, col, u.r(g.x, g.wordY, g.w, g.wordH))
 
 	// Second line: the session clock once up, the elapsed attempt while one is
 	// running, the last attempt's duration otherwise.
@@ -249,9 +245,9 @@ func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
 
 	if g.showRetry {
 		label := tr("重试")
-		bw := float64(u.measure(c, label, u.f.f10b))/u.k + 60
-		if bw < 120 {
-			bw = 120
+		bw := float64(u.measure(c, label, u.f.f13b))/u.k + 45
+		if bw < 90 {
+			bw = 90
 		}
 		r := u.r(g.cx-bw/2, g.retryY, bw, g.retryH)
 		bg := th.accent
@@ -259,7 +255,7 @@ func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
 			bg = mix(th.accent, rx(255, 255, 255), 0.12)
 		}
 		u.fillRound(c, bg, r, pillRad(g.retryH))
-		u.textC(c, label, u.f.f10b, th.accentText, r)
+		u.textC(c, label, u.f.f13b, th.accentText, r)
 		u.addSpot("connect", r, true)
 	}
 }
@@ -271,23 +267,23 @@ func (u *natUI) paintHomeLine(c *walk.Canvas, g homeGeo) {
 	box := u.r(g.x+16, g.uptimeY, g.w-32, g.uptimeH)
 	switch {
 	case u.m.connected && !connecting:
-		u.textC(c, clockText(sessionUptime(u.m.status)), u.f.fmonoM, th.faint, box)
+		u.textC(c, clockText(sessionUptime(u.m.status)), u.f.fmono, th.faint, box)
 	case connecting && !u.m.connected && !u.m.connectAt.IsZero():
 		d := time.Since(u.m.connectAt)
 		s := int64(d.Seconds())
-		u.textC(c, trf("用时 %02d:%02d", s/60, s%60), u.f.fmonoM, th.faint, box)
+		u.textC(c, trf("用时 %02d:%02d", s/60, s%60), u.f.fmono, th.faint, box)
 	case u.m.connected && connecting:
-		u.textC(c, tr("本次连接 ")+clockText(sessionUptime(u.m.status)), u.f.fmonoM, th.faint, box)
+		u.textC(c, tr("本次连接 ")+clockText(sessionUptime(u.m.status)), u.f.fmono, th.faint, box)
 	case g.failed:
 		line := trf("用时 %.1f 秒", u.m.connFailDur.Seconds())
 		if note := oneLine(u.m.connFailMsg, 46); note != "" {
 			line += " · " + note
 		}
-		u.textC(c, line, u.f.fmonoM, th.faint, box)
+		u.textC(c, line, u.f.fmono, th.faint, box)
 	case u.m.connFailDur > 0:
-		u.textC(c, trf("上次连接用时 %.1f 秒", u.m.connFailDur.Seconds()), u.f.fmonoM, th.faint, box)
+		u.textC(c, trf("上次连接用时 %.1f 秒", u.m.connFailDur.Seconds()), u.f.fmono, th.faint, box)
 	default:
-		u.textC(c, tr("点击圆形按键开始连接"), u.f.fmonoM, th.faint, box)
+		u.textC(c, tr("点击圆形按键开始连接"), u.f.fmono, th.faint, box)
 	}
 }
 
@@ -379,7 +375,11 @@ func (u *natUI) ringFraction(t float64, connected, connecting, winding, failed b
 		ph := 0.5 + 0.5*math.Sin(2*math.Pi*t/1.6)
 		return 0.18 + 0.44*ph, top + math.Mod(t*70, 360)
 	default:
-		return 0.18, top
+		// Idle draws NO arc. The mock's idle frame has an 88/392 dash, but on
+		// screen it reads as "a fifth of the way connected" on a button that is
+		// doing nothing — the approved light/dark idle shots show a bare track,
+		// and a stray blue arc there was the first thing reported as a bug.
+		return 0, top
 	}
 }
 
@@ -396,7 +396,7 @@ func (u *natUI) paintHomeDropdown(c *walk.Canvas, x, y, w, h float64) {
 	box := u.r(x, y, w, h)
 	u.fillRound(c, th.inset, box, pillRad(h))
 	u.strokeRound(c, th.line, box, pillRad(h))
-	enabled := !u.m.working && !u.m.connecting
+	enabled := !u.m.connecting && !u.m.cancelling
 	sub := u.m.set.ConnMode == "subscription"
 	hoverID := "drop:proto"
 	if sub {
@@ -406,22 +406,22 @@ func (u *natUI) paintHomeDropdown(c *walk.Canvas, x, y, w, h float64) {
 		u.strokeRound(c, th.accentLine, box, pillRad(h))
 	}
 
-	const padX = 18.0
+	const padX = 34.5 // the mock's 46 on a 400-wide pill
 	if sub {
 		name, cc, ms, hasMS := u.homeActiveProxy()
 		lx := x + padX
 		switch {
 		case u.m.set.SubAutoSelect:
-			bs := h - 18
-			u.fillRound(c, mix(th.accent2, th.inset, 0.82), u.r(lx, y+9, bs, bs), 7)
-			u.icon(c, "bolt", lx+bs*0.24, y+9+bs*0.24, bs*0.52, th.accent2)
-			lx += bs + 9
+			bs := h - 13.5
+			u.fillRound(c, mix(th.accent2, th.inset, 0.82), u.r(lx, y+6.75, bs, bs), 6)
+			u.icon(c, "bolt", lx+bs*0.24, y+6.75+bs*0.24, bs*0.52, th.accent2)
+			lx += bs + 6.75
 		case cc != "":
-			u.flagChip(c, lx, y+(h-16)/2, 24, 16, cc)
-			lx += 24 + 9
+			u.flagChip(c, lx, y+(h-12)/2, 18, 12, cc)
+			lx += 18 + 6.75
 		default:
-			u.icon(c, "globe", lx, y+h/2-9, 18, th.accent)
-			lx += 18 + 9
+			u.icon(c, "globe", lx, y+h/2-6.75, 13.5, th.accent)
+			lx += 13.5 + 6.75
 		}
 		label := tr("自动选择")
 		switch {
@@ -434,14 +434,14 @@ func (u *natUI) paintHomeDropdown(c *walk.Canvas, x, y, w, h float64) {
 		}
 		latW := 0.0
 		if hasMS {
-			latW = u.textW(itoa(int64(ms))+"ms", 11) + 14
+			latW = u.textW(itoa(int64(ms))+"ms", 10) + 10
 		}
-		labelW := w - (lx - x) - latW - 34
-		u.textL(c, label, u.f.f13b, th.text, u.r(lx, y, labelW, h))
+		labelW := w - (lx - x) - latW - 26
+		u.textL(c, label, u.f.f14, th.text, u.r(lx, y, labelW, h))
 		if hasMS {
-			u.textR(c, itoa(int64(ms))+"ms", u.f.f10b, homeLatColor(ms), u.r(x+w-latW-32, y, latW, h))
+			u.textR(c, itoa(int64(ms))+"ms", u.f.f10b, homeLatColor(ms), u.r(x+w-latW-24, y, latW, h))
 		}
-		u.icon(c, "chevron", x+w-26, y+h/2-6.5, 13, th.faint)
+		u.icon(c, "chevron", x+w-19, y+h/2-5, 10, th.faint)
 		u.addSpot("drop:homenode", box, enabled)
 		return
 	}
@@ -450,15 +450,18 @@ func (u *natUI) paintHomeDropdown(c *walk.Canvas, x, y, w, h float64) {
 	// layers-icon / WireGuard / 协议 row.
 	name := protoDisplayName(u.m.proto)
 	cap := tr("协议")
-	nw := float64(u.measure(c, name, u.f.f13b)) / u.k
+	nw := float64(u.measure(c, name, u.f.f14)) / u.k
 	cw := float64(u.measure(c, cap, u.f.f8)) / u.k
-	const is = 18.0
-	groupW := is + 9 + nw + 8 + cw
+	const (
+		is  = 13.5
+		gap = 6.75
+	)
+	groupW := is + gap + nw + 6 + cw
 	gx := x + (w-groupW)/2
 	u.icon(c, "shield", gx, y+h/2-is/2, is, th.dim)
-	u.txt(c, gx+is+9, y, nw+4, h, name, u.f.f13b, th.text)
-	u.txt(c, gx+is+9+nw+8, y+2, cw+4, h, cap, u.f.f8, th.faint)
-	u.icon(c, "chevron", x+w-30, y+h/2-6.5, 13, th.dim)
+	u.txt(c, gx+is+gap, y, nw+4, h, name, u.f.f14, th.text)
+	u.txt(c, gx+is+gap+nw+6, y+2, cw+4, h, cap, u.f.f8, th.faint)
+	u.icon(c, "chevron", x+w-19, y+h/2-5, 10, th.dim)
 	u.addSpot("drop:proto", box, enabled)
 }
 
@@ -473,16 +476,19 @@ func (u *natUI) paintHomeDropdown(c *walk.Canvas, x, y, w, h float64) {
 func (u *natUI) paintInfoBar(c *walk.Canvas, g homeGeo) {
 	u.cardPlain(c, g.x, g.infoY, g.w, g.infoH)
 	cw := g.w / 3
-	divH := g.infoH * 0.46
+	divH := 30.0
 	for i := 1; i < 3; i++ {
 		x := g.x + cw*float64(i)
 		u.fillRect(c, th.line, u.r(x, g.infoY+(g.infoH-divH)/2, 1, divH))
 	}
-	capH2 := 14.0
-	capY := g.infoY + g.infoH/2 - 20
+	capH2 := 11.0
+	capY := g.infoY + g.infoH/2 - 16
 	valY := capY + capH2 + 6
 
 	// Cell 1: exit IP (the LAN address while idle), with a copy affordance.
+	// Text and icon are laid out as ONE centred group: centring the text inside
+	// a box that was then given a right-edge icon put the icon on top of the
+	// last digits, which read as a dark blot over the address.
 	cellX := g.x
 	ipLabel := tr("本机 IP")
 	if u.m.connected {
@@ -491,48 +497,52 @@ func (u *natUI) paintInfoBar(c *walk.Canvas, g homeGeo) {
 	u.textC(c, ipLabel, u.f.f8, th.dim, u.r(cellX, capY, cw, capH2))
 	ip := u.displayIP()
 	if ip == "" {
-		u.textC(c, "—", u.f.fmonoM, th.faint, u.r(cellX, valY, cw, 22))
+		u.textC(c, "—", u.f.fmonoV, th.faint, u.r(cellX, valY, cw, 20))
 	} else {
-		font := u.f.fmonoM
+		font := u.f.fmonoV
 		if len(ip) > 20 {
 			font = u.f.fmono
 		}
-		ipW := float64(u.measure(c, ip, font))/u.k + 22
-		u.textC(c, ip, font, th.text, u.r(cellX+(cw-ipW)/2, valY, ipW, 22))
-		u.icon(c, "copy", cellX+(cw+ipW)/2-16, valY+3, 12, th.faint)
+		tw := float64(u.measure(c, ip, font)) / u.k
+		const (
+			iconS = 10.0
+			iconG = 6.0
+		)
+		gx := cellX + (cw-(tw+iconG+iconS))/2
+		u.textL(c, ip, font, th.text, u.r(gx, valY, tw+2, 20))
+		u.icon(c, "copy", gx+tw+iconG, valY+(20-iconS)/2, iconS, th.faint)
 		u.addSpot("copyip", u.r(cellX, g.infoY, cw, g.infoH), true)
 	}
 
-	// Cell 2: country + its second name. No osRegionCC() fallback — the Windows
-	// UI locale is not the machine's location, and using it painted a foreign
-	// flag on every launch.
+	// Cell 2: country + its second name. Gated on the tunnel: the cached
+	// geolocation describes the last EXIT address, so printing it beside a LAN
+	// IP claimed a country the machine was not in ("192.168.5.8 · 美国").
 	cellX = g.x + cw
-	cc, city := u.displayGeo()
 	u.textC(c, tr("国家 / 地区"), u.f.f8, th.dim, u.r(cellX, capY, cw, capH2))
+	cc, city := "", ""
+	if u.m.connected {
+		cc, city = u.displayGeo()
+	}
 	if cc == "" {
-		label := tr("—")
-		if !u.m.connected {
-			label = tr("本机")
-		}
-		u.textC(c, label, u.f.f13b, th.faint, u.r(cellX, valY, cw, 22))
+		u.textC(c, "—", u.f.f17, th.faint, u.r(cellX, valY, cw, 20))
 	} else {
 		name := regionLabel(cc)
 		sub := regionSubName(cc)
 		if city != "" {
 			sub = strings.TrimSpace(regionSubName(cc) + " · " + city)
 		}
-		nw := float64(u.measure(c, name, u.f.f13b)) / u.k
+		nw := float64(u.measure(c, name, u.f.f17)) / u.k
 		sw := 0.0
 		if sub != "" {
-			sw = float64(u.measure(c, sub, u.f.f8))/u.k + 8
+			sw = float64(u.measure(c, sub, u.f.f8))/u.k + 6
 		}
-		const flagW = 24.0
-		groupW := flagW + 8 + nw + sw
+		const flagW = 16.5
+		groupW := flagW + 6 + nw + sw
 		gx := cellX + (cw-groupW)/2
-		u.flagChip(c, gx, valY+2, flagW, 16, cc)
-		u.txt(c, gx+flagW+8, valY, nw+4, 22, name, u.f.f13b, th.text)
+		u.flagChip(c, gx, valY+2, flagW, flagW, cc)
+		u.txt(c, gx+flagW+6, valY, nw+4, 20, name, u.f.f17, th.text)
 		if sub != "" {
-			u.txt(c, gx+flagW+8+nw, valY+3, sw+4, 18, sub, u.f.f8, th.faint)
+			u.txt(c, gx+flagW+6+nw, valY+3, sw+4, 16, sub, u.f.f8, th.faint)
 		}
 	}
 
@@ -542,11 +552,11 @@ func (u *natUI) paintInfoBar(c *walk.Canvas, g homeGeo) {
 	ms := u.m.latency
 	switch {
 	case u.m.connected && ms > 0:
-		u.textC(c, itoa(ms)+" ms", u.f.fmonoM, homeLatColor(int(ms)), u.r(cellX, valY, cw, 22))
+		u.textC(c, itoa(ms)+" ms", u.f.fmonoV, homeLatColor(int(ms)), u.r(cellX, valY, cw, 20))
 	case u.m.connected:
-		u.textC(c, tr("检测中…"), u.f.f9, th.faint, u.r(cellX, valY, cw, 22))
+		u.textC(c, tr("检测中…"), u.f.f9, th.faint, u.r(cellX, valY, cw, 20))
 	default:
-		u.textC(c, "—", u.f.fmonoM, th.faint, u.r(cellX, valY, cw, 22))
+		u.textC(c, "—", u.f.fmonoV, th.faint, u.r(cellX, valY, cw, 20))
 	}
 }
 
@@ -565,41 +575,209 @@ func (u *natUI) paintInfoBar(c *walk.Canvas, g homeGeo) {
 func (u *natUI) paintMapCard(c *walk.Canvas, g homeGeo) {
 	u.cardPlain(c, g.x, g.mapY, g.w, g.mapH)
 
-	// Head.
+	// Head: title + node count on the left, the mock's tool cluster on the
+	// right (地图/列表 switch, zoom pair, locate).
 	headCY := g.mapY + g.mapHeadH/2
-	u.icon(c, "pin", g.x+18, headCY-7, 14, th.accent)
+	padX := 13.5
+	pinS := 11.25
+	u.icon(c, "pin", g.x+padX, headCY-pinS/2, pinS, th.accent)
 	title := tr("节点地图")
 	tw := float64(u.measure(c, title, u.f.f10))/u.k + 4
-	u.txt(c, g.x+40, g.mapY, tw, g.mapHeadH, title, u.f.f10, th.text)
+	tx := g.x + padX + pinS + 6
+	u.txt(c, tx, g.mapY, tw, g.mapHeadH, title, u.f.f10, th.text)
 	countries := u.mapNodeCountries()
 	total := 0
 	for _, n := range countries {
 		total += n
 	}
-	u.txt(c, g.x+40+tw+6, g.mapY, 160, g.mapHeadH, trf("共 %d 个节点", total), u.f.f8, th.faint)
+	u.txt(c, tx+tw+4, g.mapY, 150, g.mapHeadH, trf("共 %d 个节点", total), u.f.f8, th.faint)
+	u.paintMapTools(c, g, tx+tw+4)
 
-	// Live throughput on the right. This is the one readout the old traffic card
-	// carried that a user actually watches, so it survives the redesign.
-	if u.m.connected {
-		down := tr("↓ ") + speedText(lastOf(u.m.downRates))
-		up := tr("↑ ") + speedText(lastOf(u.m.upRates))
-		total := tr("本次 ") + byteText(u.m.sessionUp+u.m.sessionDown)
-		text := down + "   " + up + "   " + total
-		u.textR(c, text, u.f.fmonoM, th.faint, u.r(g.x+16, g.mapY, g.w-32, g.mapHeadH))
-	}
 	u.hline(c, g.x+1, g.mapY+g.mapHeadH, g.w-2, th.line)
 
-	// Map body.
 	bodyY := g.mapY + g.mapHeadH
 	bodyH := g.mapH - g.mapHeadH
-	if bodyH < 40 {
+	if bodyH < 30 {
+		return
+	}
+	// The body is a rectangle inside a rounded card: clip it to the card's own
+	// outline, or its square corners paint over the two bottom rounded ones and
+	// over the 1px border, which is what the mock's overflow:hidden prevents.
+	restore := u.clipRoundedCard(c, g.x, g.mapY, g.w, g.mapH, g.x+1, bodyY, g.w-2, bodyH)
+	defer restore()
+	if u.m.mapList {
+		u.paintMapList(c, g.x+1, bodyY, g.w-2, bodyH, countries)
 		return
 	}
 	u.paintNodeMap(c, g.x+1, bodyY, g.w-2, bodyH, countries)
+}
 
-	// Clicking the map is the "show me the list" affordance; the map itself has
-	// no zoom or pan, so this is the only interactive thing on the card.
-	u.addSpot("go:pageNodes", u.r(g.x+1, bodyY, g.w-2, bodyH), true)
+// paintMapTools draws the head's right cluster, right to left: 定位, the zoom
+// pair, then the 地图/列表 switch. Each control is a real spot — a dead button on
+// a card that looks interactive is worse than no button.
+func (u *natUI) paintMapTools(c *walk.Canvas, g homeGeo, reserveX float64) {
+	cy := g.mapY + g.mapHeadH/2
+	right := g.x + g.w - 13.5
+	btnH := 18.0
+	if g.mapHeadH < 30 {
+		btnH = 16.0
+	}
+	// 定位: a pill with an icon and a label.
+	locLabel := tr("定位")
+	lw := float64(u.measure(c, locLabel, u.f.f8))/u.k + 26
+	lr := u.r(right-lw, cy-btnH/2, lw, btnH)
+	u.fillRound(c, th.inset, lr, btnH/2)
+	u.strokeRound(c, th.line, lr, btnH/2)
+	u.icon(c, "pin", right-lw+7, cy-4.5, 9, th.dim)
+	u.txt(c, right-lw+17, cy-btnH/2, lw-19, btnH, locLabel, u.f.f8, th.dim)
+	u.addSpot("map:locate", lr, true)
+	right -= lw + 6
+
+	// Zoom pair, right to left: + then −, the way the mock draws them.
+	plusX := right - btnH
+	minusX := plusX - 3 - btnH
+	for _, b := range []struct {
+		id     string
+		x      float64
+		isPlus bool
+	}{{"map:zoomout", minusX, false}, {"map:zoomin", plusX, true}} {
+		r := u.r(b.x, cy-btnH/2, btnH, btnH)
+		u.circleFill(c, th.inset, b.x+btnH/2, cy, btnH/2)
+		u.circleStrokeW(c, th.line, b.x+btnH/2, cy, btnH/2, 1)
+		u.fillRect(c, th.dim, u.r(b.x+5, cy-0.6, btnH-10, 1.2))
+		if b.isPlus {
+			u.fillRect(c, th.dim, u.r(b.x+btnH/2-0.6, cy-5, 1.2, btnH-10))
+		}
+		u.addSpot(b.id, r, true)
+	}
+	right = minusX - 6
+
+	// 地图 / 列表 switch. Each half names the view it selects, so clicking the
+	// half you are already on is a no-op instead of a flip.
+	labels := []struct {
+		id, label string
+		on        bool
+	}{
+		{"map:view:map", tr("地图"), !u.m.mapList},
+		{"map:view:list", tr("列表"), u.m.mapList},
+	}
+	widths := make([]float64, len(labels))
+	segW := 0.0
+	for i, it := range labels {
+		widths[i] = float64(u.measure(c, it.label, u.f.f8))/u.k + 18
+		segW += widths[i]
+	}
+	segH := btnH + 4
+	sr := u.r(right-segW-4, cy-segH/2, segW+4, segH)
+	u.fillRound(c, th.inset, sr, 7)
+	u.strokeRound(c, th.line, sr, 7)
+	sx := right - segW
+	for i, it := range labels {
+		tr := u.r(sx, cy-segH/2+2, widths[i], segH-4)
+		if it.on {
+			u.fillRound(c, th.overlay, tr, 5)
+		}
+		col := th.dim
+		if it.on {
+			col = th.text
+		}
+		u.textC(c, it.label, u.f.f8, col, tr)
+		u.addSpot(it.id, tr, true)
+		sx += widths[i]
+	}
+	_ = reserveX
+}
+
+// paintMapList is the 列表 half of the head switch: the same countries the map
+// plots, as a compact table. It exists because the switch is in the mock and a
+// switch that does nothing is a lie.
+func (u *natUI) paintMapList(c *walk.Canvas, x, y, w, h float64, countries map[string]int) {
+	u.fillRect(c, th.inset, u.r(x, y, w, h))
+	type row struct {
+		cc    string
+		n     int
+		label string
+	}
+	rows := make([]row, 0, len(countries))
+	for cc, n := range countries {
+		rows = append(rows, row{cc, n, regionLabel(cc)})
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].n != rows[j].n {
+			return rows[i].n > rows[j].n
+		}
+		return rows[i].label < rows[j].label
+	})
+	const rowH = 26.0
+	padX := 13.5
+	max := int((h - 6) / rowH)
+	if max > len(rows) {
+		max = len(rows)
+	}
+	if max <= 0 {
+		return
+	}
+	for i := 0; i < max; i++ {
+		ry := y + 3 + float64(i)*rowH
+		if i%2 == 1 {
+			u.fillRect(c, mix(th.inset, th.card, 0.55), u.r(x, ry, w, rowH))
+		}
+		r := rows[i]
+		u.flagChip(c, x+padX, ry+(rowH-11)/2, 16.5, 11, r.cc)
+		u.txt(c, x+padX+22, ry, 140, rowH, r.label, u.f.f9, th.text)
+		u.textR(c, itoa(int64(r.n)), u.f.fmono, th.dim, u.r(x+w-padX-80, ry, 80, rowH))
+	}
+}
+
+// mapView is the lon/lat window the map is projected through. Zooming narrows
+// it around the focused point, which is what makes 定位 meaningful: the map
+// re-centres on the node you are actually exiting through.
+type mapView struct{ lon0, lon1, lat0, lat1 float64 }
+
+// mapFocus is the point the zoom and 定位 centre on: the active node's country,
+// or the middle of the world when nothing is up.
+func (u *natUI) mapFocus() (float64, float64) {
+	cc, _ := u.displayGeo()
+	if cc == "" {
+		cc = u.m.status.Country
+	}
+	if lon, lat, ok := countryLonLat(cc); ok {
+		return lon, lat
+	}
+	return 0, 20
+}
+
+func (u *natUI) mapWindow() mapView {
+	zoom := 1.0
+	switch u.m.mapZoom {
+	case 1:
+		zoom = 1.8
+	case 2:
+		zoom = 2.8
+	}
+	if zoom <= 1 {
+		return mapView{-180, 180, -58, 84}
+	}
+	flon, flat := u.mapFocus()
+	lonSpan := 360.0 / zoom
+	latSpan := 142.0 / zoom
+	lon0 := flon - lonSpan/2
+	lat0 := flat - latSpan/2
+	// Keep the window inside the projection's own bounds instead of letting it
+	// run off the edge and paint an empty margin.
+	if lon0 < -180 {
+		lon0 = -180
+	}
+	if lon0+lonSpan > 180 {
+		lon0 = 180 - lonSpan
+	}
+	if lat0 < -58 {
+		lat0 = -58
+	}
+	if lat0+latSpan > 84 {
+		lat0 = 84 - latSpan
+	}
+	return mapView{lon0, lon0 + lonSpan, lat0, lat0 + latSpan}
 }
 
 // paintNodeMap draws the dot-matrix land and the node markers.
@@ -608,61 +786,90 @@ func (u *natUI) paintNodeMap(c *walk.Canvas, x, y, w, h float64, countries map[s
 	if r.Width < 8 || r.Height < 8 {
 		return
 	}
-	if u.mapCV != nil && u.mapW == r.Width && u.mapH == r.Height {
-		win.BitBlt(c.HDC(), int32(r.X), int32(r.Y), int32(r.Width), int32(r.Height),
-			u.mapCV.HDC(), 0, 0, win.SRCCOPY)
-	} else if bmp := u.rebuildMap(r.Width, r.Height); bmp == nil {
-		u.fillRound(c, th.inset, r, 0)
-	} else {
-		win.BitBlt(c.HDC(), int32(r.X), int32(r.Y), int32(r.Width), int32(r.Height),
-			u.mapCV.HDC(), 0, 0, win.SRCCOPY)
+	v := u.mapWindow()
+	sig := fmt.Sprintf("%d|%d|%v|%v|%.2f|%.2f|%.2f|%.2f",
+		r.Width, r.Height, th.inset, th.land, v.lon0, v.lon1, v.lat0, v.lat1)
+	if u.mapCV == nil || u.mapSig != sig {
+		if u.rebuildMap(r.Width, r.Height, v, sig) == nil {
+			u.fillRect(c, th.inset, r)
+			return
+		}
 	}
+	win.BitBlt(c.HDC(), int32(r.X), int32(r.Y), int32(r.Width), int32(r.Height),
+		u.mapCV.HDC(), 0, 0, win.SRCCOPY)
 
-	// Markers, drawn live because they move with the session. One dot per
-	// country that has nodes; the active country gets the ringed marker and its
-	// label pill, so "where am I" is answerable without reading the numbers.
+	// Markers, drawn live because they move with the session.
+	pxOf := func(lon float64) float64 { return x + (lon-v.lon0)/(v.lon1-v.lon0)*w }
+	pyOf := func(lat float64) float64 { return y + (v.lat1-lat)/(v.lat1-v.lat0)*h }
+
 	activeCC, _ := u.displayGeo()
-	if u.m.connected && activeCC == "" {
+	if activeCC == "" && u.m.connected {
 		activeCC = u.m.status.Country
 	}
 	for cc, n := range countries {
 		lon, lat, ok := countryLonLat(cc)
-		if !ok {
+		if !ok || strings.EqualFold(cc, activeCC) {
 			continue
 		}
-		px := x + (lon+180)/360*w
-		py := y + (84-lat)/(84+58)*h
+		px, py := pxOf(lon), pyOf(lat)
 		if px < x+4 || px > x+w-4 || py < y+4 || py > y+h-4 {
 			continue
 		}
-		if strings.EqualFold(cc, activeCC) {
-			continue // drawn below, with the ring
-		}
-		rad := 3.0
+		rad := 2.6
 		if n > 1 {
-			rad = 3.6
+			rad = 3.1
 		}
-		u.circleFill(c, mix(th.ok, th.card, 0.35), px, py, rad+1.6)
+		u.circleFill(c, mix(th.ok, th.inset, 0.55), px, py, rad+1.5)
 		u.circleFill(c, th.ok, px, py, rad)
 	}
 	if lon, lat, ok := countryLonLat(activeCC); ok {
-		px := x + (lon+180)/360*w
-		py := y + (84-lat)/(84+58)*h
-		if px >= x+6 && px <= x+w-6 && py >= y+6 && py <= y+h-6 {
-			t := float64(time.Now().UnixNano()) / 1e9
-			pulse := 0.5 + 0.5*math.Sin(2*math.Pi*t/2.4)
-			u.circleStrokeW(c, mix(th.card, th.accent, 0.35+0.35*pulse), px, py, 15, 1.4)
-			u.circleStrokeW(c, mix(th.card, th.accent, 0.55), px, py, 10, 1.4)
-			u.circleFill(c, th.accent, px, py, 5)
-			u.circleFill(c, rx(255, 255, 255), px, py, 1.8)
+		px, py := pxOf(lon), pyOf(lat)
+		if px >= x+14 && px <= x+w-14 && py >= y+10 && py <= y+h-10 {
+			u.paintMapActive(c, px, py, activeCC)
 		}
+	}
+}
+
+// paintMapActive draws the focused node: the mock's double ring around a small
+// gradient dot, with the country and city on a pill beside it.
+func (u *natUI) paintMapActive(c *walk.Canvas, px, py float64, cc string) {
+	t := float64(time.Now().UnixNano()) / 1e9
+	pulse := 0.5 + 0.5*math.Sin(2*math.Pi*t/2.4)
+	u.circleStrokeW(c, mix(th.inset, th.ok, 0.45+0.35*pulse), px, py, 12, 1)
+	u.circleStrokeW(c, mix(th.inset, th.ok, 0.6), px, py, 8.6, 1)
+	u.circleFill(c, th.ok, px, py, 5.6)
+	u.circleFill(c, rx(255, 255, 255), px, py, 1.6)
+
+	// Label pill: flag + country + city, like the mock's 东京 01 chip.
+	label := regionLabel(cc)
+	city := u.m.status.NodeCity
+	if city == "" {
+		city = regionSubName(cc)
+	}
+	lw := float64(u.measure(c, label, u.f.f9))/u.k + 34
+	cw := 0.0
+	if city != "" {
+		cw = float64(u.measure(c, city, u.f.f8))/u.k + 6
+	}
+	total := lw + cw
+	lx := px + 14
+	if lx+total > u.contentX()+u.contentW()-8 {
+		lx = px - 14 - total
+	}
+	r := u.r(lx, py-9, total, 18)
+	u.fillRound(c, th.card, r, 9)
+	u.strokeRound(c, th.line, r, 9)
+	u.flagChip(c, lx+5, py-4.5, 13.5, 9, cc)
+	u.txt(c, lx+22, py-9, lw-18, 18, label, u.f.f9, th.text)
+	if city != "" {
+		u.txt(c, lx+lw, py-9, cw+4, 18, city, u.f.f8, th.faint)
 	}
 }
 
 // rebuildMap renders the land dot matrix into an offscreen bitmap. Returns nil
 // when no bitmap could be made, so the caller can fall back to a flat fill
 // rather than showing a hole.
-func (u *natUI) rebuildMap(pxW, pxH int) *walk.Bitmap {
+func (u *natUI) rebuildMap(pxW, pxH int, v mapView, sig string) *walk.Bitmap {
 	u.disposeMap()
 	if pxW < 8 || pxH < 8 {
 		return nil
@@ -681,20 +888,21 @@ func (u *natUI) rebuildMap(pxW, pxH int) *walk.Bitmap {
 	pitch := math.Max(3, 7*u.k)
 	rad := math.Max(0.9, 1.55*u.k)
 	fw, fh := float64(pxW), float64(pxH)
+	brush := u.fillBrush(th.land)
 	for gy := pitch / 2; gy < fh; gy += pitch {
-		lat := 84 - gy/fh*142
+		lat := v.lat1 - gy/fh*(v.lat1-v.lat0)
 		for gx := pitch / 2; gx < fw; gx += pitch {
-			lon := gx/fw*360 - 180
-			if !onLand(lon, lat) {
+			lon := v.lon0 + gx/fw*(v.lon1-v.lon0)
+			if !onLand(lon, lat) && !nearLand(lon, lat, 1.2) {
 				continue
 			}
-			cv.FillEllipsePixels(u.fillBrush(th.land), walk.Rectangle{
+			cv.FillEllipsePixels(brush, walk.Rectangle{
 				X: int(gx - rad), Y: int(gy - rad),
 				Width: int(2*rad + 1), Height: int(2*rad + 1),
 			})
 		}
 	}
-	u.mapBmp, u.mapCV, u.mapW, u.mapH = bmp, cv, pxW, pxH
+	u.mapBmp, u.mapCV, u.mapW, u.mapH, u.mapSig = bmp, cv, pxW, pxH, sig
 	return bmp
 }
 
@@ -711,6 +919,7 @@ func (u *natUI) disposeMap() {
 		u.mapBmp = nil
 	}
 	u.mapW, u.mapH = 0, 0
+	u.mapSig = ""
 }
 
 // mapNodeCountries counts the nodes per country for the active mode, so the map
@@ -936,7 +1145,7 @@ func (u *natUI) paintHomeNodePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 
 func (u *natUI) paintProtoPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = 40.0
+		rowH = 30.0
 		pad  = 6.0
 	)
 	protos := []string{protoWG, protoAWG, protoWWarp, protoMASQUE, protoMASQUEH2, protoMASQUEMASQUE}
@@ -945,7 +1154,7 @@ func (u *natUI) paintProtoPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(px, py, aw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	for i, p := range protos {
 		ry := py + pad + float64(i)*rowH
@@ -1038,7 +1247,7 @@ func (u *natUI) paintRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(px, py, pw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	maxScroll := items - visible
 	if u.m.regionScroll > maxScroll {
@@ -1389,7 +1598,7 @@ func (u *natUI) paintVPNRegionPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	box := u.r(px, py, pw, ph)
 	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
 	u.fillRound(c, th.card, box, panelRadius)
-	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+	u.strokeRound(c, th.line2, box, panelRadius)
 
 	u.vpnPickerHeader(c, px, py+pad, pw, headerH)
 	u.vpnProbeProgressRow(c, px, py+pad+headerH, pw, progressH)

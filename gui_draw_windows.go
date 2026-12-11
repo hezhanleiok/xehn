@@ -5,9 +5,11 @@ package main
 import (
 	"math"
 	"strconv"
+	"syscall"
 	"time"
 
 	"github.com/lxn/walk"
+	"github.com/lxn/win"
 )
 
 // ---------------------------------------------------------------------------
@@ -407,6 +409,50 @@ func (u *natUI) textC(c *walk.Canvas, s string, f *walk.Font, col walk.Color, r 
 // txt draws a single left-aligned line at (x, y) with the given height.
 func (u *natUI) txt(c *walk.Canvas, x, y, w, h float64, s string, f *walk.Font, col walk.Color) {
 	u.textL(c, s, f, col, u.r(x, y, w, h))
+}
+
+// ---------------------------------------------------------------------------
+// Rounded clip
+//
+// GDI has no "clip to this rounded rect" call, so the map body — which is a
+// blitted bitmap and therefore rectangular — would square off the bottom of a
+// card whose corners are rounded. These helpers build the region the card's
+// overflow:hidden would produce and put it on the canvas DC, then take it back.
+// ---------------------------------------------------------------------------
+
+var (
+	gdi32dll          = syscall.NewLazyDLL("gdi32.dll")
+	procCreateRoundRg = gdi32dll.NewProc("CreateRoundRectRgn")
+	procSelectClipRgn = gdi32dll.NewProc("SelectClipRgn")
+)
+
+// clipRoundedCard restricts drawing on c to the card's rounded outline
+// intersected with body (a design-space rectangle). It returns a function that
+// restores the previous clip; callers must call it before drawing anything else.
+func (u *natUI) clipRoundedCard(c *walk.Canvas, cardX, cardY, cardW, cardH, bodyX, bodyY, bodyW, bodyH float64) func() {
+	if c == nil {
+		return func() {}
+	}
+	r := u.s(cardRadius)
+	cr, _, _ := procCreateRoundRg.Call(uintptr(u.sx(cardX)), uintptr(u.sy(cardY)),
+		uintptr(u.sx(cardX+cardW)+1), uintptr(u.sy(cardY+cardH)+1),
+		uintptr(2*r), uintptr(2*r))
+	if cr == 0 {
+		return func() {}
+	}
+	body := win.CreateRectRgn(int32(u.sx(bodyX)), int32(u.sy(bodyY)),
+		int32(u.sx(bodyX+bodyW)), int32(u.sy(bodyY+bodyH)))
+	if body == 0 {
+		win.DeleteObject(win.HGDIOBJ(cr))
+		return func() {}
+	}
+	win.CombineRgn(win.HRGN(cr), win.HRGN(cr), body, win.RGN_AND)
+	win.DeleteObject(win.HGDIOBJ(body))
+	procSelectClipRgn.Call(uintptr(c.HDC()), cr)
+	return func() {
+		procSelectClipRgn.Call(uintptr(c.HDC()), 0)
+		win.DeleteObject(win.HGDIOBJ(cr))
+	}
 }
 
 // ---------------------------------------------------------------------------

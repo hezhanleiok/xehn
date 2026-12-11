@@ -15,6 +15,38 @@ import (
 // countries it cannot place, and no page may keep a function from the old layout
 // that nothing calls.
 
+// TestHomeMatchesTheMockGeometry pins the numbers the approved mock draws at
+// 1440x900 scaled onto this client's 1080-wide grid. They drifted once already —
+// the hero was sized as a fraction of the window instead of the mock's fixed
+// 322, which pushed every line below it down and inflated the ring by 25%.
+func TestHomeMatchesTheMockGeometry(t *testing.T) {
+	u := &natUI{k: 1, dw: 1080, dh: 700, m: newNatModel()}
+	g := u.homeLayout()
+	cases := []struct {
+		name string
+		got  float64
+		want float64
+	}{
+		{"hero height", g.heroH, 241.5},
+		{"info bar height", g.infoH, 66},
+		{"ring diameter", g.ringSize, 127.5},
+		{"protocol pill width", g.ddW, 300},
+		{"protocol pill height", g.ddH, 34.5},
+		{"map head height", g.mapHeadH, 34.5},
+		{"gap between cards", g.infoY - (g.heroY + g.heroH), 9},
+	}
+	for _, c := range cases {
+		if math.Abs(c.got-c.want) > 0.01 {
+			t.Errorf("%s is %v, the mock draws %v", c.name, c.got, c.want)
+		}
+	}
+	// The failed state is the mock's 366-tall card, not the idle one plus slack.
+	u.m.connFail = true
+	if got := u.homeLayout().heroH; math.Abs(got-274.5) > 0.01 {
+		t.Errorf("failed-state hero height is %v, the mock draws 274.5", got)
+	}
+}
+
 // TestHomeHeroStackFitsItsCard checks the vertical budget at the heights the
 // window actually takes: the state word, the session line, the ring and the pill
 // all have to sit inside the hero card, including in the failed state where the
@@ -80,7 +112,7 @@ func TestRingFractionMatchesTheMock(t *testing.T) {
 		connected, connecting, discon, failed bool
 		want                          float64
 	}{
-		{"idle", false, false, false, false, 0.18},
+		{"idle", false, false, false, false, 0},
 		{"connected", true, false, false, false, 1},
 		{"failed", false, false, false, true, 0},
 		{"disconnecting", false, false, true, false, 0.30},

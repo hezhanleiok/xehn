@@ -60,7 +60,7 @@ if (-not $SkipBuild) {
     # multi-size .ico rsrc bakes into the exe as the program icon. The mark lives
     # in ui-mockups/ (extracted from the raw square art, white background and
     # watermark removed); a missing source leaves the committed artifacts.
-    $logoSrc = Join-Path $here '..\ui-mockups\logo-mark.png'
+    $logoSrc = Join-Path $here '..\ui-redesign-v2\web\logo.png'
     if (Test-Path $logoSrc) {
         go run ./tools/mklogo -src $logoSrc -png assets/logo.png -ico logo.ico
         if ($LASTEXITCODE -ne 0) { Pop-Location; throw "mklogo failed to build the logo artifacts" }

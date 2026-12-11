@@ -144,9 +144,9 @@ var th = paletteLight
 // same visual language: one radius per surface class, no paint site inventing a
 // rounder corner than its neighbours.
 const (
-	cardRadius  = 16.0 // content cards and the large popups
-	panelRadius = 20.0 // the protocol selector, popups
-	ctrlRadius  = 10.0 // buttons, inputs, chips
+	cardRadius  = 10.5 // the mock's 14 on a content card
+	panelRadius = 15.0 // the protocol selector, popups
+	ctrlRadius  = 7.0  // buttons, inputs, chips (the mock's 9)
 )
 
 // pillRad is the fully-round radius for a control of the given height: GDI+'s
@@ -156,7 +156,7 @@ func pillRad(h float64) float64 { return h / 2 }
 
 // navRadius is the sidebar selection's corner radius: a soft pill, the way the
 // mock highlights the active rail item.
-const navRadius = 12.0
+const navRadius = 9.0
 
 // darkNow reports whether the UI is currently dark. ThemeAuto defers to the
 // system's app-theme preference; anything else is explicit.
@@ -200,6 +200,15 @@ func (u *natUI) applyTheme() {
 	// frame from the new palette.
 	u.disposeBrushes()
 	u.disposeWallpaper()
+	// The form's own background is the window class brush, and its default is
+	// white. Any row the widget does not cover — a resize in flight, a DPI
+	// change, the last pixel row — showed that white as "底部一条白边" in both
+	// themes. Matching it to the canvas makes such a strip invisible.
+	if u.mw != nil {
+		if br, err := walk.NewSolidColorBrush(th.window); err == nil {
+			u.mw.SetBackground(br)
+		}
+	}
 	setDarkTitleBar(u.mw, darkNow(u.m.set))
 	u.setFrameColor()
 	u.invalidate()

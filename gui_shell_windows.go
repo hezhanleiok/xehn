@@ -27,18 +27,19 @@ import (
 // rail keeps its width at every window size and the page column absorbs the
 // extra pixels instead.
 const (
-	// railW is the pane width. The mock draws 208 at 1440, which is 156 here;
-	// 176 is the width at which the longest label (关于/设置) still clears the
-	// icon + gap without ellipsis at this client's type scale.
-	railW = 176.0
+	// railW is the pane width: the mock draws 208 at 1440, which is exactly 156
+	// on this client's 1080-wide grid. It used to be widened to 176 to keep the
+	// old (larger) type from ellipsising; with the type ramp on the mock's scale
+	// the approved width fits again.
+	railW = 156.0
 
-	// Page column padding: the mock's 26 / 20 / 16, scaled to 20 / 15 / 12.
-	shellPadX = 20.0
+	// Page column padding: the mock's 26 / 20 / 16, scaled to 19.5 / 15 / 12.
+	shellPadX = 19.5
 	shellPadY = 12.0
 
 	// The page head band: a 20px title, a 12px subtitle on the same baseline,
 	// and the page's actions on the right edge. The body starts right below it.
-	shellHeadH = 44.0
+	shellHeadH = 28.5
 	shellBodyY = shellHeadH + 8
 
 	// shellBodyH is the height every page's content box may use: from the head's
@@ -47,7 +48,7 @@ const (
 	shellBodyH = 700 - shellBodyY - 14
 
 	// Nav rows: 56 high and 7 apart at 1440, i.e. 42/5 here, at radius 10.
-	navRowH   = 44.0
+	navRowH   = 42.0
 	navRowGap = 5.0
 	navRowR   = 8.0
 )
@@ -221,20 +222,26 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 
 	// Brand: the mark centred at the top, the wordmark under it. The mock's
 	// logo is 76 at 1440 (57 here) and the wordmark is 13px tracked out 2px.
-	const logoW = 58.0
+	const logoW = 57.0
 	brandTop := 15.0
 	u.drawLogo(c, (sw-logoW)/2, brandTop, logoW)
 	logoH := logoW * logoAspect
 	nameY := brandTop + logoH + 4
-	u.textC(c, "XEHN", u.f.f13b, th.text, u.r(0, nameY, sw, 20))
+	u.textC(c, "XEHN", u.f.f10b, th.text, u.r(0, nameY, sw, 16))
 
 	// Navigation. The active row is the only one with a backing; the rest are
 	// icon + label in --t2, brightening to --t1 on hover.
-	navY := nameY + 20 + 10
+	const (
+		navPadX = 9.0  // the mock's 12
+		navInX  = 12.0 // the row's own 16
+		navIcon = 16.5 // the mock's 22
+		navGap  = 10.5 // icon-to-label, the mock's 14
+	)
+	navY := nameY + 16 + 10
 	for i, n := range navItems {
 		y := navY + float64(i)*(navRowH+navRowGap)
-		r := u.r(9, y, sw-18, navRowH)
-		u.navRowBg(c, r, n.page, 9, y, sw-18, navRowH)
+		r := u.r(navPadX, y, sw-2*navPadX, navRowH)
+		u.navRowBg(c, r, n.page, navPadX, y, sw-2*navPadX, navRowH)
 		iconCol, txtCol := th.dim, th.dim
 		switch {
 		case u.m.page == n.page:
@@ -242,15 +249,15 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 		case u.m.hover == "nav:"+n.page:
 			iconCol, txtCol = th.dim, th.text
 		}
-		const iconS = 17.0
-		u.icon(c, n.icon, 9+13, y+(navRowH-iconS)/2, iconS, iconCol)
-		u.txt(c, 9+13+iconS+10, y, sw-18-13-iconS-10-8, navRowH, tr(n.label), u.f.f14, txtCol)
+		u.icon(c, n.icon, navPadX+navInX, y+(navRowH-navIcon)/2, navIcon, iconCol)
+		tx := navPadX + navInX + navIcon + navGap
+		u.txt(c, tx, y, sw-navPadX-tx-4, navRowH, tr(n.label), u.f.f15, txtCol)
 		u.addSpot("nav:"+n.page, r, true)
 	}
 
 	// Foot: a hairline and the running version, centred — the mock's 42px band.
 	fullH := u.dh + capH
-	footH := 32.0
+	footH := 31.5
 	footY := fullH - footH
 	u.hline(c, 0, footY, sw-1, th.line)
 	u.textC(c, shortVersion(), u.f.f8, th.faint, u.r(0, footY, sw, footH))
@@ -268,8 +275,8 @@ type pageHeadAction struct {
 // baseline, the hairline and the right-edge padding cannot drift between pages.
 func (u *natUI) paintPageHead(c *walk.Canvas) {
 	x, w := u.contentX(), u.contentW()
-	const y = 6.0
-	titleY, titleH := y+2, 24.0
+	const y = 4.0
+	titleY, titleH := y, 20.0
 
 	titleW := float64(u.measure(c, tr(u.pageTitle()), u.f.f15b))/u.k + 4
 	u.txt(c, x, titleY, titleW, titleH, tr(u.pageTitle()), u.f.f15b, th.text)
@@ -280,11 +287,11 @@ func (u *natUI) paintPageHead(c *walk.Canvas) {
 		// own footer where they describe the visible rows. Its measured width
 		// becomes the left limit the tool group may not cross, so a narrow window
 		// drops tools instead of drawing them over the switch.
-		sw := u.paintConnModeSwitch(c, x+titleW+14, y+2, 34)
+		sw := u.paintConnModeSwitch(c, x+titleW+14, y, 25.5)
 		u.nodesHeadLeft = x + titleW + 14 + sw + 12
 	} else {
 		subX := x + titleW + 12
-		u.txt(c, subX, titleY+3, w-titleW-16, 18, tr(u.pageSubtitle()), u.f.f9, th.faint)
+		u.txt(c, subX, titleY+2, w-titleW-16, 16, tr(u.pageSubtitle()), u.f.f9, th.faint)
 	}
 
 	switch u.m.page {
@@ -318,15 +325,15 @@ func headActionsWidth(acts []pageHeadAction) float64 {
 // headBtnW is a head button's width: the label plus its icon and padding, with a
 // floor so the icon-only variants stay square.
 func headBtnW(label string, withIcon bool) float64 {
-	w := chipWidth(label) + 6
+	w := chipWidth(label) + 4
 	if withIcon {
-		w += 18
+		w += 13.5
 	}
 	if len(label) == 0 {
-		w = 34
+		w = 25.5
 	}
-	if w < 72 && len(label) > 0 {
-		w = 72
+	if w < 54 && len(label) > 0 {
+		w = 54
 	}
 	return w
 }
@@ -358,11 +365,11 @@ func (u *natUI) headButton(c *walk.Canvas, x, y, w, h float64, a pageHeadAction)
 	u.fillRound(c, bg, r, ctrlRadius-1)
 	u.strokeRound(c, line, r, ctrlRadius-1)
 	if a.icon != "" {
-		const is = 14.0
+		const is = 10.5
 		tw := float64(u.measure(c, a.label, u.f.f10))/u.k + 2
-		gx := x + (w-(is+7+tw))/2
+		gx := x + (w-(is+5+tw))/2
 		u.icon(c, a.icon, gx, y+(h-is)/2, is, fg)
-		u.txt(c, gx+is+7, y, tw+2, h, a.label, u.f.f10, fg)
+		u.txt(c, gx+is+5, y, tw+2, h, a.label, u.f.f10, fg)
 	} else {
 		u.textC(c, a.label, u.f.f10, fg, r)
 	}

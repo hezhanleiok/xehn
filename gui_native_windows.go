@@ -46,7 +46,7 @@ const guiNativeAvailable = true
 // related instead of hand-sized.
 type fonts struct {
 	f8, f9, f10, f10b, f11b, f12b, f12, f13, f13b, f14, f15, f15b, f16b, f17, f17b, f18b, f22b, f25b, f30b *walk.Font
-	fmono, fmonoM, fmonoL                                                                                    *walk.Font
+	fmono, fmonoM, fmonoL, fmonoV                                                                             *walk.Font
 }
 
 // fontSpec is one face of the ramp: where to store it, its family and its size
@@ -210,6 +210,11 @@ type natModel struct {
 	// its own field because ctrlRect is overwritten by the 加号 button drawn after
 	// it, and the manager popup must open under the pill, not under the plus.
 	subPillRect walk.Rectangle
+
+	// Home map card: which half of the 地图/列表 switch is showing, and how far
+	// the map is zoomed (0 = whole world, 1 = 1.8x, 2 = 2.8x around the focus).
+	mapList bool
+	mapZoom int
 
 	// Shell state: which page, which tab inside it, and the node list's own
 	// view (search text, filter, sort, how many rows fit).
@@ -456,6 +461,11 @@ type natUI struct {
 	mapCV  *walk.Canvas
 	mapW   int
 	mapH   int
+	// mapSig is the bitmap's identity: pixel size, both palette colours and the
+	// projection window. Keyed on size alone the map kept the previous theme's
+	// (white) background after a dark/light switch — the bitmap is never
+	// rebuilt unless something in this string changes.
+	mapSig string
 	// ovLogo is the modal header's app mark, decoded and scaled once. A modals
 	// repaint every time the caret blinks, so re-decoding the PNG per frame is
 	// exactly the kind of per-frame work the frame budget cannot afford.
@@ -651,36 +661,36 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	u.applyTheme()
 	u.applyLang()
 
-	// Hierarchy comes from size and colour; bold is reserved for values and
-	// titles. Nav and body text stay regular so small windows never look chunky.
+	// Sizes are Windows POINTS, and the mock is authored at 1440x900 CSS pixels:
+	// one mock pixel is 0.75 design px on this 1080-wide grid, and one design px
+	// is 0.75pt. So pt = mockPx * 0.5625 — reading the mock's pixel sizes
+	// straight into the ladder is what made every label a third too large. The
+	// floor is 7pt: below that Chinese glyphs turn to mush even though the mock
+	// asks for it.
 	u.fonts = []fontSpec{
-		{&u.f.f8, uiFont, 9, 0},                // caption / hint
-		{&u.f.f9, uiFont, 10, 0},               // label, list text
-		{&u.f.f10, uiFont, 11, 0},              // body
-		{&u.f.f10b, uiFont, 11, walk.FontBold}, // body, emphasised
-		{&u.f.f11b, uiFont, 11, walk.FontBold}, // card title
-		{&u.f.f12b, uiFont, 12, walk.FontBold}, // stat value, tab
-		{&u.f.f12, uiFont, 10, 0},              // small
-		{&u.f.f13, uiFont, 11, 0},              // sidebar status
-		{&u.f.f13b, uiFont, 12, walk.FontBold}, // brand, button word
-		// f14/f17 are the mock's 14.5px and 17px steps (log lines, list rows,
-		// the node table's names). Without them the row text had to borrow f10
-		// (11pt) and read a size smaller than the approved layout everywhere.
-		{&u.f.f14, uiFont, 14, 0},              // list row name, 14-15px
-		{&u.f.f15, uiFont, 15, 0},              // nav labels, regular weight
-		{&u.f.f15b, uiFont, 15, walk.FontBold}, // page title
-		{&u.f.f16b, uiFont, 13, walk.FontBold}, // sidebar item
-		{&u.f.f17, uiFont, 14, 0},              // node table rows, region value
-		{&u.f.f17b, uiFont, 15, walk.FontBold}, // big value (IP, rate, ms)
-		{&u.f.f18b, uiFont, 17, walk.FontBold}, // display
-		{&u.f.f22b, uiFont, 18, walk.FontBold}, // display, large
-		{&u.f.f25b, uiFont, 20, walk.FontBold}, // hero
-		{&u.f.f30b, uiFont, 24, walk.FontBold}, // hero, large
-		{&u.f.fmono, "Consolas", 10, 0},
-		// fmonoM is the 12.5px mono the log rows and the latency column use;
-		// fmonoL stays the oversized session clock under the connect key.
-		{&u.f.fmonoM, "Consolas", 12, 0},
-		{&u.f.fmonoL, "Consolas", 16, 0},
+		{&u.f.f8, uiFont, 7, 0},                // 11px caption / hint
+		{&u.f.f9, uiFont, 7, 0},                // 12.5px label, list text
+		{&u.f.f10, uiFont, 8, 0},               // 13.5px body
+		{&u.f.f10b, uiFont, 8, walk.FontBold},  // 13.5px body, emphasised
+		{&u.f.f11b, uiFont, 8, walk.FontBold},  // 14px card title
+		{&u.f.f12b, uiFont, 8, walk.FontBold},  // 15px stat value, tab
+		{&u.f.f12, uiFont, 7, 0},               // 12.5px small
+		{&u.f.f13, uiFont, 7, 0},               // 13px sidebar status
+		{&u.f.f13b, uiFont, 8, walk.FontBold},  // 15px brand, button word
+		{&u.f.f14, uiFont, 8, 0},               // 15px list row name
+		{&u.f.f15, uiFont, 10, 0},              // 17px nav labels
+		{&u.f.f15b, uiFont, 11, walk.FontBold}, // 20px page title
+		{&u.f.f16b, uiFont, 10, walk.FontBold}, // 17px sidebar item
+		{&u.f.f17, uiFont, 10, 0},              // 17px node table rows
+		{&u.f.f17b, uiFont, 11, walk.FontBold}, // 19px big value (IP, rate, ms)
+		{&u.f.f18b, uiFont, 11, walk.FontBold}, // 20px display
+		{&u.f.f22b, uiFont, 12, walk.FontBold}, // 22px display, large
+		{&u.f.f25b, uiFont, 15, walk.FontBold}, // 26px hero
+		{&u.f.f30b, uiFont, 17, walk.FontBold}, // 30px hero, large
+		{&u.f.fmono, "Consolas", 7, 0},         // 12px mono
+		{&u.f.fmonoM, "Consolas", 7, 0},        // 12.5px mono (log rows, latency)
+		{&u.f.fmonoL, "Consolas", 9, 0},        // 16px mono (session clock)
+		{&u.f.fmonoV, "Consolas", 11, 0},       // 19px mono (IP / ms / rates)
 	}
 	if err := u.rebuildFonts(1); err != nil {
 		mw.Dispose()
@@ -3890,6 +3900,18 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 		}
 	}()
 	b := u.mw.ClientBoundsPixels()
+	// The painted surface is the widget, and during a resize (or a DPI change)
+	// the form's client bounds can lag it by a few rows. Painting only the
+	// reported client height left the strip below it showing the window class's
+	// white background — the "底部一条白边" that survived both themes. Taking the
+	// larger of the two guarantees full coverage; anything past the widget is
+	// clipped by GDI.
+	if u.cw != nil {
+		if wb := u.cw.BoundsPixels(); wb.Width > b.Width || wb.Height > b.Height {
+			b.Width = max(b.Width, wb.Width)
+			b.Height = max(b.Height, wb.Height)
+		}
+	}
 	pxW := b.Width
 	if pxW < 10 {
 		pxW = 1080
