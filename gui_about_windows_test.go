@@ -4,93 +4,107 @@ package main
 
 import "testing"
 
-// TestAboutLayoutFitsBody pins the About page's vertical budget. The page does
-// not scroll, so every card, the link card and both footer lines must end above
-// the body's bottom edge: a clipped footer would hide the licence sentence the
-// page exists to carry, and a card that overruns would paint over the next one.
+// The About page is a fixed stack: the hero card, then one captioned group per
+// section. These tests pin the two properties that used to break silently — the
+// stack must fit the body box, and every link row must point at a GitHub address
+// rather than a path on this disk.
+
 func TestAboutLayoutFitsBody(t *testing.T) {
-	c1, c2, c3, c4, links, footer := aboutLayout(shellBodyY)
-
-	if c1 != shellBodyY {
-		t.Fatalf("first card starts at %v, want the body top %v", c1, shellBodyY)
+	u := &natUI{m: newNatModel()}
+	total := u.aboutContentH()
+	// The footer line is drawn only when it fits; the stack itself must leave
+	// room for it at the default grid, or the licence sentence disappears.
+	if total+aboutGap+4+18 > shellBodyH {
+		t.Fatalf("about content is %v tall plus the footer, body is %v: the stack overruns", total, shellBodyH)
 	}
-	for i, got := range []float64{c2, c3, c4} {
-		want := c1 + float64(i+1)*(aboutCardH+aboutGap)
-		if got != want {
-			t.Fatalf("card %d starts at %v, want %v", i+2, got, want)
-		}
-	}
-	if want := c4 + aboutCardH + aboutGap; links != want {
-		t.Fatalf("link card starts at %v, want %v", links, want)
-	}
-	if want := links + aboutLinkH + aboutFootG; footer != want {
-		t.Fatalf("footer starts at %v, want %v", footer, want)
-	}
-
-	bodyBottom := shellBodyY + shellBodyH
-	// Footer: a rule 7px above the text, then two lines 18px each with the
-	// second starting 20px lower.
-	if bottom := footer + 20 + 18; bottom > bodyBottom {
-		t.Fatalf("footer ends at %v, past the body bottom %v", bottom, bodyBottom)
-	}
-	if top := footer - 7; top < links+aboutLinkH {
-		t.Fatalf("footer rule at %v overlaps the link card ending at %v", top, links+aboutLinkH)
-	}
-
-	// Link card: title band, then five rows. The last row stays inside.
-	linkLast := links + 34 + 4*aboutLinkStep + 18
-	if linkLast > links+aboutLinkH {
-		t.Fatalf("last link row ends at %v, card ends at %v", linkLast, links+aboutLinkH)
-	}
-
-	// Card internals: the action row shares the title line, and the two field
-	// rows must start below it without leaving the card.
-	btnBottom := c1 + aboutBtnTop + aboutBtnH
-	fieldTop := c1 + 34
-	if btnBottom > fieldTop {
-		t.Fatalf("actions end at %v, fields start at %v", btnBottom, fieldTop)
-	}
-	fieldBottom := fieldTop + aboutKVStep + 20
-	if fieldBottom > c1+aboutCardH {
-		t.Fatalf("last field row ends at %v, card ends at %v", fieldBottom, c1+aboutCardH)
+	if total < shellBodyH*0.5 {
+		t.Fatalf("about content is only %v of a %v body: the page is mostly empty", total, shellBodyH)
 	}
 }
 
-// TestAboutWidthsFit checks the single-column card at the default grid and a wide
-// window: the title, the action pair and the two field columns all have to fit
-// inside the card's padded width.
-func TestAboutWidthsFit(t *testing.T) {
-	for _, w := range []float64{858, 1200, 1600} {
-		// Actions: two chips at the minimum width plus the gap and right padding.
-		actsW := 80*2 + aboutBtnGap + aboutBtnPadR
-		if title := 200.0; title+actsW > w-32 {
-			t.Fatalf("width %v: title %v and actions %v collide", w, title, actsW)
+func TestAboutGroupsAreWellFormed(t *testing.T) {
+	u := &natUI{m: newNatModel()}
+	groups := u.aboutGroups()
+	if len(groups) == 0 {
+		t.Fatal("no groups")
+	}
+	seen := map[string]bool{}
+	for _, g := range groups {
+		if g.caption == "" {
+			t.Error("a group has no caption")
 		}
-		// Fields: two label/value pairs with the gap between them.
-		colW := (w - 32 - aboutFieldGap) / 2
-		if colW < aboutFieldCol+120 {
-			t.Fatalf("width %v: field column %v leaves %v for a value", w, colW, colW-aboutFieldCol)
+		if len(g.rows) == 0 {
+			t.Errorf("group %q has no rows", g.caption)
 		}
-		// Link rows: label column plus a readable address column.
-		if got := w - 140; got < 300 {
-			t.Fatalf("width %v: link address column is only %v", w, got)
+		for _, r := range g.rows {
+			if r.label == "" {
+				t.Errorf("group %q: a row has no label", g.caption)
+			}
+			if r.icon == "" {
+				t.Errorf("row %q has no icon", r.label)
+			}
+			// A row is inert only when it has neither a spot id nor an action.
+			if r.id == "" && r.actLabel == "" {
+				t.Errorf("row %q is not reachable: no id and no action", r.label)
+			}
+			if r.id != "" {
+				if seen[r.id] {
+					t.Errorf("duplicate spot id %q", r.id)
+				}
+				seen[r.id] = true
+			}
+			// A button and an open-in-new glyph on the same row would overlap.
+			if r.actLabel != "" && r.ext {
+				t.Errorf("row %q has both an action button and an external glyph", r.label)
+			}
 		}
 	}
 }
 
 // TestAboutLinksAreGitHub pins the rule this page was rewritten for: no local
-// path, every row a GitHub address.
+// path, every address a GitHub URL.
 func TestAboutLinksAreGitHub(t *testing.T) {
-	links := aboutLinks()
-	if len(links) == 0 {
-		t.Fatal("no links")
-	}
-	for _, ln := range links {
-		if ln.id == "" || ln.label == "" {
-			t.Fatalf("incomplete link: %+v", ln)
+	u := &natUI{m: newNatModel()}
+	checked := 0
+	for _, g := range u.aboutGroups() {
+		for _, r := range g.rows {
+			if !r.ext {
+				continue
+			}
+			checked++
+			if got := r.sub; len(got) < len("github.com/") || got[:len("github.com/")] != "github.com/" {
+				t.Fatalf("row %q: %q is not a github.com address", r.label, got)
+			}
 		}
-		if got := shortURL(ln.url); len(got) < len("github.com/") || got[:len("github.com/")] != "github.com/" {
-			t.Fatalf("%s: %q is not a github.com address", ln.id, ln.url)
+	}
+	if checked < 4 {
+		t.Fatalf("only %d link rows: the project, issues, notices and licence rows must all be reachable", checked)
+	}
+}
+
+// TestAboutUpdateRowTracksAvailability pins the one stateful row: the button's
+// label and id follow whether a newer version was found.
+func TestAboutUpdateRowTracksAvailability(t *testing.T) {
+	u := &natUI{m: newNatModel()}
+	row := u.aboutGroups()[0].rows[0]
+	if row.id != "upd:check" {
+		t.Fatalf("idle button is %q, want upd:check", row.id)
+	}
+	u.m.updAvail = "9.9.9"
+	row = u.aboutGroups()[0].rows[0]
+	if row.id != "upd:install" {
+		t.Fatalf("with an update available the button is %q, want upd:install", row.id)
+	}
+	if row.actLabel == "" || !contains(row.actLabel, "9.9.9") {
+		t.Fatalf("button label %q does not name the version", row.actLabel)
+	}
+}
+
+func contains(s, sub string) bool {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return true
 		}
 	}
+	return false
 }

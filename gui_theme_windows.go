@@ -39,8 +39,12 @@ type uiPalette struct {
 	chip, chipText, toggleOff walk.Color
 	// The connect disc's radial fill, highlight to shadow.
 	connectFrom, connectTo walk.Color
-	// The v5 hexagon key's idle/connecting gradient, top to bottom.
+	// hexFrom/hexTo were the v5 hexagon key's gradient. The approved mock
+	// replaces that key with a flat ring track + a coloured arc, so the two
+	// tokens now describe the ring: track is the unfilled groove, land is the
+	// dot-matrix land colour of the node map.
 	hexFrom, hexTo walk.Color
+	track, land    walk.Color
 }
 
 // The palettes are the home-v4 design tokens. Dark is the primary look: a deep
@@ -48,77 +52,86 @@ type uiPalette struct {
 // accents (green download, blue upload, cyan secondary). Light keeps the same
 // hues but darkens the semantic text colours so values stay readable on white.
 var paletteLight = uiPalette{
-	window:     rx(235, 242, 252), // #EBF2FC pale periwinkle canvas
-	sidebar:    rx(246, 250, 254), // #F6FAFE rail
-	card:       rx(255, 255, 255), // surface
-	cardHover:  rx(246, 250, 254),
-	line:       rx(226, 234, 246), // #E2EAF6 border
-	line2:      rx(233, 240, 249), // #E9F0F9 inner border
-	input:      rx(246, 250, 254),
-	inset:      rx(246, 250, 254), // recessed tiles
-	overlay:    rx(255, 255, 255),
-	text:       rx(30, 41, 59),    // #1E293B slate
-	dim:        rx(100, 116, 139), // #64748B muted
-	faint:      rx(148, 163, 184), // #94A3B8
-	accent:     rx(37, 99, 235),   // #2563EB reference blue
-	accentText: rx(255, 255, 255),
-	accentSoft: rx(232, 240, 254),
-	accentLine: rx(191, 219, 254),
-	accent2:    rx(37, 99, 235), // active nav / icons share the reference blue
-	ok:         rx(22, 163, 74),
-	ok2:        rx(34, 197, 94), // #22C55E download line
-	okSoft:     rx(230, 247, 237),
-	warn:       rx(217, 119, 6),
-	warnSoft:   rx(253, 245, 224),
-	bad:        rx(220, 38, 38),
-	badSoft:    rx(252, 235, 235),
-	up:         rx(59, 130, 246),
-	mag:        rx(219, 39, 119),
-	vio:        rx(124, 58, 237),
-	chip:       rx(246, 250, 254),
-	chipText:   rx(100, 116, 139),
-	toggleOff:  rx(214, 222, 233),
-	connectFrom: rx(74, 222, 128), // ring highlight
-	connectTo:   rx(22, 163, 74),  // ring shadow
-	hexFrom:     rx(77, 163, 255), // #4DA3FF hexagon top
-	hexTo:       rx(29, 111, 224), // #1D6FE0 hexagon foot
+	// Exact values from ui-redesign-v2/web/s-*-light.html (:root). Keeping them
+	// in sync matters: the light rail is DARKER than the canvas there, which is
+	// the opposite of the old palette and is what makes the mock read as one
+	// sheet with a recessed rail.
+	window:      rx(238, 243, 249), // --win  #EEF3F9
+	sidebar:     rx(227, 234, 243), // --side #E3EAF3
+	card:        rx(255, 255, 255), // --card
+	cardHover:   rx(245, 248, 253), // --hover #F5F8FD
+	line:        rx(216, 226, 239), // --line #D8E2EF
+	line2:       rx(205, 217, 232), // --line2 #CDD9E8
+	input:       rx(244, 247, 252), // --inset
+	inset:       rx(244, 247, 252), // --inset #F4F7FC
+	overlay:     rx(245, 248, 253), // --card2 #F5F8FD
+	text:        rx(15, 23, 42),    // --t1 #0F172A
+	dim:         rx(90, 107, 130),  // --t2 #5A6B82
+	faint:       rx(132, 150, 172), // --t3 #8496AC
+	accent:      rx(37, 99, 235),   // --accent #2563EB
+	accentText:  rx(255, 255, 255),
+	accentSoft:  rx(232, 239, 254), // --accentSoft #E8EFFE
+	accentLine:  rx(191, 214, 254),
+	accent2:     rx(37, 99, 235),
+	ok:          rx(21, 128, 61), // --ok #15803D
+	ok2:         rx(34, 197, 94),
+	okSoft:      rx(220, 252, 231), // --okSoft #DCFCE7
+	warn:        rx(180, 83, 9),    // --warn #B45309
+	warnSoft:    rx(254, 243, 199),
+	bad:         rx(220, 38, 38), // --bad #DC2626
+	badSoft:     rx(254, 226, 226),
+	up:          rx(37, 99, 235),
+	mag:         rx(219, 39, 119),
+	vio:         rx(124, 58, 237),
+	chip:        rx(244, 247, 252),
+	chipText:    rx(90, 107, 130),
+	toggleOff:   rx(203, 213, 225),
+	connectFrom: rx(34, 197, 94),
+	connectTo:   rx(21, 128, 61),
+	hexFrom:     rx(37, 99, 235), // the ring arc
+	hexTo:       rx(29, 78, 216),
+	track:       rx(221, 230, 241), // --track #DDE6F1 ring groove
+	land:        rx(195, 208, 224), // --land  #C3D0E0 map dots
 }
 
 var paletteDark = uiPalette{
-	window:     rx(11, 14, 20),   // #0B0E14 canvas
-	sidebar:    rx(16, 21, 31),   // #10151F rail
-	card:       rx(20, 26, 36),   // #141A24 surface
-	cardHover:  rx(26, 34, 48),   // #1A2230 overlay
-	line:       rx(35, 44, 58),   // #232C3A border
-	line2:      rx(30, 39, 51),   // #1E2733 inner border
-	input:      rx(16, 21, 31),
-	inset:      rx(16, 21, 31),
-	overlay:    rx(26, 34, 48),
-	text:       rx(230, 237, 245), // #E6EDF5
-	dim:        rx(138, 151, 168), // #8A97A8 muted
-	faint:      rx(93, 107, 126),  // #5D6B7E
-	accent:     rx(59, 130, 246),  // #3B82F6
-	accentText: rx(255, 255, 255),
-	accentSoft: rx(27, 42, 66),
-	accentLine: rx(45, 72, 92),
-	accent2:    rx(34, 211, 238), // #22D3EE
-	ok:         rx(34, 197, 94),  // #22C55E
-	ok2:        rx(74, 222, 128), // #4ADE80
-	okSoft:     rx(24, 48, 44),
-	warn:       rx(251, 191, 36), // #FBBF24
-	warnSoft:   rx(52, 45, 26),
-	bad:        rx(248, 113, 113), // #F87171
-	badSoft:    rx(54, 34, 38),
-	up:         rx(96, 165, 250), // #60A5FA
-	mag:        rx(244, 114, 182), // #F472B6
-	vio:        rx(167, 139, 250), // #A78BFA
-	chip:       rx(16, 21, 31),
-	chipText:   rx(138, 151, 168),
-	toggleOff:  rx(45, 55, 70),
-	connectFrom: rx(52, 211, 119), // #34D377 disc highlight
-	connectTo:   rx(21, 128, 61),  // #15803D disc shadow
-	hexFrom:     rx(76, 130, 247), // #4C82F7 hexagon top
-	hexTo:       rx(42, 85, 208),  // #2A55D0 hexagon foot
+	// Exact values from ui-redesign-v2/web/s-*-dark.html (:root).
+	window:      rx(9, 12, 18),     // --win  #090C12
+	sidebar:     rx(6, 9, 13),      // --side #06090D
+	card:        rx(21, 27, 38),    // --card #151B26
+	cardHover:   rx(27, 34, 49),    // --hover #1B2231
+	line:        rx(36, 45, 58),    // --line #242D3A
+	line2:       rx(44, 54, 68),    // --line2 #2C3644
+	input:       rx(17, 22, 31),    // --inset
+	inset:       rx(17, 22, 31),    // --inset #11161F
+	overlay:     rx(27, 34, 49),    // --card2 #1B2231
+	text:        rx(232, 238, 247), // --t1 #E8EEF7
+	dim:         rx(148, 163, 184), // --t2 #94A3B8
+	faint:       rx(100, 116, 139), // --t3 #64748B
+	accent:      rx(59, 130, 246),  // --accent #3B82F6
+	accentText:  rx(255, 255, 255),
+	accentSoft:  rx(29, 52, 104), // --accentSoft #1D3468
+	accentLine:  rx(45, 72, 130),
+	accent2:     rx(59, 130, 246),
+	ok:          rx(34, 197, 94), // --ok #22C55E
+	ok2:         rx(74, 222, 128),
+	okSoft:      rx(15, 42, 34),   // --okSoft #0F2A22
+	warn:        rx(251, 191, 36), // --warn #FBBF24
+	warnSoft:    rx(52, 45, 26),
+	bad:         rx(248, 113, 113), // --bad #F87171
+	badSoft:     rx(54, 34, 38),
+	up:          rx(96, 165, 250),
+	mag:         rx(244, 114, 182),
+	vio:         rx(167, 139, 250),
+	chip:        rx(17, 22, 31),
+	chipText:    rx(148, 163, 184),
+	toggleOff:   rx(45, 55, 70),
+	connectFrom: rx(52, 211, 153),
+	connectTo:   rx(34, 197, 94),
+	hexFrom:     rx(59, 130, 246),
+	hexTo:       rx(37, 99, 235),
+	track:       rx(30, 38, 52), // --track #1E2634
+	land:        rx(43, 53, 70), // --land  #2B3546
 }
 
 func rx(r, g, b byte) walk.Color { return walk.RGB(r, g, b) }

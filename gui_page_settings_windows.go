@@ -6,44 +6,281 @@ import (
 	"strings"
 
 	"github.com/lxn/walk"
-
-	"github.com/xhwarp/warp-client/internal/core"
 )
 
-// Settings is one vertical column of three cards: connection/capture, routing,
-// and exit/startup. The knobs that used to fill a fourth "behaviour" card are
-// internalized (forced defaults in normalize), so the page stays short enough
-// to read at a glance. The column still scrolls on a short window; the header
-// stays put and the content is clipped to the body rectangle.
+// Settings is one column of grouped white cards, per the approved mock: a small
+// caption, then a card whose rows are 50 design-px tall with the control pinned
+// to the right edge. The old layout (three tall cards, one control offset table)
+// grew a row every time a knob was internalized, and its fixed offsets could not
+// describe rows whose control widths differ.
+//
+// Everything the user cannot act on is INTERNALIZED instead of drawn: API port,
+// MTU, timeout, DNS resolver list, DNS-leak switch, QUIC blocking, rescan and
+// auto-repair all resolve to fixed values in settings.normalize. The page shows
+// the two that a user may reasonably want to see as read-only rows (DNS 防泄漏,
+// QUIC 拦截) because "is it on?" is a fair question, and answers it in place
+// rather than sending them to a page that no longer exists.
 const (
-	setCardGap  = 14.0
-	setConnBase = 252.0 // LAN sharing off: no credential rows at all
-	setConnLan  = 376.0 // sharing on: + two credential rows and the hint line
-	setRoutingH = 352.0
-	setExitH    = 392.0
+	setCardGap   = 20.0 // caption + gap between two groups
+	setCapH      = 16.0 // the group caption above a card
+	setRowH      = 50.0
+	setGroupGap  = 8.0
+	setRowPadX   = 18.0
+	setCtrlW     = 228.0 // widest control; narrower rows shrink only the box
+	setCtrlH     = 34.0
+	setFieldWide = 176.0
+	setFieldMid  = 148.0
+	setFieldSlim = 108.0
 )
 
-// setConnHeight follows the sharing switch. The credential rows do not exist
-// while sharing is off — a username/password field for a listener that is not
-// open is noise, and showing them made the page look like it had leaked them.
-func (u *natUI) setConnHeight() float64 {
-	if u.m.set.AllowLan {
-		return setConnLan
+// setRow describes one row of the settings column. kind picks the control, and
+// the layout is derived from the slice rather than hand-counted offsets — a new
+// row cannot land on top of the previous one.
+type setRowKind int
+
+const (
+	setRowToggle setRowKind = iota // pill switch
+	setRowSelect                   // dropdown
+	setRowEdit                     // opens the text dialog
+	setRowStatic                   // read-only value, not interactive
+	setRowAction                   // a button-like row
+)
+
+type setRowDef struct {
+	kind  setRowKind
+	id    string // action id ("" for a static row)
+	label string
+	sub   string
+	// value is what the row's control shows: the current selection for a
+	// select, the value for an edit, the fixed text for a static row.
+	value string
+	boxW  float64 // control width; 0 means the default wide box
+	// on is the switch state (toggle rows) or the accent colour flag (static).
+	on      bool
+	enabled bool
+}
+
+// ctrlW is the row's control width. Named differently from the field so the
+// two do not collide (a field and a method cannot share a name in Go).
+func (r setRowDef) ctrlW() float64 {
+	if r.boxW > 0 {
+		return r.boxW
 	}
-	return setConnBase
+	if r.kind == setRowStatic {
+		return setFieldWide
+	}
+	return setCtrlW
+}
+
+// setGroup is a caption plus its rows.
+type setGroup struct {
+	caption string
+	rows    []setRowDef
+}
+
+// settingsGroups builds the page from the live model. It is one function so the
+// paint pass and the control-anchor lookup cannot describe two different pages.
+func (u *natUI) settingsGroups() []setGroup {
+	s := u.m.set
+	sub := s.ConnMode == "subscription"
+
+	// 常规
+	common := []setRowDef{
+		{kind: setRowToggle, id: "set:autostart", label: tr("开机自动启动"),
+			sub: tr("登录 Windows 后在后台启动，不弹出窗口"), on: s.AutoStart, enabled: true},
+		{kind: setRowToggle, id: "set:autoconnect", label: tr("启动即连接"),
+			sub: tr("程序启动后自动连接上次使用的模式"), on: s.AutoConnect, enabled: true},
+		{kind: setRowToggle, id: "set:closetotray", label: tr("关闭时最小化到托盘"),
+			sub: tr("点击关闭按钮不退出程序，仅在托盘保留图标"), on: s.CloseToTray, enabled: true},
+		{kind: setRowSelect, id: "drop:theme", label: tr("界面主题"),
+			sub: tr("切换后立即生效"), value: themeLabel(s.Theme), boxW: setFieldMid, enabled: true},
+		{kind: setRowSelect, id: "drop:lang", label: tr("界面语言"),
+			sub: tr("切换后立即生效"), value: langLabel(s.Lang), boxW: setFieldMid, enabled: true},
+	}
+
+	// 网络
+	famOK := u.familyV6OK()
+	famSub := tr("双栈会同时分配 IPv4 与 IPv6 地址，避免 IPv6 直连泄漏")
+	switch {
+	case u.m.psiphon || u.m.openvpn:
+		famSub = tr("叠加出口仅支持 IPv4")
+	case !famOK:
+		famSub = tr("当前协议仅支持 IPv4")
+	case sub:
+		famSub = tr("订阅节点需自身支持 IPv6")
+	}
+	net := []setRowDef{
+		{kind: setRowSelect, id: "drop:family", label: tr("IP 协议"),
+			sub: famSub, value: familyLabel(s.IPFamily), boxW: setFieldWide, enabled: famOK},
+		{kind: setRowToggle, id: "set:capturetun", label: tr("TUN 模式"),
+			sub: tr("全局接管流量；关闭后仅使用系统代理，无法拦截裸 DNS"),
+			on:  s.CaptureMode == captureTun, enabled: true},
+		{kind: setRowEdit, id: "set:mixedport", label: tr("混合端口"),
+			sub:   tr("本地 SOCKS / HTTP 代理监听端口"),
+			value: itoa(int64(s.MixedPort)), boxW: setFieldMid, enabled: true},
+		{kind: setRowToggle, id: "set:allowlan", label: tr("局域网共享"),
+			sub: u.lanSub(), on: s.AllowLan, enabled: true},
+	}
+	if s.AllowLan {
+		net = append(net,
+			setRowDef{kind: setRowEdit, id: "set:lanuser", label: tr("共享认证用户名"),
+				sub: tr("留空表示不验证"), value: s.LanUser, boxW: setCtrlW, enabled: true},
+			setRowDef{kind: setRowEdit, id: "set:lanpass", label: tr("共享认证密码"),
+				sub: tr("留空表示不验证"), value: maskPassword(s.LanPass), boxW: setCtrlW, enabled: true},
+		)
+	}
+
+	// DNS 与分流. The two switches here are read-only: DNS 防泄漏 is forced on
+	// in normalize (there is no safe way to run this client with it off) and
+	// QUIC blocking is part of the bypass preset's rule set. Drawing them as
+	// live switches invited the user to turn off the thing that keeps DNS
+	// inside the tunnel.
+	routeSub := presetHint(s.ProxyMode)
+	route := []setRowDef{
+		{kind: setRowStatic, id: "", label: tr("DNS 防泄漏"),
+			sub:   tr("强制所有查询走隧道内的加密 DNS，境内解析器一律使用 DoH"),
+			value: tr("已内置启用"), on: true},
+		{kind: setRowSelect, id: "drop:preset", label: tr("分流规则"),
+			sub: routeSub, value: presetLabel(s.ProxyMode), boxW: setFieldMid, enabled: true},
+		{kind: setRowEdit, id: "set:domdirect", label: tr("直连域名"),
+			sub: tr("逗号分隔的域名后缀，命中后不走代理"), value: s.DomainDirect,
+			boxW: setCtrlW, enabled: s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect && s.ProxyMode != modeBlacklist},
+		{kind: setRowEdit, id: "set:domproxy", label: tr("代理域名"),
+			sub: tr("逗号分隔的域名后缀，命中后强制走代理"), value: s.DomainProxy,
+			boxW: setCtrlW, enabled: s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect},
+		{kind: setRowStatic, id: "", label: tr("QUIC 拦截"),
+			sub: tr("丢弃 UDP 443，防止浏览器绕过代理直连"), value: tr("已内置启用"), on: true},
+	}
+
+	// 协议引擎. Endpoint selection only means anything in WARP mode: the
+	// subscription path picks its front node on the mode page.
+	rankSub := tr("延迟优先：扫描完端点即用，连接最快")
+	if s.EndpointRank == rankSpeed {
+		rankSub = tr("速度优先：额外测速后选最快出口，首次连接多花几秒")
+	}
+	nodeVal, nodePh := orEmpty(u.m.pin, u.m.status.Endpoint), tr("自动（延迟最低）")
+	if sub {
+		rankSub = tr("订阅模式不扫描端点，此项不生效")
+		nodeVal, nodePh = "", tr("订阅模式：前置节点在模式页选择")
+	}
+	if nodeVal == "" {
+		nodeVal = nodePh
+	}
+	engine := []setRowDef{
+		{kind: setRowSelect, id: "drop:rank", label: tr("端点选择"),
+			sub: rankSub, value: rankLabel(s.EndpointRank), boxW: setFieldWide, enabled: !sub},
+		{kind: setRowEdit, id: "set:picknode", label: tr("默认节点"),
+			sub: tr("留空表示自动选择"), value: nodeVal, boxW: setCtrlW, enabled: !sub},
+		{kind: setRowStatic, id: "", label: tr("内核版本"),
+			sub: tr("内置 Mihomo，随客户端分发"), value: orEmpty(u.m.coreVersion, tr("未探测"))},
+		{kind: setRowAction, id: "core:update", label: tr("检查内核更新"),
+			sub: tr("下载并替换内置内核，需先断开连接"), enabled: !u.m.connected && !u.m.coreBusy,
+			value: tr("检查")},
+	}
+
+	return []setGroup{
+		{caption: tr("常规"), rows: common},
+		{caption: tr("网络"), rows: net},
+		{caption: tr("出口"), rows: u.exitRows(sub)},
+		{caption: tr("DNS 与分流"), rows: route},
+		{caption: tr("协议引擎"), rows: engine},
+	}
+}
+
+// exitRows is the 出口 group: the two stacked exits and the region each one
+// shapes. Both switches used to live on the old settings card and were dropped
+// when the page was rewritten — the actions and the whole connect path were
+// still there, so the feature became unreachable from the UI. Each row explains
+// why it is unavailable instead of silently disabling itself, because "the
+// switch does nothing" is the report that follows a silent disable.
+func (u *natUI) exitRows(sub bool) []setRowDef {
+	psiReason := u.exitBlockReason("psiphon")
+	ovpnReason := u.exitBlockReason("openvpn")
+	psiOn := u.m.psiphon
+	ovpnOn := u.m.openvpn
+
+	psiSub := tr("先连基础协议，再叠加 Psiphon 出口")
+	if psiReason != "" {
+		psiSub = psiReason
+	} else if psiOn {
+		psiSub = tr("已叠加：出口流量经赛风隧道")
+	}
+	ovpnSub := tr("经 VPN Gate 公共节点出站 · 仅 IPv4")
+	if ovpnReason != "" {
+		ovpnSub = ovpnReason
+	} else if ovpnOn {
+		ovpnSub = tr("已叠加：出口流量经公共中继")
+	}
+
+	rows := []setRowDef{
+		{kind: setRowToggle, id: "psiphon", label: tr("Psiphon 出口"),
+			sub: psiSub, on: psiOn,
+			// The row stays clickable while blocked so the press is answered
+			// with the reason rather than doing nothing (see the click handler).
+			enabled: u.exitV6OK() && u.exitOK()},
+	}
+	// The region picker only appears for the exit that is actually on: a
+	// country list for a tunnel that is not carrying anything is a promise the
+	// page does not keep.
+	if psiOn && psiReason == "" {
+		rows = append(rows, setRowDef{
+			kind: setRowSelect, id: "drop:region", label: tr("赛风出口地区"),
+			sub:   tr("留空表示自动选择延迟最低的地区"),
+			value: regionLabel(u.m.set.PsiphonRegion), boxW: setFieldWide, enabled: true})
+	}
+	rows = append(rows, setRowDef{
+		kind: setRowToggle, id: "openvpn", label: tr("OpenVPN 出口"),
+		sub: ovpnSub, on: ovpnOn, enabled: ovpnReason == ""})
+	if ovpnOn && ovpnReason == "" {
+		rows = append(rows, setRowDef{
+			kind: setRowSelect, id: "drop:vpnregion", label: tr("OpenVPN 出口地区"),
+			sub:   tr("留空表示按延迟自动挑一个国家"),
+			value: vpnRegionLabel(u.m.set.OpenVPNRegion), boxW: setFieldWide, enabled: true})
+	}
+	return rows
+}
+
+// vpnRegionLabel is the OpenVPN region row's value. OpenVPNRegion stores the
+// VPN Gate CountryShort code ("JP"), which is too opaque to put in front of a
+// user, so it is shown as the country name with the code after it.
+func vpnRegionLabel(cc string) string {
+	if cc == "" {
+		return tr("自动选择")
+	}
+	if r, ok := regionOptionByCC(cc); ok {
+		return tr(r.zh) + " · " + strings.ToUpper(cc)
+	}
+	return strings.ToUpper(cc)
+}
+
+// lanSub spells out the address other devices must use. "127.0.0.1:7890" is the
+// single most common way this feature looks broken: on a phone that loopback is
+// the phone itself.
+func (u *natUI) lanSub() string {
+	if !u.m.set.AllowLan {
+		return tr("允许同一局域网内的其他设备经本机代理上网")
+	}
+	addr := "本机IP"
+	if ip := u.m.localLan; ip != "" {
+		addr = ip
+	}
+	return trf("其它设备填 %s:%d（HTTP 与 SOCKS5 同端口）", addr, u.m.set.MixedPort)
+}
+
+// groupHeight is one group's painted height: optional caption plus its card.
+func setGroupHeight(g setGroup) float64 {
+	return setCapH + setGroupGap + float64(len(g.rows))*setRowH
 }
 
 func (u *natUI) settingsContentH() float64 {
-	return u.setConnHeight() + setCardGap + setRoutingH + setCardGap + setExitH
-}
-
-// settingsTops returns the top of each card in design coordinates for the
-// current scroll offset: connection, routing, exit/startup.
-func (u *natUI) settingsTops() (conn, routing, exit float64) {
-	conn = shellBodyY - float64(u.m.setScroll)
-	routing = conn + u.setConnHeight() + setCardGap
-	exit = routing + setRoutingH + setCardGap
-	return conn, routing, exit
+	h := 0.0
+	for i, g := range u.settingsGroups() {
+		if i > 0 {
+			h += setCardGap
+		}
+		h += setGroupHeight(g)
+	}
+	return h
 }
 
 // clampSetScroll keeps the scroll offset inside the content and records the
@@ -68,13 +305,117 @@ func (u *natUI) paintSettings(c *walk.Canvas) {
 	clip := u.r(u.contentX(), shellBodyY, u.contentW(), shellBodyH)
 	start := len(u.sp)
 	u.clipCanvas(c, clip, func() {
-		conn, routing, exit := u.settingsTops()
-		u.paintSetConnection(c, x, conn, w)
-		u.paintSetRouting(c, x, routing, w)
-		u.paintSetExit(c, x, exit, w)
+		y := shellBodyY - float64(u.m.setScroll)
+		for i, g := range u.settingsGroups() {
+			if i > 0 {
+				y += setCardGap
+			}
+			u.paintSetGroup(c, x, y, w, g)
+			y += setGroupHeight(g)
+		}
 	})
 	u.clipSpots(start, clip)
 	u.paintSetScrollbar(c)
+}
+
+// paintSetGroup draws one caption + card pair.
+func (u *natUI) paintSetGroup(c *walk.Canvas, x, y, w float64, g setGroup) {
+	if g.caption != "" {
+		u.txt(c, x+2, y, w-4, setCapH, g.caption, u.f.f8, th.faint)
+	}
+	top := y + setCapH + setGroupGap
+	h := float64(len(g.rows)) * setRowH
+	// A mock-style flat card: one rounded panel, hairline border, no shadow —
+	// the page already sits on the tinted canvas, and 4 stacked cards with
+	// shadows turned the column into a pile of separate boxes.
+	panel := u.r(x, top, w, h)
+	u.fillRound(c, th.card, panel, cardRadius)
+	u.strokeRound(c, th.line, panel, cardRadius)
+
+	for i, row := range g.rows {
+		ry := top + float64(i)*setRowH
+		if i < len(g.rows)-1 {
+			// Hairline separator, inset by the row padding like the mock.
+			u.fillRect(c, th.line, u.r(x+setRowPadX, ry+setRowH-1, w-2*setRowPadX, 1))
+		}
+		u.paintSetRow(c, x, ry, w, row)
+	}
+}
+
+// paintSetRow draws one row: label + subtitle on the left, control on the right.
+func (u *natUI) paintSetRow(c *walk.Canvas, x, y, w float64, row setRowDef) {
+	lcol, scol := th.text, th.faint
+	if !row.enabled && row.kind != setRowStatic {
+		lcol, scol = th.faint, th.faint
+	}
+	labelW := w - 2*setRowPadX - row.ctrlW() - 24
+	hasSub := row.sub != ""
+	if hasSub {
+		u.txt(c, x+setRowPadX, y+13, labelW, 20, row.label, u.f.f10, lcol)
+		u.txt(c, x+setRowPadX, y+31, labelW, 16, row.sub, u.f.f8, scol)
+	} else {
+		u.txt(c, x+setRowPadX, y+(setRowH-20)/2, labelW, 20, row.label, u.f.f10, lcol)
+	}
+
+	switch row.kind {
+	case setRowToggle:
+		u.switchAt(c, row.id, x+w-setRowPadX-44, y+(setRowH-26)/2, row.on, row.enabled)
+		// The whole row is the hit target: a 44px pill is a small click for a
+		// 50px row, and the label is the part people aim at.
+		u.addSpot(row.id, u.r(x, y, w, setRowH), row.enabled)
+	case setRowStatic:
+		col := th.dim
+		if row.on {
+			col = th.ok
+		}
+		u.textR(c, row.value, u.f.f10, col, u.r(x+w-setRowPadX-row.ctrlW(), y, row.ctrlW(), setRowH))
+	case setRowAction:
+		w2 := row.ctrlW()
+		box := u.r(x+w-setRowPadX-w2, y+(setRowH-setCtrlH)/2, w2, setCtrlH)
+		u.fillRound(c, th.accentSoft, box, ctrlRadius)
+		fg := th.accent
+		if !row.enabled {
+			fg = th.faint
+		}
+		u.textC(c, row.value, u.f.f10, fg, box)
+		u.addSpot(row.id, box, row.enabled)
+	case setRowSelect, setRowEdit:
+		u.paintSetControl(c, x+w-setRowPadX-row.ctrlW(), y+(setRowH-setCtrlH)/2, row.ctrlW(), setCtrlH, row)
+	}
+}
+
+// paintSetControl draws the box on the right of a row. A dropdown and an
+// editable value share one shape — the mock draws them identically — so the
+// only difference is the chevron versus the pencil that says "opens a dialog".
+func (u *natUI) paintSetControl(c *walk.Canvas, x, y, w, h float64, row setRowDef) {
+	box := u.r(x, y, w, h)
+	u.fillRound(c, th.input, box, ctrlRadius)
+	// Publish the design-space rectangle while this row owns the open dropdown,
+	// so its popup is drawn against the control that actually opened it rather
+	// than a recomputed offset.
+	if which, ok := dropdownOf(row.id); ok && u.m.dropOpen == which {
+		u.m.ctrlRect = walk.Rectangle{X: int(x), Y: int(y), Width: int(w), Height: int(h)}
+	}
+	if u.m.hover == row.id && row.enabled {
+		u.strokeRound(c, th.accentLine, box, ctrlRadius)
+	}
+	col := th.text
+	if !row.enabled {
+		col = th.faint
+	}
+	iconW := 14.0
+	u.textL(c, orEmpty(row.value, "—"), u.f.f10, col,
+		u.r(x+10, y, w-10-iconW-10, h))
+	if row.enabled {
+		if row.kind == setRowSelect {
+			u.icon(c, "chevron", x+w-iconW-8, y+h/2-6, 12, th.faint)
+		} else {
+			u.icon(c, "edit", x+w-iconW-8, y+h/2-7, 13, th.faint)
+		}
+	}
+	if row.id != "" {
+		u.addSpot(row.id, box, row.enabled)
+	}
 }
 
 // scrollbarGeom returns the settings scrollbar in design units: the track's
@@ -189,63 +530,6 @@ func lanAuthHint(s clientSettings) string {
 	}
 }
 
-// paintSetConnection holds the way the host is captured (a dropdown now, not
-// chips), the mixed port, LAN sharing and the tunnel family. Everything else
-// the old card carried (API port, MTU, timeout, DNS leak protection) is
-// internalized in normalize and no longer drawn at all.
-func (u *natUI) paintSetConnection(c *walk.Canvas, x, y, w float64) {
-	cy := u.card(c, x, y, w, u.setConnHeight(), tr("连接与接管"))
-	s := u.m.set
-	u.captureRow(c, x, cy, w)
-	u.rowEdit(c, x, cy+52, w, "set:mixedport", tr("本地代理端口"),
-		itoa(int64(s.MixedPort)), itoa(int64(core.DefaultMixedPort)))
-	// One real capability, one switch: allow-lan widens the listener to "*" so
-	// other devices can use this machine's IP:port. "LAN sharing" is the same
-	// thing, so the label names both rather than faking a second toggle.
-	// Spell out the exact address other devices must use. "127.0.0.1:7890" is
-	// the single most common way this feature looks broken: on a phone that
-	// loopback is the phone itself, and 7890 is another client's default port.
-	lanAddr := "本机IP"
-	if ip := u.m.localLan; ip != "" {
-		lanAddr = ip
-	}
-	u.rowToggle(c, x, cy+104, w, "set:allowlan", tr("允许局域网访问（局域网共享）"),
-		trf("其它设备填 %s:%d（HTTP 与 SOCKS5 同端口）", lanAddr, s.MixedPort), s.AllowLan, true)
-	// Optional HTTP/SOCKS credentials, drawn only while sharing is on. Both
-	// empty is the default and means the listener stays open to the LAN;
-	// filling both makes mihomo demand them. Hiding the rows when sharing is
-	// off keeps a password field from sitting on a page where it does nothing.
-	if s.AllowLan {
-		u.rowEdit(c, x, cy+156, w, "set:lanuser", tr("共享认证用户名"),
-			s.LanUser, tr("留空表示不验证"))
-		u.rowEdit(c, x, cy+208, w, "set:lanpass", tr("共享认证密码"),
-			maskPassword(s.LanPass), tr("留空表示不验证"))
-		// One line that states the effective state, so "filled in one box" is
-		// not silently indistinguishable from "protected".
-		hintCol := th.dim
-		if (s.LanUser == "") != (s.LanPass == "") {
-			hintCol = th.warn
-		}
-		u.txt(c, x+16, cy+246, w-32, 16, lanAuthHint(s), u.f.f8, hintCol)
-		u.familyRow(c, x, cy+276, w)
-		return
-	}
-	u.familyRow(c, x, cy+158, w)
-}
-
-// captureRow is the capture-mode dropdown: system proxy or TUN device.
-func (u *natUI) captureRow(c *walk.Canvas, x, y, w float64) {
-	u.txt(c, x+16, y+8, w-270, 20, tr("连接方式"), u.f.f10, th.text)
-	box := u.r(x+w-16-228, y+4, 228, 30)
-	u.fillRound(c, th.input, box, ctrlRadius)
-	if u.m.hover == "drop:capture" {
-		u.strokeRound(c, th.accentLine, box, ctrlRadius)
-	}
-	u.textL(c, captureLabel(u.m.set.CaptureMode), u.f.f10, th.text, u.r(x+w-16-228+10, y+4, 192, 30))
-	u.icon(c, "chevron", x+w-16-22, y+4+9, 12, th.faint)
-	u.addSpot("drop:capture", box, true)
-}
-
 func captureLabel(m string) string {
 	if m == captureTun {
 		return tr("TUN 虚拟网卡")
@@ -253,17 +537,46 @@ func captureLabel(m string) string {
 	return tr("系统代理")
 }
 
-// paintCapturePopup lists the two capture modes with what each one actually
-// covers, because "which programs does this catch" is the question the choice
-// really answers.
-func (u *natUI) paintCapturePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
+// familyV6OK is the live capability gate for the family selector. Stacked
+// exits are v4-only; subscription mode has no WARP tunnel so the imported node
+// decides (the selector stays open); otherwise the base protocol's inner MTU
+// decides.
+func (u *natUI) familyV6OK() bool {
+	if u.m.psiphon || u.m.openvpn {
+		return false
+	}
+	if u.m.set.ConnMode == "subscription" {
+		return true
+	}
+	return protoV6Capable(u.m.proto)
+}
+
+// familyLabel is the user-facing name of a tunnel family.
+func familyLabel(f string) string {
+	switch f {
+	case famV6:
+		return tr("仅 IPv6")
+	case famBoth:
+		return tr("IPv4 + IPv6（双栈）")
+	default:
+		return tr("仅 IPv4")
+	}
+}
+
+// paintLangPopup is the language dropdown. Each language is named in itself —
+// the one label a translated UI must not translate.
+// paintThemePopup lists the three appearance choices. 跟随系统 reads the
+// Windows app-mode preference, so it is a real third option rather than a
+// synonym for one of the other two.
+func (u *natUI) paintThemePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	const (
-		rowH = 48.0
+		rowH = 44.0
 		pad  = 6.0
 	)
-	items := []struct{ mode, label, hint string }{
-		{captureProxy, tr("系统代理"), tr("仅接管使用系统代理的程序")},
-		{captureTun, tr("TUN 虚拟网卡"), tr("全机接管 · 需管理员权限")},
+	items := []struct{ code, label, hint, icon string }{
+		{themeLight, tr("浅色"), tr("始终使用浅色界面"), "sun"},
+		{themeDark, tr("深色"), tr("始终使用深色界面"), "moon"},
+		{themeAuto, tr("跟随系统"), tr("跟随 Windows 的应用主题"), "monitor"},
 	}
 	ph := pad*2 + float64(len(items))*rowH
 	py := popupBelow(ay, ah, ph)
@@ -272,10 +585,139 @@ func (u *natUI) paintCapturePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	u.fillRound(c, th.card, box, panelRadius)
 	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
 
-	cur := u.m.set.CaptureMode
+	cur := u.m.set.Theme
 	for i, it := range items {
 		ry := py + pad + float64(i)*rowH
-		id := "pickcapture:" + it.mode
+		id := "theme:" + it.code
+		r := u.r(ax+6, ry, aw-12, rowH)
+		if u.m.hover == id {
+			u.fillRound(c, th.cardHover, r, ctrlRadius)
+		}
+		col := th.text
+		if cur == it.code {
+			col = th.accent
+		}
+		u.icon(c, it.icon, ax+16, ry+12, 18, col)
+		u.txt(c, ax+42, ry+4, aw-74, 20, it.label, u.f.f10, col)
+		u.txt(c, ax+42, ry+22, aw-74, 16, it.hint, u.f.f8, th.faint)
+		if cur == it.code {
+			u.statusDot(c, ax+aw-24, ry+rowH/2, 3.5, th.accent)
+		}
+		u.addSpot(id, r, true)
+	}
+}
+
+func (u *natUI) paintLangPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
+	const (
+		rowH = 44.0
+		pad  = 6.0
+	)
+	items := []struct{ code, label, hint string }{
+		{langZH, "简体中文", tr("Chinese (Simplified)")},
+		{langEN, "English", tr("英语")},
+	}
+	ph := pad*2 + float64(len(items))*rowH
+	py := popupBelow(ay, ah, ph)
+	box := u.r(ax, py, aw, ph)
+	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
+	u.fillRound(c, th.card, box, panelRadius)
+	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+
+	cur := u.m.set.Lang
+	for i, it := range items {
+		ry := py + pad + float64(i)*rowH
+		id := "lang:" + it.code
+		r := u.r(ax+6, ry, aw-12, rowH)
+		if u.m.hover == id {
+			u.fillRound(c, th.cardHover, r, ctrlRadius)
+		}
+		col := th.text
+		if cur == it.code {
+			col = th.accent
+		}
+		u.txt(c, ax+16, ry+4, aw-44, 20, it.label, u.f.f10, col)
+		u.txt(c, ax+16, ry+22, aw-44, 16, it.hint, u.f.f8, th.faint)
+		if cur == it.code {
+			u.statusDot(c, ax+aw-24, ry+rowH/2, 3.5, th.accent)
+		}
+		u.addSpot(id, r, true)
+	}
+}
+
+// dropdownOf maps a row's action id to the dropdown name it opens. The paint
+// pass uses it to publish ctrlRect only for the control that owns the open
+// popup, so two rows can never fight over the same anchor.
+func dropdownOf(id string) (string, bool) {
+	switch id {
+	case "drop:theme":
+		return "theme", true
+	case "drop:lang":
+		return "lang", true
+	case "drop:family":
+		return "family", true
+	case "drop:preset":
+		return "preset", true
+	case "drop:rank":
+		return "rank", true
+	case "drop:region":
+		return "region", true
+	case "drop:vpnregion":
+		return "vpnregion", true
+	}
+	return "", false
+}
+
+// rankLabel is the user-facing name of an endpoint ranking mode.
+func rankLabel(r string) string {
+	if normalizeRank(r) == rankSpeed {
+		return tr("按速度选择")
+	}
+	return tr("按延迟选择")
+}
+
+// themeLabel is the appearance row's value.
+func themeLabel(t string) string {
+	switch t {
+	case themeDark:
+		return tr("深色")
+	case themeAuto:
+		return tr("跟随系统")
+	default:
+		return tr("浅色")
+	}
+}
+
+// langLabel is the language's own name, in that language: "简体中文" reads
+// correctly to a Chinese speaker and "English" to an English one, which is the
+// one label a translated UI should never translate.
+func langLabel(l string) string {
+	if l == langEN {
+		return "English"
+	}
+	return "简体中文"
+}
+
+// paintRankPopup is the endpoint-selection dropdown (按延迟 / 按速度).
+func (u *natUI) paintRankPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
+	const (
+		rowH = 48.0
+		pad  = 6.0
+	)
+	items := []struct{ mode, label, hint string }{
+		{rankPing, tr("按延迟选择"), tr("扫描端点后直接用延迟最低的，连接最快")},
+		{rankSpeed, tr("按速度选择"), tr("额外做一次测速，选实际吞吐最高的出口")},
+	}
+	ph := pad*2 + float64(len(items))*rowH
+	py := popupBelow(ay, ah, ph)
+	box := u.r(ax, py, aw, ph)
+	u.shadowRound(c, box, panelRadius, shadowTint(), th.window)
+	u.fillRound(c, th.card, box, panelRadius)
+	u.strokeRound(c, mix(th.card, rx(255, 255, 255), 0.55), box, panelRadius)
+
+	cur := normalizeRank(u.m.set.EndpointRank)
+	for i, it := range items {
+		ry := py + pad + float64(i)*rowH
+		id := "pickrank:" + it.mode
 		r := u.r(ax+6, ry, aw-12, rowH)
 		if u.m.hover == id {
 			u.fillRound(c, th.cardHover, r, ctrlRadius)
@@ -293,67 +735,70 @@ func (u *natUI) paintCapturePopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	}
 }
 
-// familyV6OK is the live capability gate for the family selector. Stacked
-// exits are v4-only; subscription mode has no WARP tunnel so the imported node
-// decides (the selector stays open); otherwise the base protocol's inner MTU
-// decides.
-func (u *natUI) familyV6OK() bool {
-	if u.m.psiphon || u.m.openvpn {
-		return false
-	}
-	if u.m.set.ConnMode == "subscription" {
-		return true
-	}
-	return protoV6Capable(u.m.proto)
-}
-
-// familyRow is the address-family dropdown. A configuration that cannot carry
-// v6 disables it outright (the renderer would clamp the value anyway), with the
-// reason written where the choice would be.
-func (u *natUI) familyRow(c *walk.Canvas, x, y, w float64) {
-	ok := u.familyV6OK()
-	u.txt(c, x+16, y+2, w-270, 18, tr("IPv6 协议"), u.f.f10, th.text)
-	sub := ""
-	switch {
-	case u.m.psiphon || u.m.openvpn:
-		sub = tr("叠加出口仅支持 IPv4")
-	case !ok:
-		sub = tr("当前协议仅支持 IPv4")
-	case u.m.set.ConnMode == "subscription":
-		sub = tr("订阅节点需自身支持 IPv6")
-	}
-	if sub != "" {
-		u.txt(c, x+16, y+20, w-270, 14, sub, u.f.f8, th.faint)
-	}
-	u.paintFamilyDropdown(c, x+w-16-228, y+4, 228, 30, ok)
-}
-
-func (u *natUI) paintFamilyDropdown(c *walk.Canvas, x, y, w, h float64, enabled bool) {
-	box := u.r(x, y, w, h)
-	u.fillRound(c, th.input, box, ctrlRadius)
-	if u.m.hover == "drop:family" && enabled {
-		u.strokeRound(c, th.accentLine, box, ctrlRadius)
-	}
-	col := th.text
-	if !enabled {
-		col = th.faint
-	}
-	u.textL(c, familyLabel(u.m.set.IPFamily), u.f.f10, col, u.r(x+10, y, w-36, h))
-	u.icon(c, "chevron", x+w-22, y+h/2-6, 12, th.faint)
-	u.addSpot("drop:family", box, enabled)
-}
-
-// familyLabel is the user-facing name of a tunnel family.
-func familyLabel(f string) string {
-	switch f {
-	case famV6:
-		return tr("仅 IPv6")
-	case famBoth:
-		return tr("IPv4 + IPv6（双栈）")
+// presetLabel / presetHint are the names and one-line explanations of the five
+// routing presets.
+func presetLabel(p string) string {
+	switch p {
+	case modeBypass:
+		return tr("绕过大陆")
+	case modeBlacklist:
+		return tr("黑名单")
+	case modeGlobal:
+		return tr("全局")
+	case modeDirect:
+		return tr("直连")
 	default:
-		return tr("仅 IPv4")
+		return tr("自定义")
 	}
 }
+
+func presetHint(p string) string {
+	switch p {
+	case modeBypass:
+		if !geoDataReady() {
+			return tr("缺少 Geo 数据：点开「规则预设」选「绕过大陆」会自动下载")
+		}
+		return tr("国内站点与 IP 直连，其余流量走代理")
+	case modeBlacklist:
+		return tr("仅「代理域名」走代理，其余直连")
+	case modeGlobal:
+		return tr("所有流量走代理，域名列表不生效")
+	case modeDirect:
+		return tr("所有流量直连，不使用代理")
+	default:
+		return tr("代理域名走代理、直连域名绕过，其余走代理")
+	}
+}
+
+// controlStatus is the About card's verdict line: stopped outranks everything,
+// then "checked and fine", then "never reached the list".
+func (u *natUI) controlStatus() (string, walk.Color) {
+	switch {
+	case u.m.control.Stopped:
+		return tr("已停用"), th.warn
+	case u.m.control.Reached:
+		return tr("正常"), th.ok
+	default:
+		return tr("未检查"), th.dim
+	}
+}
+
+// controlCheckedText renders the last check as a compact timestamp, and says so
+// when that check never got an answer.
+func controlCheckedText(st controlState) string {
+	if st.CheckedAt.IsZero() {
+		return tr("尚未检查")
+	}
+	s := st.CheckedAt.Format("01-02 15:04")
+	if !st.Reached {
+		s += " · " + tr("未连上")
+	}
+	return s
+}
+
+// ---------------------------------------------------------------------------
+// Settings dropdown popups
+// ---------------------------------------------------------------------------
 
 // paintFamilyPopup lists the three families. The v6 rows are inert for a
 // protocol whose inner MTU cannot carry v6.
@@ -404,90 +849,6 @@ func (u *natUI) paintFamilyPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 	}
 }
 
-// paintSetRouting gathers the routing preset, the default node and the domain
-// lists. Presets replace the old global/rule/direct chips; the lists stay
-// editable so a preset can still be tuned by hand.
-func (u *natUI) paintSetRouting(c *walk.Canvas, x, y, w float64) {
-	cy := u.card(c, x, y, w, setRoutingH, tr("分流规则"))
-	s := u.m.set
-	u.presetRow(c, x, cy, w)
-	// WARP endpoint scan ranks by latency by default; speed-first measures the
-	// top candidates and picks the faster exit. It costs a few extra seconds
-	// per scan, which is the trade this row exposes.
-	u.rowToggle(c, x, cy+52, w, "set:rank", tr("节点排序"),
-		tr("速度优先：多花几秒测速，换取更快的出口"), s.EndpointRank == rankSpeed, true)
-
-	// The WARP endpoint pin means nothing in subscription mode — the front node
-	// is picked on the mode page — so the field is inert there instead of
-	// letting a dialog edit a value the session will never read.
-	subMode := s.ConnMode == "subscription"
-	nodeVal, nodePh := orEmpty(u.m.pin, u.m.status.Endpoint), tr("自动（延迟最低）")
-	if subMode {
-		nodeVal, nodePh = "", tr("订阅模式：前置节点在模式页选择")
-	}
-	u.rowEditState(c, x, cy+104, w, "set:picknode", tr("默认节点"), nodeVal, nodePh, !subMode)
-
-	listsOn := s.ProxyMode != modeGlobal && s.ProxyMode != modeDirect
-	u.rowEditState(c, x, cy+156, w, "set:domdirect", tr("直连域名"),
-		s.DomainDirect, tr("域名后缀，如 example.com"), listsOn && s.ProxyMode != modeBlacklist)
-	u.rowEditState(c, x, cy+208, w, "set:domproxy", tr("代理域名"),
-		s.DomainProxy, tr("域名后缀，如 example.com"), listsOn)
-
-	u.txt(c, x+16, cy+256, w-32, 36, presetHint(s.ProxyMode), u.f.f8, th.faint)
-}
-
-// presetRow is the routing-preset dropdown, laid out like the other rows.
-func (u *natUI) presetRow(c *walk.Canvas, x, y, w float64) {
-	u.txt(c, x+16, y+8, w-270, 20, tr("规则预设"), u.f.f10, th.text)
-	u.paintPresetDropdown(c, x+w-16-228, y+4, 228, 30)
-}
-
-func (u *natUI) paintPresetDropdown(c *walk.Canvas, x, y, w, h float64) {
-	box := u.r(x, y, w, h)
-	u.fillRound(c, th.input, box, ctrlRadius)
-	if u.m.hover == "drop:preset" {
-		u.strokeRound(c, th.accentLine, box, ctrlRadius)
-	}
-	u.textL(c, presetLabel(u.m.set.ProxyMode), u.f.f10, th.text, u.r(x+10, y, w-36, h))
-	u.icon(c, "chevron", x+w-22, y+h/2-6, 12, th.faint)
-	u.addSpot("drop:preset", box, true)
-}
-
-// presetLabel / presetHint are the names and one-line explanations of the five
-// routing presets.
-func presetLabel(p string) string {
-	switch p {
-	case modeBypass:
-		return tr("绕过大陆")
-	case modeBlacklist:
-		return tr("黑名单")
-	case modeGlobal:
-		return tr("全局")
-	case modeDirect:
-		return tr("直连")
-	default:
-		return tr("自定义")
-	}
-}
-
-func presetHint(p string) string {
-	switch p {
-	case modeBypass:
-		if !geoDataReady() {
-			return tr("缺少 Geo 数据：点开「规则预设」选「绕过大陆」会自动下载")
-		}
-		return tr("国内站点与 IP 直连，其余流量走代理")
-	case modeBlacklist:
-		return tr("仅「代理域名」走代理，其余直连")
-	case modeGlobal:
-		return tr("所有流量走代理，域名列表不生效")
-	case modeDirect:
-		return tr("所有流量直连，不使用代理")
-	default:
-		return tr("代理域名走代理、直连域名绕过，其余走代理")
-	}
-}
-
 // paintPresetPopup lists the presets. Bypass mainland needs the geo databases;
 // when they are missing the row stays clickable and downloads them, because a
 // greyed-out row that only says "missing" leaves the user with nothing to do.
@@ -530,283 +891,4 @@ func (u *natUI) paintPresetPopup(c *walk.Canvas, ax, ay, aw, ah float64) {
 		}
 		u.addSpot(id, r, true)
 	}
-}
-
-// paintSetExit is the exit and startup card: the two stacked exits with their
-// region pickers, then the two startup behaviours. DNS fields are internalized
-// in normalize and not drawn anywhere on the page.
-func (u *natUI) paintSetExit(c *walk.Canvas, x, y, w float64) {
-	cy := u.card(c, x, y, w, setExitH, tr("出口与启动"))
-	s := u.m.set
-
-	v6OK := u.exitV6OK()
-	psiOK := u.exitOK() && v6OK
-	psiSub := tr("先连基础协议，再叠加 Psiphon 出口")
-	if r := u.exitBlockReason("psiphon"); r != "" {
-		psiSub = r
-	}
-	u.rowToggle(c, x, cy, w, "psiphon", tr("Psiphon 出口"), psiSub, u.m.psiphon, psiOK)
-	u.txt(c, x+16, cy+56, 120, 20, tr("出口地区"), u.f.f10, th.text)
-	ax, ay, aw, ah := u.regionAnchor()
-	u.paintRegionDropdownSmall(c, ax, ay, aw, ah, psiOK && u.m.psiphon)
-
-	// V2: the same two-axis shape, but the exit is a VPN Gate relay rendered as
-	// mihomo's own openvpn outbound. It is IPv4 end to end, so an IPv6-only
-	// tunnel disables it outright.
-	ovpnOK := psiOK && u.protoOK(probeOpenVPNProto)
-	ovpnSub := tr("经 VPN Gate 公共节点出站（仅 IPv4）")
-	if r := u.exitBlockReason("openvpn"); r != "" {
-		ovpnSub = r
-	}
-	u.rowToggle(c, x, cy+104, w, "openvpn", tr("OpenVPN 出口"), ovpnSub, u.m.openvpn, ovpnOK)
-	u.txt(c, x+16, cy+160, 120, 20, tr("出口地区"), u.f.f10, th.text)
-	vx, vy, vw, vh := u.openvpnRegionAnchor()
-	u.paintOpenVPNRegionDropdownSmall(c, vx, vy, vw, vh, ovpnOK && u.m.openvpn)
-
-	u.rowToggle(c, x, cy+208, w, "set:autostart", tr("开机自动启动"),
-		tr("写入当前用户的启动项"), s.AutoStart, true)
-	u.rowToggle(c, x, cy+262, w, "set:autoconnect", tr("启动后自动连接"),
-		tr("程序启动即连接上次的协议"), s.AutoConnect, true)
-
-	switch {
-	case s.CaptureMode == captureTun && !core.IsElevated():
-		u.txt(c, x+16, cy+316, w-32, 18, tr("TUN 需要管理员权限：请以管理员身份重新运行"), u.f.f9, th.warn)
-	case u.m.setDirty:
-		u.txt(c, x+16, cy+316, w-32, 18, tr("有改动：重新连接后生效"), u.f.f9, th.warn)
-	default:
-		u.txt(c, x+16, cy+316, w-32, 18, tr("端口、地址族与接管方式在下次连接时生效"), u.f.f8, th.faint)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// About + updates
-// ---------------------------------------------------------------------------
-
-// aboutLink is one clickable row of the link card: the label the user reads and
-// the address the row opens. Every one of them is a GitHub URL — the About page
-// never points at a folder on this disk, because a path is useless to anyone
-// reading the page on another machine (or on a screenshot).
-type aboutLink struct {
-	id, label, url string
-}
-
-func aboutLinks() []aboutLink {
-	return []aboutLink{
-		{"about:project", tr("项目主页"), repoURL},
-		{"about:releases", tr("发布页"), repoReleasesURL},
-		{"about:issues", tr("问题反馈"), repoIssuesURL},
-		{"about:notices", tr("第三方声明"), repoNoticesURL},
-		{"about:license", tr("许可全文"), repoLicenseURL},
-	}
-}
-
-// shortURL is the address without the scheme: the whole string then fits the
-// card's value column, and "github.com/…" still reads as a link.
-func shortURL(u string) string { return strings.TrimPrefix(u, "https://") }
-
-// The About page is a single-column stack: one card per row, then the link card,
-// then a two-line footer. The page does not scroll, so every row is sized from
-// these constants and aboutLayout is asserted to end above the body box.
-//
-// One card per row is what the page needed: at two columns each card was ~420
-// wide, which forced the action buttons to share the bottom edge and made four
-// blocks of colour compete. Full width lets the fields sit in two columns with
-// the actions on the title line.
-const (
-	aboutCardH    = 86.0  // title line + two field rows
-	aboutLinkH    = 166.0 // title line + five link rows
-	aboutGap      = 10.0
-	aboutFootG    = 8.0
-	aboutKVStep   = 22.0
-	aboutLinkStep = 24.0
-	aboutBtnH     = 26.0
-	aboutBtnTop   = 6.0
-	aboutBtnPadR  = 14.0
-	aboutBtnGap   = 8.0
-	aboutFieldCol = 84.0 // label column inside a field pair
-	aboutFieldGap = 24.0 // gap between the two field columns
-)
-
-// aboutLayout returns the top of each card, of the link card and of the footer,
-// in design units, for the body's own top edge.
-func aboutLayout(bodyY float64) (card1, card2, card3, card4, links, footer float64) {
-	card1 = bodyY
-	card2 = card1 + aboutCardH + aboutGap
-	card3 = card2 + aboutCardH + aboutGap
-	card4 = card3 + aboutCardH + aboutGap
-	links = card4 + aboutCardH + aboutGap
-	footer = links + aboutLinkH + aboutFootG
-	return
-}
-
-// aboutAct is one card action. Both treatments are quiet surfaces — a filled
-// accent button here read as the only saturated thing on an otherwise pale page.
-type aboutAct struct {
-	id      string
-	label   string
-	primary bool
-	enabled bool
-}
-
-// aboutAction draws one About action as a pale chip with a hairline rim. The
-// card's verb keeps the heavier weight and the brighter text colour; its
-// companion stays one step quieter. Nothing on this page is filled with the
-// accent any more.
-func (u *natUI) aboutAction(c *walk.Canvas, x, y, w, h float64, a aboutAct) {
-	r := u.r(x, y, w, h)
-	bg, fg := th.chip, th.chipText
-	font := u.f.f10
-	if a.primary {
-		fg, font = th.text, u.f.f10b
-	}
-	if u.m.hover == a.id && a.enabled {
-		bg = th.cardHover
-	}
-	if !a.enabled {
-		bg, fg = mix(bg, th.card, 0.55), th.faint
-	}
-	u.fillRound(c, bg, r, ctrlRadius)
-	u.strokeRound(c, th.line, r, ctrlRadius)
-	u.textC(c, a.label, font, fg, r)
-	if a.enabled {
-		u.addSpot(a.id, r, true)
-	}
-}
-
-// aboutActions pins the card's actions to the right of its title line. The slice
-// is ordered [companion, verb] so the heavier verb ends up rightmost.
-func (u *natUI) aboutActions(c *walk.Canvas, cardX, cardY, cardW float64, acts ...aboutAct) {
-	by := cardY + aboutBtnTop
-	bx := cardX + cardW - aboutBtnPadR
-	for i := len(acts) - 1; i >= 0; i-- {
-		a := acts[i]
-		bw := float64(u.measure(c, a.label, u.f.f10b))/u.k + 24
-		if bw < 80 {
-			bw = 80
-		}
-		bx -= bw
-		u.aboutAction(c, bx, by, bw, aboutBtnH, a)
-		bx -= aboutBtnGap
-	}
-}
-
-// aboutStrip is one full-width card: title on the left, its actions on the same
-// line to the right, and the fields in two columns beneath.
-func (u *natUI) aboutStrip(c *walk.Canvas, x, y, w float64, title string, fields [][2]string, acts ...aboutAct) {
-	u.cardPlain(c, x, y, w, aboutCardH)
-	u.txt(c, x+16, y+8, 200, 22, title, u.f.f11b, th.text)
-	u.aboutActions(c, x, y, w, acts...)
-	colW := (w - 32 - aboutFieldGap) / 2
-	for i, f := range fields {
-		col, row := i%2, i/2
-		fx := x + 16 + float64(col)*(colW+aboutFieldGap)
-		fy := y + 34 + float64(row)*aboutKVStep
-		u.txt(c, fx, fy, aboutFieldCol, 20, f[0], u.f.f9, th.dim)
-		u.txt(c, fx+aboutFieldCol, fy, colW-aboutFieldCol, 20, f[1], u.f.f9, th.text)
-	}
-}
-
-func (u *natUI) paintAbout(c *walk.Canvas, x, y, w float64) {
-	card1, card2, card3, card4, links, footer := aboutLayout(y)
-
-	u.aboutStrip(c, x, card1, w, tr("本程序"), [][2]string{
-		{tr("名称"), productName},
-		{tr("版本"), shortVersion()},
-		{tr("构建"), guiBuildKind()},
-		{tr("核心版本"), orEmpty(u.m.coreVersion, tr("未探测"))},
-	},
-		aboutAct{"about:copydiag", tr("复制诊断信息"), false, true},
-		aboutAct{"about:project", tr("打开项目主页"), true, true},
-	)
-
-	u.aboutStrip(c, x, card2, w, tr("开源与许可"), [][2]string{
-		{tr("内核"), "mihomo " + orEmpty(u.m.coreVersion, tr("未探测")) + " · " + coreSizeText(u.m.coreSize)},
-		{tr("内核许可"), "GPL-3.0"},
-		{tr("协议引擎"), "WireGuard / AmneziaWG / MASQUE"},
-		{tr("内核来源"), shortURL(coreRepoURL + "/releases")},
-	},
-		aboutAct{"upd:refresh", tr("重新探测内核"), false, !u.m.coreBusy},
-		aboutAct{"upd:core", tr("检查/升级内核"), true, !u.m.coreBusy},
-	)
-
-	updID, updLabel := "upd:check", tr("检查更新")
-	if u.m.updAvail != "" {
-		updID, updLabel = "upd:install", trf("立即更新到 v%s", u.m.updAvail)
-	}
-	u.aboutStrip(c, x, card3, w, tr("客户端更新"), [][2]string{
-		{tr("当前版本"), versionWithBuild()},
-		{tr("最新版本"), orEmpty(u.m.updLatest, tr("尚未检查"))},
-		{tr("状态"), orEmpty(u.m.updNote, tr("点击右侧按钮检查更新"))},
-	},
-		aboutAct{"about:releases", tr("打开发布页"), false, true},
-		aboutAct{updID, updLabel, true, !u.m.updBusy},
-	)
-
-	stText, stColor := u.controlStatus()
-	u.aboutStrip(c, x, card4, w, tr("远程控制"), [][2]string{
-		{tr("控制码"), orEmpty(u.m.set.ControlCode, tr("未知"))},
-		{tr("最近检查"), controlCheckedText(u.m.control)},
-	},
-		aboutAct{"about:copycode", tr("复制控制码"), false, true},
-		aboutAct{"about:checkcontrol", tr("立即检查"), true, !u.m.controlBusy},
-	)
-	// The verdict has its own colour (green / amber / red), so it is painted by
-	// hand into the second field row's left cell instead of going through the
-	// neutral strip text.
-	colW := (w - 32 - aboutFieldGap) / 2
-	stY := card4 + 34 + aboutKVStep
-	u.txt(c, x+16, stY, aboutFieldCol, 20, tr("状态"), u.f.f9, th.dim)
-	u.txt(c, x+16+aboutFieldCol, stY, colW-aboutFieldCol, 20, stText, u.f.f9, stColor)
-
-	// The link card: one address per row, full width, the whole row clickable.
-	u.cardPlain(c, x, links, w, aboutLinkH)
-	u.txt(c, x+16, links+8, 200, 22, tr("项目链接"), u.f.f11b, th.text)
-	for i, ln := range aboutLinks() {
-		ly := links + 34 + float64(i)*aboutLinkStep
-		r := u.r(x+10, ly-1, w-20, aboutLinkStep-2)
-		if u.m.hover == ln.id {
-			// Neutral highlight: the address text is already off-accent, and a
-			// blue wash under it would put the colour back.
-			u.fillRound(c, th.cardHover, r, 7)
-			u.strokeRound(c, th.line2, r, 7)
-		}
-		u.txt(c, x+20, ly+2, 96, 20, ln.label, u.f.f10, th.text)
-		u.txt(c, x+120, ly+3, w-140, 18, shortURL(ln.url), u.f.f8, th.dim)
-		u.addSpot(ln.id, r, true)
-	}
-
-	// Footer: the same sentence the startup notice opens with, kept on the page
-	// so it is still there after the notice has been dismissed.
-	yf := footer
-	u.hline(c, x, yf-7, w, th.line2)
-	u.txt(c, x+2, yf, w-4, 18, tr("本软件开源免费，仅供学习交流使用，禁止售卖！"), u.f.f10, th.text)
-	u.txt(c, x+2, yf+20, w-4, 18,
-		tr("本程序只在你自己的设备上配置一条加密隧道，不提供、不代理任何服务器资源；程序按「现状」提供，不对可用性、速度或适用性作任何承诺。"),
-		u.f.f8, th.dim)
-}
-
-// controlStatus is the About card's verdict line: stopped outranks everything,
-// then "checked and fine", then "never reached the list".
-func (u *natUI) controlStatus() (string, walk.Color) {
-	switch {
-	case u.m.control.Stopped:
-		return tr("已停用"), th.warn
-	case u.m.control.Reached:
-		return tr("正常"), th.ok
-	default:
-		return tr("未检查"), th.dim
-	}
-}
-
-// controlCheckedText renders the last check as a compact timestamp, and says so
-// when that check never got an answer.
-func controlCheckedText(st controlState) string {
-	if st.CheckedAt.IsZero() {
-		return tr("尚未检查")
-	}
-	s := st.CheckedAt.Format("01-02 15:04")
-	if !st.Reached {
-		s += " · " + tr("未连上")
-	}
-	return s
 }

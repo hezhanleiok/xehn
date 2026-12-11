@@ -45,8 +45,8 @@ const guiNativeAvailable = true
 // body 11 / value 17 / title 15), which is what keeps the cards looking
 // related instead of hand-sized.
 type fonts struct {
-	f8, f9, f10, f10b, f11b, f12b, f12, f13, f13b, f15, f15b, f16b, f17b, f18b, f22b, f25b, f30b *walk.Font
-	fmono, fmonoL                                                                                *walk.Font
+	f8, f9, f10, f10b, f11b, f12b, f12, f13, f13b, f14, f15, f15b, f16b, f17, f17b, f18b, f22b, f25b, f30b *walk.Font
+	fmono, fmonoM, fmonoL                                                                                    *walk.Font
 }
 
 // fontSpec is one face of the ramp: where to store it, its family and its size
@@ -84,6 +84,14 @@ type natModel struct {
 	vpnExpanded  string // country whose node list is open in the popup
 	vpnPoolBusy  bool
 	vpnPoolNote  string
+	// vpnPoolLog is the refresh's own progress log, kept inside the popup so a
+	// 刷新节点 run can be watched where it was started instead of sending the
+	// user to the 日志 page. Capped by vpnPoolLogMax: it is a live tail, not an
+	// archive (the full history already goes to m.logs).
+	vpnPoolLog []vpnPoolLogLine
+	// vpnPoolAt is when the last refresh line was written; the popup uses it to
+	// tell a live run from a finished one.
+	vpnPoolAt    time.Time
 	vpnScroll    int  // vpnregion popup scroll (rows)
 	regionScroll int  // Psiphon region popup scroll (rows)
 	vpnProbeBusy bool // latency probe for the cached pool is in flight
@@ -172,6 +180,15 @@ type natModel struct {
 	// directly, so the home page must stop saying 已连接.
 	proxyLost bool
 
+	// connFail / connFailMsg / connFailDur describe the last attempt when it
+	// failed: the home hero draws the mock's failed state (red ring, 用时 line,
+	// 重试 button) from them instead of silently falling back to 未连接, which
+	// left the user unable to tell "never tried" from "just failed". Cleared as
+	// soon as a new attempt starts or one succeeds.
+	connFail    bool
+	connFailMsg string
+	connFailDur time.Duration
+
 	hover  string
 	spin   int
 	scroll int // node list scroll (rows)
@@ -182,6 +199,17 @@ type natModel struct {
 	// dropOpen names the currently open dropdown popup ("", "region" or
 	// "proto"). One at a time; a click anywhere else closes it.
 	dropOpen string
+	// ctrlRect records where the control that opened the current dropdown was
+	// drawn, so its popup can be anchored to the real rectangle instead of a
+	// recomputed guess. The settings rows have per-row control widths (176 for
+	// the IP-family box, 148 for the language box, 228 for the domain fields),
+	// so an offset table would drift the moment a row changed width — and a
+	// popup that opens 60px to the side of its own button reads as a bug.
+	ctrlRect walk.Rectangle
+	// subPillRect is the subscription pill's box on the node page head. It needs
+	// its own field because ctrlRect is overwritten by the 加号 button drawn after
+	// it, and the manager popup must open under the pill, not under the plus.
+	subPillRect walk.Rectangle
 
 	// Shell state: which page, which tab inside it, and the node list's own
 	// view (search text, filter, sort, how many rows fit).
@@ -190,6 +218,13 @@ type natModel struct {
 	nodeFilter      string
 	nodeSort        string
 	nodeVisibleRows int
+	// nodeOnlyUp / nodeOnlyStar are the two "quick" filters beside the region
+	// chips on the node page. They live apart from nodeFilter because a region
+	// chip and "only reachable" are independent: "亚洲 + 可用" is a real question
+	// and one string cannot hold both.
+	nodeOnlyUp   bool
+	nodeOnlyStar bool
+
 	// Subscription grid: rows that fit, and the largest scroll offset. The
 	// wheel uses these instead of the WARP endpoint count in mode B.
 	subVisibleRows int
@@ -202,6 +237,14 @@ type natModel struct {
 	logTab         string
 	logScroll      int // run-log lines scrolled up from the newest; 0 follows live
 	logVisibleRows int // rows the last run-log paint could show
+	// logFilter is the level filter pill on the log page: "" (all), "info",
+	// "warn" or "err". It is a VIEW filter over the retained lines — the copy and
+	// export actions always write the whole session, so filtering the panel can
+	// never silently truncate what a user sends in a bug report.
+	logFilter string
+	// logQuery is the keyword filter typed into the log page's search box. It
+	// matches case-insensitively against the message and the level tag.
+	logQuery string
 
 	// set is the persisted preference file, kept in the model so every page
 	// renders straight from it.
@@ -236,6 +279,28 @@ type natModel struct {
 	// button stays clickable while connecting, and that click has to do
 	// something rather than being swallowed.
 	connectCancel context.CancelFunc
+
+	// overlays is the modal stack. Each entry is drawn by the normal paint pass
+	// (last, over the page) instead of opening a second window, so prompts
+	// share this window's palette and follow a theme switch. See topOverlay.
+	overlays []*overlay
+}
+
+// topOverlay is the modal currently on screen, or nil.
+//
+// The overlay is a STACK, not a single slot. Two modals can genuinely coincide:
+// a worker goroutine reporting a failure while the first-run notice is still
+// up, or a settings save reporting its result underneath the field that was
+// just submitted. With one slot the earlier dialog was silently replaced, its
+// answer channel never closed, and the nested message loop driving it never
+// returned — the window then answered clicks but kept re-entering a pump for a
+// dialog that no longer existed. Stacking makes each prompt wait its turn,
+// which is what "modal" means.
+func (m *natModel) topOverlay() *overlay {
+	if len(m.overlays) == 0 {
+		return nil
+	}
+	return m.overlays[len(m.overlays)-1]
 }
 
 // natLog is one line of the log panel.
@@ -294,12 +359,22 @@ type natUI struct {
 	ox, oy int
 	dw, dh float64
 	winW   float64
+	// nodesHeadLeft is where the node page's head tools may start drawing: the
+	// title and the mode switch end here. The tool group is laid out right to
+	// left and stops at this edge, so a narrow window drops a tool rather than
+	// painting it over the switch. It is published by paintPageHead each frame.
+	nodesHeadLeft float64
 	// fonts is the ramp's construction table, and fontK the scale it was built
 	// for: paint rebuilds the whole ramp when the window scale drifts.
 	fonts []fontSpec
 	fontK float64
 
 	glowSpr map[string]*glowSprite
+
+	// scrimSpr caches the 2x2 premultiplied tile the modal scrim is stretched
+	// from. Kept separate from glowSpr because glow tiles are keyed by size and
+	// falloff while the scrim only ever varies by colour.
+	scrimSpr map[uint32]*scrimSprite
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -373,6 +448,18 @@ type natUI struct {
 	wallW   int
 	wallH   int
 	wallSig string
+	// mapBmp is the node map's dot-matrix land, cached for the same reason: the
+	// point-in-polygon scan is ~5000 grid samples against twelve land masses, far
+	// more than one frame's budget. It is keyed by pixel size alone (the land
+	// colour is part of the bitmap), and disposeMap drops it on a theme change.
+	mapBmp *walk.Bitmap
+	mapCV  *walk.Canvas
+	mapW   int
+	mapH   int
+	// ovLogo is the modal header's app mark, decoded and scaled once. A modals
+	// repaint every time the caret blinks, so re-decoding the PNG per frame is
+	// exactly the kind of per-frame work the frame budget cannot afford.
+	ovLogo *walk.Bitmap
 	// probeCarrier is the WARP base the OpenVPN probe dials through, prepared
 	// once per run and cleared when it ends. Written before the probe workers
 	// start, read by them, never touched by the painter.
@@ -576,15 +663,23 @@ func runNativeGUI(ctx context.Context, _ options) error {
 		{&u.f.f12, uiFont, 10, 0},              // small
 		{&u.f.f13, uiFont, 11, 0},              // sidebar status
 		{&u.f.f13b, uiFont, 12, walk.FontBold}, // brand, button word
+		// f14/f17 are the mock's 14.5px and 17px steps (log lines, list rows,
+		// the node table's names). Without them the row text had to borrow f10
+		// (11pt) and read a size smaller than the approved layout everywhere.
+		{&u.f.f14, uiFont, 14, 0},              // list row name, 14-15px
 		{&u.f.f15, uiFont, 15, 0},              // nav labels, regular weight
 		{&u.f.f15b, uiFont, 15, walk.FontBold}, // page title
 		{&u.f.f16b, uiFont, 13, walk.FontBold}, // sidebar item
+		{&u.f.f17, uiFont, 14, 0},              // node table rows, region value
 		{&u.f.f17b, uiFont, 15, walk.FontBold}, // big value (IP, rate, ms)
 		{&u.f.f18b, uiFont, 17, walk.FontBold}, // display
 		{&u.f.f22b, uiFont, 18, walk.FontBold}, // display, large
 		{&u.f.f25b, uiFont, 20, walk.FontBold}, // hero
 		{&u.f.f30b, uiFont, 24, walk.FontBold}, // hero, large
 		{&u.f.fmono, "Consolas", 10, 0},
+		// fmonoM is the 12.5px mono the log rows and the latency column use;
+		// fmonoL stays the oversized session clock under the connect key.
+		{&u.f.fmonoM, "Consolas", 12, 0},
 		{&u.f.fmonoL, "Consolas", 16, 0},
 	}
 	if err := u.rebuildFonts(1); err != nil {
@@ -624,10 +719,17 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	cw.MouseDown().Attach(func(x, y int, _ walk.MouseButton) { u.onDown(x, y) })
 	cw.MouseMove().Attach(func(x, y int, b walk.MouseButton) { u.onMove(x, y, b) })
 	cw.MouseWheel().Attach(func(x, y int, b walk.MouseButton) { u.onWheel(x, y, b) })
+	// Keyboard. The window draws its own text field, so it needs both streams:
+	// KeyDown for the virtual keys (Esc / Enter / Backspace) and WM_CHAR for the
+	// composed characters. Without the second one the port dialog could be
+	// opened but never typed into — which is exactly how it behaved.
+	cw.KeyDown().Attach(func(k walk.Key) { u.onKey(k) })
+	cw.SetCharFunc(func(r rune) { u.onChar(r) })
 
 	go u.statusLoop()
 	go u.shareLoop()
 	go u.spinLoop()
+	go u.caretLoop()
 	go u.guardLogLoop()
 	go u.probeCore()          // stats the core, asks it which protocols it can parse
 	go u.startGeoAutoUpdate() // periodic ruleset refresh, silent unless it changes
@@ -638,7 +740,8 @@ func runNativeGUI(ctx context.Context, _ options) error {
 
 	// Closing the window parks it in the tray instead of quitting: the session
 	// keeps running, which is what a VPN client has to do. Only the tray menu's
-	// "exit" sets u.quitting and lets the close through.
+	// "exit" sets u.quitting and lets the close through — unless the user turned
+	// 关闭时最小化到托盘 off, in which case X really means quit.
 	mw.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
 		if u.quitting {
 			return
@@ -646,6 +749,10 @@ func runNativeGUI(ctx context.Context, _ options) error {
 		if u.ni == nil || u.trayFailed {
 			// Without a tray icon there is no way back to a hidden window, so
 			// closing has to mean closing.
+			u.quitting = true
+			return
+		}
+		if !u.m.set.CloseToTray {
 			u.quitting = true
 			return
 		}
@@ -1804,6 +1911,53 @@ func (u *natUI) reloadEndpoints(force bool) {
 	u.applyEndpoints(proto)
 }
 
+// vpnPoolLogMax is how many refresh-progress lines the OpenVPN picker keeps.
+// The popup shows this tail; the complete run is still in m.logs, so trimming
+// here costs nothing and keeps the popup readable during a slow scan.
+const vpnPoolLogMax = 5
+
+// vpnPoolLogLine is one line of the OpenVPN picker's refresh log. The time is
+// captured here, not at paint time, so the tail keeps real spacing instead of
+// every line claiming to have happened in the same frame.
+type vpnPoolLogLine struct {
+	at   time.Time
+	text string
+	err  bool
+}
+
+// vpnPoolStep advances the OpenVPN picker's refresh and records it in three
+// places that must never disagree: the popup's own progress log, the status
+// note (read by the empty state) and the global log.
+// Callers replace the old pair of `vpnPoolNote = …` + `addLog(…)`, which is
+// exactly how the popup ended up with a note and no history.
+func (u *natUI) vpnPoolStep(note, logLine string, isErr bool) {
+	if note != "" {
+		u.m.vpnPoolNote = note
+	}
+	if logLine == "" {
+		logLine = note
+	}
+	if logLine != "" {
+		u.m.vpnPoolLog = append(u.m.vpnPoolLog, vpnPoolLogLine{
+			at: time.Now(), text: logLine, err: isErr,
+		})
+		if len(u.m.vpnPoolLog) > vpnPoolLogMax {
+			u.m.vpnPoolLog = u.m.vpnPoolLog[len(u.m.vpnPoolLog)-vpnPoolLogMax:]
+		}
+		u.addLog(logLine, isErr)
+	}
+	u.m.vpnPoolAt = time.Now()
+	u.invalidate()
+}
+
+// vpnPoolBegin clears the popup log for a fresh 刷新节点 run. Every run starts
+// with an empty tail instead of appending to the previous one: a log that keeps
+// growing across runs makes "did this refresh work" unanswerable.
+func (u *natUI) vpnPoolBegin() {
+	u.m.vpnPoolLog = nil
+	u.m.vpnPoolAt = time.Now()
+}
+
 // refreshVPNGatePool reloads the VPN Gate country list for the OpenVPN region
 // dropdown. The cached list answers immediately; a stale or empty cache is
 // refreshed off-thread. The fetch tries direct HTTPS, then the live mixed port,
@@ -1813,8 +1967,7 @@ func (u *natUI) reloadEndpoints(force bool) {
 func (u *natUI) refreshVPNGatePool(force ...bool) {
 	if u.m.vpnPoolBusy {
 		if len(force) > 0 && force[0] {
-			u.addLog(tr("VPN Gate 节点正在刷新中…"), false)
-			u.invalidate()
+			u.vpnPoolStep(tr("VPN Gate 节点正在刷新中…"), "", false)
 		}
 		return
 	}
@@ -1829,10 +1982,10 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 		u.invalidate()
 		return
 	}
+	u.vpnPoolBegin()
 	u.m.vpnPoolBusy = true
-	u.m.vpnPoolNote = tr("正在获取 VPN Gate 节点…")
-	u.addLog(tr("正在获取 VPN Gate 节点…"), false)
-	u.invalidate()
+	u.vpnPoolStep(tr("正在获取 VPN Gate 节点…"),
+		trf("刷新节点：从 %d 个源并发拉取列表…", 2), false)
 	go func() {
 		fresh, route, err := u.fetchVPNGatePool()
 		if len(fresh) > 0 {
@@ -1852,39 +2005,41 @@ func (u *natUI) refreshVPNGatePool(force ...bool) {
 				// A refresh is a pure list fetch: rows stay 未检测 until the
 				// user presses 延迟测试. No TCP probe runs here.
 				u.m.vpnMeasured = false
-				u.m.vpnPoolNote = tr("正在从其他出口补充节点…")
-				u.addLog(trf("VPN Gate 节点获取成功：%d 个节点，%d 个国家（%s）",
-					len(fresh), len(u.m.vpnCountries), tr(route)), false)
-				u.invalidate()
+				u.vpnPoolStep(tr("正在从其他出口补充节点…"),
+					trf("节点获取成功：%d 个节点，%d 个国家（%s）",
+						len(fresh), len(u.m.vpnCountries), tr(route)), false)
 			})
 			fresh = u.supplementVPNGatePool(fresh)
 		}
 		u.sync(func() {
 			u.m.vpnPoolBusy = false
-			u.m.vpnPoolNote = ""
 			switch {
 			case len(fresh) > 0:
 				// Already painted; the supplement may have replaced the slice.
 				u.m.vpnNodes = fresh
 				u.m.vpnCountries = vpnGateCountries(fresh)
 				u.m.vpnMeasured = false
+				u.vpnPoolStep(trf("刷新完成：%d 个节点，%d 个国家",
+					len(fresh), len(u.m.vpnCountries)), "", false)
 			case len(u.m.vpnNodes) == 0:
 				if err != nil {
-					u.m.vpnPoolNote = trf("节点列表获取失败：%s（点击重试）", vpnShortErr(err))
-					u.addLog(trf("VPN Gate 节点获取失败：%s", vpnShortErr(err)), true)
+					u.vpnPoolStep(trf("节点列表获取失败：%s（点击重试）", vpnShortErr(err)),
+						trf("VPN Gate 节点获取失败：%s", vpnShortErr(err)), true)
 				} else {
-					u.m.vpnPoolNote = tr("节点列表获取失败：请点击重试")
-					u.addLog(tr("VPN Gate 节点获取失败：节点列表为空"), true)
+					u.vpnPoolStep(tr("节点列表获取失败：请点击重试"),
+						tr("VPN Gate 节点获取失败：节点列表为空"), true)
 				}
 			default:
 				// Keep the stale countries usable; the note is only shown when
 				// the popup has nothing else to display.
 				u.m.vpnPoolNote = ""
 				if err != nil {
-					u.addLog(trf("VPN Gate 节点刷新失败：%s（沿用缓存列表）", vpnShortErr(err)), true)
+					u.vpnPoolStep("",
+						trf("VPN Gate 节点刷新失败：%s（沿用缓存列表）", vpnShortErr(err)), true)
+				} else {
+					u.vpnPoolStep("", trf("刷新完成：沿用缓存列表 %d 个节点", len(u.m.vpnNodes)), false)
 				}
 			}
-			u.invalidate()
 		})
 	}()
 }
@@ -1910,8 +2065,7 @@ func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
 	extra, label, err := u.fetchVPNGatePoolFromOtherEgress()
 	if err != nil {
 		u.sync(func() {
-			u.addLog(trf("%s 视角补充失败：%s（沿用当前列表）", tr("其他出口"), vpnShortErr(err)), false)
-			u.invalidate()
+			u.vpnPoolStep("", trf("%s 视角补充失败：%s（沿用当前列表）", tr("其他出口"), vpnShortErr(err)), false)
 		})
 		return base
 	}
@@ -1934,8 +2088,7 @@ func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
 	}
 	if added == 0 {
 		u.sync(func() {
-			u.addLog(trf("%s 视角没有新增节点（看到 %d 个）", tr(label), len(extra)), false)
-			u.invalidate()
+			u.vpnPoolStep("", trf("%s 视角没有新增节点（看到 %d 个）", tr(label), len(extra)), false)
 		})
 		return base
 	}
@@ -1944,9 +2097,8 @@ func (u *natUI) supplementVPNGatePool(base []vpnGateNode) []vpnGateNode {
 		u.m.vpnNodes = merged
 		u.m.vpnCountries = vpnGateCountries(merged)
 		u.m.vpnMeasured = false
-		u.addLog(trf("%s 视角补充 %d 个节点，合计 %d 个",
+		u.vpnPoolStep("", trf("%s 视角补充 %d 个节点，合计 %d 个",
 			tr(label), added, len(merged)), false)
-		u.invalidate()
 	})
 	return merged
 }
@@ -2014,7 +2166,7 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 		}))
 	}
 	nodes, labels, errs := raceVPNGateRoutes(u.ctx, routes, vpnGateRaceGrace, func(msg string) {
-		u.sync(func() { u.addLog(msg, false) })
+		u.sync(func() { u.vpnPoolStep("", msg, false) })
 	})
 	routeErrs := joinVPNGateErrs(errs)
 	if len(nodes) > 0 {
@@ -2036,9 +2188,7 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 	// with no way to refresh the exit pool at all ("无法拉取节点").
 	if u.m.set.ConnMode == "subscription" {
 		u.sync(func() {
-			u.m.vpnPoolNote = tr("直连不可用，正在经订阅节点获取节点…")
-			u.addLog(tr("直连不可用，正在经订阅节点获取节点…"), false)
-			u.invalidate()
+			u.vpnPoolStep(tr("直连不可用，正在经订阅节点获取节点…"), "", false)
 		})
 		var lastErr error
 		fronts := subscriptionFronts(u.m.set)
@@ -2046,8 +2196,7 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 			if i > 0 {
 				prev := fronts[i-1]
 				u.sync(func() {
-					u.addLog(trf("前置节点 %s 不可用，换下一个…", prev), false)
-					u.invalidate()
+					u.vpnPoolStep("", trf("前置节点 %s 不可用，换下一个…", prev), false)
 				})
 			}
 			nodes, serr := fetchVPNGateViaSubscription(u.ctx, u.m.set.CustomProxies, front)
@@ -2062,9 +2211,7 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 		return nil, "", fmt.Errorf("%s；订阅节点: %s", routeErrs, vpnShortErr(lastErr))
 	}
 	u.sync(func() {
-		u.m.vpnPoolNote = tr("直连不可用，正在经 WARP 获取节点…")
-		u.addLog(tr("直连不可用，正在经 WARP 获取节点…"), false)
-		u.invalidate()
+		u.vpnPoolStep(tr("直连不可用，正在经 WARP 获取节点…"), "", false)
 	})
 	nodes, werr := u.fetchVPNGatePoolViaWARP(true)
 	if werr != nil {
@@ -2076,7 +2223,10 @@ func (u *natUI) fetchVPNGatePool() ([]vpnGateNode, string, error) {
 // classifyVPNGatePool runs the two-source IP classification. proxyClient is
 // non-nil when the pool itself was fetched through the local proxy.
 func (u *natUI) classifyVPNGatePool(nodes []vpnGateNode, proxyClient *http.Client) {
-	u.sync(func() { u.m.vpnPoolNote = tr("正在识别家宽/机房节点…") })
+	u.sync(func() {
+		u.vpnPoolStep(tr("正在识别家宽/机房节点…"),
+			trf("识别节点类型：%d 个节点待分类…", len(nodes)), false)
+	})
 	client := proxyClient
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
@@ -2141,9 +2291,7 @@ func (u *natUI) fetchVPNGatePoolViaWARP(allowScan bool) ([]vpnGateNode, error) {
 			return nil, fmt.Errorf("没有可用的 WARP 端点")
 		}
 		u.sync(func() {
-			u.m.vpnPoolNote = tr("正在扫描 WARP 端点（约 1-2 分钟）…")
-			u.addLog(tr("正在扫描 WARP 端点（约 1-2 分钟）…"), false)
-			u.invalidate()
+			u.vpnPoolStep(tr("正在扫描 WARP 端点（约 1-2 分钟）…"), "", false)
 		})
 		fresh, _, err := runCachedScan(u.ctx, opts)
 		if err != nil {
@@ -2169,9 +2317,7 @@ func (u *natUI) fetchVPNGatePoolViaWARP(allowScan bool) ([]vpnGateNode, error) {
 	// fetch the list again instead of reporting failure forever.
 	if allowScan && len(results) > 0 {
 		u.sync(func() {
-			u.m.vpnPoolNote = tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…")
-			u.addLog(tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…"), false)
-			u.invalidate()
+			u.vpnPoolStep(tr("缓存端点无法转发，重新扫描 WARP 端点（约 1-2 分钟）…"), "", false)
 		})
 		scanOpts := opts
 		scanOpts.scanNow = true
@@ -2564,7 +2710,7 @@ func (u *natUI) action(id string) {
 		if m.connected && !m.working && !m.connecting {
 			u.doSwitch()
 		}
-	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:capture", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr":
+	case id == "drop:region", id == "drop:vpnregion", id == "drop:proto", id == "drop:family", id == "drop:preset", id == "drop:homenode", id == "drop:connmode", id == "drop:addmenu", id == "drop:submgr", id == "drop:rank", id == "drop:lang", id == "drop:theme":
 		which := strings.TrimPrefix(id, "drop:")
 		if m.dropOpen == which {
 			m.dropOpen = ""
@@ -2845,6 +2991,10 @@ func (u *natUI) doConnect() {
 	m.connecting = true
 	m.working = true
 	m.cancelling = false
+	// A new attempt retires the previous verdict: leaving the old failure note up
+	// while the ring spins would describe an attempt that is already over.
+	m.connFail = false
+	m.connFailMsg = ""
 	u.connectAsync()
 }
 
@@ -3015,7 +3165,9 @@ func (u *natUI) connectAsync() {
 	go func() {
 		connectStage = u.connectStageHook
 		defer func() { connectStage = nil }()
+		startedAt := time.Now()
 		err := runConnectCmd(ctx, o)
+		dur := time.Since(startedAt)
 		tunMu.Lock()
 		te := tunErr
 		tunMu.Unlock()
@@ -3032,6 +3184,15 @@ func (u *natUI) connectAsync() {
 			// let the button flash "connect" between the spinner stopping and
 			// the status loop's next 2s poll picking up the new state.
 			u.m.connected = err == nil
+			// The failed state the hero draws: cleared on every new attempt and on
+			// success, set only for a real failure (a cancel is not one).
+			u.m.connFail = false
+			u.m.connFailMsg = ""
+			u.m.connFailDur = dur
+			if err != nil && !errors.Is(err, context.Canceled) {
+				u.m.connFail = true
+				u.m.connFailMsg = err.Error()
+			}
 			// Refresh the status from disk too: the cached one predates this
 			// connect, and its stale proxy_warn flashed the blocked banner for
 			// a second even when this connect set the proxy fine.
@@ -3374,8 +3535,47 @@ func (u *natUI) hit(x, y int) (spot, bool) {
 	return spot{}, false
 }
 
+// onKey routes a key-down to the modal when one is open. Esc / Enter are the two
+// the dialog needs; everything else is left to onChar, which carries the actual
+// characters. A page never consumes keys today, so a stray key while no modal is
+// up is simply ignored rather than growing a second, unreachable handler.
+func (u *natUI) onKey(k walk.Key) {
+	if u.m.topOverlay() == nil {
+		return
+	}
+	switch k {
+	case walk.KeyEscape:
+		u.overlayKey("escape", 0, false)
+	case walk.KeyReturn:
+		u.overlayKey("return", 0, false)
+	case walk.KeyBack:
+		u.overlayKey("backspace", 0, false)
+	case walk.KeyDelete:
+		u.overlayKey("backspace", 0, false)
+	}
+}
+
+// onChar feeds one composed character into the modal's field. WM_CHAR already
+// filtered control codes, so anything arriving here is text.
+func (u *natUI) onChar(r rune) {
+	if u.m.topOverlay() == nil {
+		return
+	}
+	u.overlayKey("", r, false)
+}
+
 func (u *natUI) onDown(x, y int) {
 	u.clickDebug(x, y)
+	// A modal owns the entire client area: its own controls answer, and a click
+	// outside the card is swallowed rather than reaching the page underneath.
+	// This is what makes the self-drawn overlay behave like a real dialog.
+	if u.m.topOverlay() != nil {
+		if s, ok := u.hit(x, y); ok && s.enabled && strings.HasPrefix(s.id, "ov:") {
+			u.overlayAction(s.id)
+		}
+		return
+	}
+
 	// The caption band belongs to the window, not to a page: the three buttons
 	// act immediately, and empty space there moves the window.
 	if u.inCaption(x, y) {
@@ -3476,8 +3676,14 @@ func (u *natUI) dropSpotOpen(id string) bool {
 		return id == "drop:preset" || strings.HasPrefix(id, "pickpreset:")
 	case "capture":
 		return id == "drop:capture" || strings.HasPrefix(id, "pickcapture:")
+	case "rank":
+		return id == "drop:rank" || strings.HasPrefix(id, "pickrank:")
 	case "connmode":
 		return id == "drop:connmode" || strings.HasPrefix(id, "connmode:")
+	case "theme":
+		return id == "drop:theme" || strings.HasPrefix(id, "theme:")
+	case "lang":
+		return id == "drop:lang" || strings.HasPrefix(id, "lang:")
 	case "addmenu":
 		return id == "drop:addmenu" || id == "suburl" || id == "subsingle" ||
 			id == "subclip" || id == "subfile" || id == "subqr" || id == "subrefresh"
@@ -3743,6 +3949,9 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	}
 	tWall := time.Now()
 	u.paintShell(c)
+	// The modal, if any, is the last thing drawn: one extra pass over the
+	// page, and it is the only way a prompt can share this window's palette.
+	u.paintOverlay(c)
 	if diagFile != "" {
 		u.beginSpanFrame()
 		// 总 − 页面 is the wallpaper, so the pair covers the whole frame without

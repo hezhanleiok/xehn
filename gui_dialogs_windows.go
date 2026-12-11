@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/windows/registry"
 
@@ -52,7 +53,110 @@ func (u *natUI) promptText(title, hint, value string) (string, bool) {
 // promptTextCheck is promptText with inline validation: a bad port or an
 // unparseable DNS address is reported inside the dialog and the dialog stays
 // open, instead of closing and answering only in the log panel.
+//
+// It used to build a walk.Dialog. That dialog was a native window painted in
+// system greys with hard-coded light colours, so it neither belonged to the page
+// underneath nor followed a theme switch ("the dark theme still opens white
+// boxes"). It is now a self-drawn overlay on the client widget: same palette,
+// same fonts, same corner radius as every card, and the theme switch reaches it
+// because it is painted by the same pass.
 func (u *natUI) promptTextCheck(title, hint, value string, validate func(string) error) (string, bool) {
+	var (
+		out      string
+		accepted bool
+	)
+	o := &overlay{
+		kind:   ovText,
+		title:  title,
+		sub:    hint,
+		okText: tr("确定"),
+		noText: tr("取消"),
+		field: &overlayField{
+			label:    title,
+			value:    value,
+			maxLen:   512,
+			validate: func(v string) string { return fieldError(validate, v) },
+		},
+		answer: func(v string, ok bool) {
+			out, accepted = normalizeFieldInput(v), ok
+		},
+	}
+	o.focus = true
+	o.caretOn = true
+	u.runOverlayModal(o)
+	return out, accepted
+}
+
+// fieldError adapts a settings validator to the overlay's message-string API.
+func fieldError(validate func(string) error, v string) string {
+	if validate == nil {
+		return ""
+	}
+	if err := validate(normalizeFieldInput(v)); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// runOverlayModal opens o and runs a NESTED message loop until it closes.
+//
+// This cannot just block on a channel. The caller is the GUI thread, so
+// `<-done` would wedge the very thread that has to dispatch the click or key
+// that closes the dialog: the modal would appear and the app would freeze
+// permanently — the worst possible failure mode for a settings prompt. A nested
+// GetMessage/DispatchMessage loop is exactly how walk's own Dialog.Run works, and
+// it keeps painting and input flowing while the caller stays suspended.
+func (u *natUI) runOverlayModal(o *overlay) {
+	done := make(chan struct{})
+	prev := o.answer
+	o.answer = func(v string, ok bool) {
+		if prev != nil {
+			prev(v, ok)
+		}
+		close(done)
+	}
+	u.openOverlay(o)
+	u.pumpUntil(done)
+}
+
+// pumpUntil dispatches window messages on the GUI thread until done is closed.
+//
+// The heavy lifting is walk's PumpUntil (a local patch): it runs the same
+// per-message steps as the outer loop, so painting, input and the queued
+// mw.Synchronize callbacks from worker goroutines all keep flowing while this
+// caller is suspended. The 10ms nap only happens when the queue is empty; a
+// dialog is human-paced, so that latency is invisible and costs nothing while
+// no modal is open.
+func (u *natUI) pumpUntil(done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case <-u.ctx.Done():
+			return
+		default:
+		}
+		u.mw.PumpUntil(func() bool {
+			select {
+			case <-done:
+				return true
+			case <-u.ctx.Done():
+				return true
+			default:
+				return false
+			}
+		})
+		select {
+		case <-done:
+			return
+		case <-u.ctx.Done():
+			return
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func (u *natUI) promptTextCheckNative(title, hint, value string, validate func(string) error) (string, bool) {
 	dlg, err := walk.NewDialogWithFixedSize(u.mw)
 	if err != nil {
 		u.addLog(tr("打开输入框失败")+": "+err.Error(), true)
@@ -215,6 +319,19 @@ func normalizeFieldInput(s string) string {
 // confirm shows a yes/no dialog. The OK button carries the affirmative answer so
 // Enter accepts and Esc cancels, which is what the keyboard expects.
 func (u *natUI) confirm(title, question string) bool {
+	var ok bool
+	u.runOverlayModal(&overlay{
+		kind:   ovConfirm,
+		title:  title,
+		body:   []string{question},
+		okText: tr("确定"),
+		noText: tr("取消"),
+		answer: func(_ string, acc bool) { ok = acc },
+	})
+	return ok
+}
+
+func (u *natUI) confirmNative(title, question string) bool {
 	dlg, err := walk.NewDialogWithFixedSize(u.mw)
 	if err != nil {
 		u.addLog(tr("打开对话框失败")+": "+err.Error(), true)
@@ -283,6 +400,24 @@ func (u *natUI) confirm(title, question string) bool {
 // a single acknowledgement. Lines are kept short on purpose — walk labels do
 // not wrap, so a long paragraph would be clipped rather than reflowed.
 func (u *natUI) infoDialog(title, headline string, lines []string) {
+	body := make([]string, 0, len(lines)+2)
+	if headline != "" {
+		body = append(body, headline)
+	}
+	for _, ln := range lines {
+		body = append(body, ln)
+	}
+	// A notice has one acknowledgement and no cancel: Escape accepts, because
+	// there is nothing to decline.
+	u.runOverlayModal(&overlay{
+		kind:   ovNotice,
+		title:  title,
+		body:   body,
+		okText: tr("我已知晓"),
+	})
+}
+
+func (u *natUI) infoDialogNative(title, headline string, lines []string) {
 	dlg, err := walk.NewDialogWithFixedSize(u.mw)
 	if err != nil {
 		u.addLog(tr("打开对话框失败")+": "+err.Error(), true)
@@ -510,6 +645,59 @@ func (u *natUI) mutateSettings(fn func(*clientSettings)) {
 	} else if u.m.connected {
 		u.m.setDirty = true
 	}
+	u.invalidate()
+}
+
+// resetSettings restores the shipped defaults without touching identity or the
+// user's own content.
+//
+// What it deliberately keeps: subscriptions and imported nodes, the pinned
+// default node, the control code, the device/account files, and the port. Those
+// are either expensive to rebuild (a subscription needs the URL and a re-fetch,
+// a WARP account needs a re-registration) or outright unrecoverable (the
+// control code is derived and shown on no other screen the user can copy from).
+// A "reset" that silently dropped a working subscription would be a data-loss
+// bug wearing a preference's clothes.
+func (u *natUI) resetSettings() {
+	if !u.confirm(tr("恢复默认设置"),
+		tr("将把全部偏好恢复到出厂值（连接方式、端口、分流、开关）。订阅与已导入节点、默认节点、控制码会保留。")) {
+		return
+	}
+	old := u.m.set
+	d := defaultSettings()
+	// Carry over everything reset must not destroy.
+	d.SubSources = old.SubSources
+	d.CustomProxies = old.CustomProxies
+	d.ActiveProxy = old.ActiveProxy
+	d.ActiveSub = old.ActiveSub
+	d.SubAutoSelect = old.SubAutoSelect
+	d.Pin = old.Pin
+	d.Starred = old.Starred
+	d.ControlCode = old.ControlCode
+	d.Proto = old.Proto
+	d.OuterProto = old.OuterProto
+	d.InnerProto = old.InnerProto
+	d.PsiphonRegion = old.PsiphonRegion
+	d.OpenVPNRegion = old.OpenVPNRegion
+	d.OpenVPNNode = old.OpenVPNNode
+	u.m.set = d
+	u.m.set.normalize()
+	if err := saveSettings(u.m.set); err != nil {
+		u.addLog(tr("设置保存失败: ")+err.Error(), true)
+		return
+	}
+	// AutoStart lives in the registry, not the file: resetting the flag without
+	// removing the entry would leave the app launching itself while the page says
+	// it does not.
+	if old.AutoStart {
+		if err := setAutoStart(false); err != nil {
+			u.addLog(tr("移除启动项失败")+": "+err.Error(), true)
+		}
+	}
+	u.applyTheme()
+	u.applyLang()
+	u.syncSessionFromSettings()
+	u.addLog(tr("设置已恢复默认值"), false)
 	u.invalidate()
 }
 

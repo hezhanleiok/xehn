@@ -37,7 +37,14 @@ type CustomWidget struct {
 	paintPixels         PaintFunc // in native pixels
 	invalidatesOnResize bool
 	paintMode           PaintMode
+	charFunc            func(rune)
 }
+
+// SetCharFunc installs a handler for WM_CHAR: the translated character stream
+// a custom-drawn text field needs. KeyDown alone cannot type — it carries virtual
+// key codes, not the composed rune (and no IME result at all). This is a local
+// patch to the vendored walk; the upstream widget has no text input story.
+func (cw *CustomWidget) SetCharFunc(f func(rune)) { cw.charFunc = f }
 
 // NewCustomWidget creates and initializes a new custom draw widget.
 //
@@ -176,6 +183,22 @@ func (cw *CustomWidget) WndProc(hwnd win.HWND, msg uint32, wParam, lParam uintpt
 
 		if cw.invalidatesOnResize {
 			cw.Invalidate()
+		}
+
+	case win.WM_CHAR:
+		if cw.charFunc != nil {
+			if r := rune(wParam); r >= 32 && r != 127 {
+				cw.charFunc(r)
+				return 0
+			}
+		}
+
+	case win.WM_GETDLGCODE:
+		// Claim every key. The main loop calls IsDialogMessage, which otherwise
+		// steals Tab / Enter / Esc for focus navigation and for the dialog's own
+		// default button — the exact keys a self-drawn modal needs to handle.
+		if cw.charFunc != nil {
+			return win.DLGC_WANTALLKEYS
 		}
 	}
 

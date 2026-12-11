@@ -4,75 +4,93 @@ package main
 
 import (
 	"fmt"
-	"math"
 	"time"
 
 	"github.com/lxn/walk"
 	"github.com/lxn/win"
 )
 
-// The shell: a sidebar on the left and the active page on the right. The
-// sidebar always shows icon + text labels — it never collapses to an icon-only
-// rail, because a nav without labels is not usable. Its width steps down with
-// the window (240 → 204), and the home page re-layouts through its own
-// breakpoints. Every other page paints into the same content box and keeps its
-// title bar.
+// The shell: a fixed rail on the left and the active page on the right, laid out
+// the way ui-redesign-v2/web/s-*.html draws it (1440x900) scaled to this
+// client's 1080-wide design grid.
+//
+// Two properties of the mock drive every number below:
+//
+//   - the rail is a PANE, not a card and not a collapsible strip: a flat --side
+//     fill, a hairline on its right edge, the logo centred at the top, one white
+//     "active" row with a 3px accent bar, and the version pinned to the foot;
+//   - the page column is a single vertical stack of cards with one 20px gutter,
+//     and every page's head is a title plus a subtitle on the same line, with
+//     that page's own actions pushed to the right edge.
+//
+// The nav never collapses to icons: a nav without labels is not usable, so the
+// rail keeps its width at every window size and the page column absorbs the
+// extra pixels instead.
 const (
-	shellPadX  = 26.0
-	shellHeadH = 74.0
+	// railW is the pane width. The mock draws 208 at 1440, which is 156 here;
+	// 176 is the width at which the longest label (关于/设置) still clears the
+	// icon + gap without ellipsis at this client's type scale.
+	railW = 176.0
 
-	shellBodyY = shellHeadH + 10
+	// Page column padding: the mock's 26 / 20 / 16, scaled to 20 / 15 / 12.
+	shellPadX = 20.0
+	shellPadY = 12.0
+
+	// The page head band: a 20px title, a 12px subtitle on the same baseline,
+	// and the page's actions on the right edge. The body starts right below it.
+	shellHeadH = 44.0
+	shellBodyY = shellHeadH + 8
+
+	// shellBodyH is the height every page's content box may use: from the head's
+	// underside down to 14px above the window foot, so the last card and its
+	// shadow stay inside.
 	shellBodyH = 700 - shellBodyY - 14
+
+	// Nav rows: 56 high and 7 apart at 1440, i.e. 42/5 here, at radius 10.
+	navRowH   = 44.0
+	navRowGap = 5.0
+	navRowR   = 8.0
 )
 
-// sidebarW is the sidebar width for the current window. It reads winW (the
-// DPI-only logical width) rather than dw, so a short non-home page that is
-// scaled down to fit does not also push the sidebar into a wider breakpoint.
-// It never drops below 204: the icon-only rail hid the nav labels, so the
-// narrow breakpoint only trims padding, never the text.
-func (u *natUI) sidebarW() float64 {
-	switch {
-	case u.winW <= 1280:
-		return 204
-	default:
-		return 240
-	}
-}
+// sidebarW is the rail width. Constant on purpose: stepping it with the window
+// made the nav change size between a restored and a maximised window.
+func (u *natUI) sidebarW() float64 { return railW }
 
 func (u *natUI) contentX() float64 { return u.sidebarW() + shellPadX }
 
-// contentW is the content column width in design units. It comes from the live
-// window, so maximising widens the cards instead of leaving a blank strip.
+// contentW is the page column width in design units. It reads the live window,
+// so maximising widens the cards instead of leaving a blank strip.
 func (u *natUI) contentW() float64 { return u.dw - u.contentX() - shellPadX }
 
 type navItem struct {
 	page, icon, label string
 }
 
+// navItems is the mock's order: 首页 / 节点 / 日志 / 设置 / 关于. The node page
+// is labelled 节点 (not 模式) because it owns the node list; the mode switch
+// moved onto that page's own head band, where the mock puts it.
 var navItems = []navItem{
 	{pageHome, "home", "首页"},
-	// The node page owns the subscription toolbar and the mode switch, so its
-	// nav entry is labelled 模式 (mode), matching the approved mock.
-	{pageNodes, "nodes", "模式"},
+	{pageNodes, "nodes", "节点"},
+	{pageLogs, "logs", "日志"},
 	{pageSettings, "settings", "设置"},
 	{pageAbout, "info", "关于"},
-	{pageLogs, "logs", "日志"},
 }
 
 func (u *natUI) paintShell(c *walk.Canvas) {
 	u.paintSidebar(c)
 	// Page-switch transition: the incoming page rises ~14 design px into place
 	// over 240ms on an ease-out curve. Only the page (head + body) moves — the
-	// sidebar, wallpaper, popups and caption stay pinned — and spinLoop keeps
-	// the frames coming until the window closes.
+	// rail, wallpaper, popups and caption stay pinned — and spinLoop keeps the
+	// frames coming until the window closes.
 	u.ay = 0
 	if d := time.Since(u.pageAnimAt); d < 240*time.Millisecond {
 		t := float64(d) / float64(240*time.Millisecond)
 		e := 1 - (1-t)*(1-t)*(1-t)
 		u.ay = int((1 - e) * 14 * u.k)
 	}
-	// The home page is the poster view: no title bar of its own, its top row is
-	// the appearance pills on the right.
+	// Home is the poster view: no head of its own, its hero card starts directly
+	// under the page padding.
 	if u.m.page != pageHome {
 		u.paintPageHead(c)
 	}
@@ -95,18 +113,16 @@ func (u *natUI) paintShell(c *walk.Canvas) {
 	u.paintCaption(c, u.dw)
 }
 
-// paintWallpaper is the layered background. Dark keeps the two soft aurora
-// glows; light mirrors the reference mock: flowing blue wave bands behind the
-// cards plus a faint green wash above the connect disc.
-// paintWallpaper draws the window background. It is static — it depends on the
-// window size and the theme and on nothing else — so it is rendered once into
-// an off-screen bitmap and blitted afterwards. Repainting it per frame cost ~290
-// brush fills (four wave bands × 73 strips) and ~70 ellipses, measured at 27-42ms
-// per frame: over the 16ms budget the connect animation needs, which is what made
-// clicking connect or disconnect look like a freeze.
+// paintWallpaper draws the window background and reports whether it covered the
+// whole client area, so paint() can skip its own full-surface fill.
 //
-// Reports whether the whole client area was painted, so the caller can skip its
-// own full-surface fill.
+// The approved mock replaced the v4/v5 wallpapers (aurora glow, flowing wave
+// bands) with a FLAT canvas colour: the cards and the rail are what carry the
+// structure, and a tinted wash behind them fought the hairline borders. Flat is
+// also the cheap answer to the frame budget — one fill instead of ~290 brush
+// fills and ~70 ellipses per frame — but the off-screen bitmap stays, because a
+// full-surface fill still costs a few milliseconds per frame that the connect
+// animation cannot spare.
 func (u *natUI) paintWallpaper(c *walk.Canvas, pxW, pxH int) bool {
 	if u.blitWallpaper(c, pxW, pxH) {
 		return true
@@ -125,7 +141,7 @@ func (u *natUI) blitWallpaper(c *walk.Canvas, pxW, pxH int) bool {
 	if pxW <= 0 || pxH <= 0 {
 		return false
 	}
-	sig := fmt.Sprintf("%d|%d|%v|%v", pxW, pxH, th.window, th.accent)
+	sig := fmt.Sprintf("%d|%d|%v", pxW, pxH, th.window)
 	if u.wallBmp == nil || u.wallCV == nil || u.wallSig != sig {
 		u.rebuildWallpaper(pxW, pxH, sig)
 	}
@@ -168,106 +184,28 @@ func (u *natUI) disposeWallpaper() {
 
 func (u *natUI) paintWallpaperDirect(c *walk.Canvas, pxW, pxH int) {
 	u.fillRect(c, th.window, pxRect(0, 0, pxW, pxH))
-	w, h := u.dw, u.dh+capH
-	if th.window.R() < 128 {
-		for _, s := range u.darkWashes(w, h) {
-			u.glowPx(c, th.window, s.cx, s.cy, s.ew, s.eh, s.col, s.strength)
-		}
-		return
-	}
-	for _, b := range u.waveBandSpecs(w, h) {
-		u.waveBand(c, w, h, b.base, b.amp, b.freq, b.phase, b.col)
-	}
-	for _, s := range u.lightWashes(w, h) {
-		u.glowPx(c, th.window, s.cx, s.cy, s.ew, s.eh, s.col, s.strength)
-	}
 }
 
-type washSpec struct {
-	cx, cy, ew, eh, strength float64
-	col                      walk.Color
-}
+// wallpaperAt is the painted background colour at a design point. It used to
+// reproduce the aurora/wave blend analytically so the connect key's halo could
+// fade into it; the canvas is flat now, so this is the canvas colour and the
+// halo blends into exactly what is behind it.
+func (u *natUI) wallpaperAt(x, y float64) walk.Color { return th.window }
 
-func (u *natUI) darkWashes(w, h float64) []washSpec {
-	return []washSpec{
-		{w * 0.55, -h * 0.10, w * 0.55, h * 0.42, 0.16, th.ok},
-		{w * 0.92, h * 1.08, w * 0.45, h * 0.40, 0.14, th.accent},
-	}
-}
-
-func (u *natUI) lightWashes(w, h float64) []washSpec {
-	return []washSpec{
-		{w * 0.55, -h * 0.06, w * 0.50, h * 0.34, 0.07, th.ok},
-	}
-}
-
-type bandSpec struct {
-	base, amp, freq, phase float64
-	col                    walk.Color
-}
-
-func (u *natUI) waveBandSpecs(w, h float64) []bandSpec {
-	return []bandSpec{
-		{h * 0.14, h * 0.07, 1.20, 0.6, mix(th.window, th.accent, 0.06)},
-		{h * 0.30, h * 0.10, 1.35, 0.0, mix(th.window, th.accent, 0.10)},
-		{h * 0.46, h * 0.12, 1.10, 2.1, mix(th.window, th.accent, 0.16)},
-		{h * 0.64, h * 0.10, 0.85, 4.2, mix(th.window, th.up, 0.10)},
-	}
-}
-
-// wallpaperAt reproduces the painted background colour at a whole-window
-// design point. The connect button blends its halo from this instead of
-// th.window: over the dark aurora (or a light wave band) a window-based wash
-// paints a visible disc darker than the surface around it.
-func (u *natUI) wallpaperAt(x, y float64) walk.Color {
-	w, h := u.dw, u.dh+capH
-	col := th.window
-	if th.window.R() < 128 {
-		for _, s := range u.darkWashes(w, h) {
-			col = mix(col, s.col, glowFall(s.strength, x, y, s.cx, s.cy, s.ew, s.eh))
-		}
-		return col
-	}
-	for _, b := range u.waveBandSpecs(w, h) {
-		if y >= waveRidgeY(w, b.base, b.amp, b.freq, b.phase, x) {
-			col = b.col
-		}
-	}
-	for _, s := range u.lightWashes(w, h) {
-		col = mix(col, s.col, glowFall(s.strength, x, y, s.cx, s.cy, s.ew, s.eh))
-	}
-	return col
-}
-
-// waveBand fills from a flowing sine ridge down to the window foot, one vertical
-// strip per sample — the same primitive the traffic area chart uses.
-func (u *natUI) waveBand(c *walk.Canvas, w, h, base, amp, freq, phase float64, col walk.Color) {
-	const n = 72
-	step := w / n
-	for i := 0; i <= n; i++ {
-		x := float64(i) / n * w
-		y := waveRidgeY(w, base, amp, freq, phase, x)
-		u.fillRect(c, col, u.r(x, y, step+0.6, h-y))
-	}
-}
-
-func waveRidgeY(w, base, amp, freq, phase, x float64) float64 {
-	t := x / w
-	return base + amp*math.Sin(t*freq*2*math.Pi+phase) + amp*0.4*math.Sin(t*freq*4.7*math.Pi+phase*1.7)
-}
-
-// navRowBg paints the active/hover backing for one nav row. Active is a soft
-// accent wash with a bright left bar; hover is the raised surface.
+// navRowBg paints the active/hover backing for one nav row: the mock draws the
+// active row as a white card lifted off the rail, with a 3px accent bar on its
+// left edge. Hover is the same card one shade quieter.
 func (u *natUI) navRowBg(c *walk.Canvas, r walk.Rectangle, page string, x, y, w, h float64) {
 	switch {
 	case u.m.page == page:
-		u.fillRound(c, th.accentSoft, r, 11)
-		u.fillRound(c, th.accent2, u.r(x, y+9, 3, h-18), 1.5)
+		u.fillRound(c, th.card, r, navRowR)
+		u.fillRound(c, th.accent, u.r(x, y+8, 3, h-16), 1.5)
 	case u.m.hover == "nav:"+page:
-		u.fillRound(c, th.card, r, 11)
+		u.fillRound(c, th.cardHover, r, navRowR)
 	}
 }
 
+// paintSidebar is the rail: brand, nav, and the version pinned to the foot.
 func (u *natUI) paintSidebar(c *walk.Canvas) {
 	h := u.mw.ClientBoundsPixels().Height
 	if h < 10 {
@@ -276,137 +214,173 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 	sw := u.sidebarW()
 	sep := u.sx(sw)
 
-	// The sidebar runs the full height of the window — a pane, not a card — so
-	// it is painted in device pixels and keeps its edge at any window size.
+	// The rail runs the full height of the window — a pane, not a card — so it
+	// is painted in device pixels and keeps its edge at any window size.
 	u.fillRect(c, th.sidebar, pxRect(0, 0, sep, h))
-	u.fillRect(c, th.line2, pxRect(sep-1, 0, 1, h))
+	u.fillRect(c, th.line, pxRect(sep-1, 0, 1, h))
 
-	// Brand, centred on the rail: logo, wordmark, then the version pill on its
-	// own line, then the connection state. The logo keeps its own aspect.
-	const logoW = 64.0
-	u.drawLogo(c, (sw-logoW)/2, 20, logoW)
-	logoH := logoW * 321.0 / 512.0
-	nameY := 20 + logoH + 12
+	// Brand: the mark centred at the top, the wordmark under it. The mock's
+	// logo is 76 at 1440 (57 here) and the wordmark is 13px tracked out 2px.
+	const logoW = 58.0
+	brandTop := 15.0
+	u.drawLogo(c, (sw-logoW)/2, brandTop, logoW)
+	logoH := logoW * logoAspect
+	nameY := brandTop + logoH + 4
+	u.textC(c, "XEHN", u.f.f13b, th.text, u.r(0, nameY, sw, 20))
 
-	ver := shortVersion()
-	nameW := float64(u.measure(c, "XEHN", u.f.f18b)) / u.k
-	verW := float64(u.measure(c, ver, u.f.f8))/u.k + 16
-	// Dev builds carry long version strings; the pill must never overflow the
-	// rail, so ellipsize it into the width available on its own line.
-	maxVerW := sw - 24
-	if verW > maxVerW {
-		rv := []rune(ver)
-		for len(rv) > 0 && float64(u.measure(c, string(rv)+"…", u.f.f8))/u.k+16 > maxVerW {
-			rv = rv[:len(rv)-1]
-		}
-		ver = string(rv) + "…"
-		verW = float64(u.measure(c, ver, u.f.f8))/u.k + 16
-	}
-	u.txt(c, (sw-nameW)/2, nameY, nameW+2, 26, "XEHN", u.f.f18b, th.text)
-	verY := nameY + 30
-	vr := u.r((sw-verW)/2, verY, verW, 18)
-	u.fillRound(c, mix(th.sidebar, th.accent2, 0.12), vr, 9)
-	u.strokeRound(c, mix(th.sidebar, th.accent2, 0.35), vr, 9)
-	u.textC(c, ver, u.f.f8, th.accent2, vr)
-
-	// Connection state under the brand: status word only, no session clock —
-	// the readable clock lives under the connect disc on Home.
-	st, col := tr("未连接"), th.faint
-	switch {
-	case u.m.connecting:
-		st, col = tr("连接中…"), th.warn
-	case u.m.connected && u.m.proxyLost:
-		// Same wording as the home disc: the tunnel is up but the host proxy is
-		// gone, so traffic is leaving directly. Two different answers in one
-		// window is how a user ends up trusting the wrong one.
-		st, col = tr("直连中"), th.warn
-	case u.m.connected:
-		st, col = tr("已连接"), th.ok
-	}
-	stY := verY + 26
-	stW := float64(u.measure(c, st, u.f.f9)) / u.k
-	totalW := 7 + 7 + stW
-	sx := (sw - totalW) / 2
-	u.statusDot(c, sx+3.5, stY+9, 3.5, col)
-	u.txt(c, sx+14, stY, stW+2, 18, st, u.f.f9, col)
-
-	// Divider, then the navigation.
-	divY := stY + 30
-	u.hline(c, 14, divY, sw-28, th.line2)
-	navY := divY + 16
+	// Navigation. The active row is the only one with a backing; the rest are
+	// icon + label in --t2, brightening to --t1 on hover.
+	navY := nameY + 20 + 10
 	for i, n := range navItems {
-		y := navY + float64(i)*52
-		r := u.r(14, y, sw-28, 46)
-		u.navRowBg(c, r, n.page, 14, y, sw-28, 46)
-		iconCol, txtCol := th.faint, th.dim
+		y := navY + float64(i)*(navRowH+navRowGap)
+		r := u.r(9, y, sw-18, navRowH)
+		u.navRowBg(c, r, n.page, 9, y, sw-18, navRowH)
+		iconCol, txtCol := th.dim, th.dim
 		switch {
 		case u.m.page == n.page:
-			iconCol, txtCol = th.accent, th.accent
+			iconCol, txtCol = th.accent, th.text
 		case u.m.hover == "nav:"+n.page:
 			iconCol, txtCol = th.dim, th.text
 		}
-		u.icon(c, n.icon, 28, y+13, 20, iconCol)
-		u.txt(c, 60, y+12, sw-74, 22, tr(n.label), u.f.f15, txtCol)
+		const iconS = 17.0
+		u.icon(c, n.icon, 9+13, y+(navRowH-iconS)/2, iconS, iconCol)
+		u.txt(c, 9+13+iconS+10, y, sw-18-13-iconS-10-8, navRowH, tr(n.label), u.f.f14, txtCol)
 		u.addSpot("nav:"+n.page, r, true)
 	}
 
-	// Foot: the running core version, pinned to the bottom of the rail.
+	// Foot: a hairline and the running version, centred — the mock's 42px band.
 	fullH := u.dh + capH
-	footY := fullH - 40
-	u.hline(c, 14, footY-12, sw-28, th.line2)
-	core := "mihomo " + orEmpty(u.m.coreVersion, tr("未探测"))
-	u.txt(c, 22, footY, sw-44, 18, core, u.f.f8, th.faint)
+	footH := 32.0
+	footY := fullH - footH
+	u.hline(c, 0, footY, sw-1, th.line)
+	u.textC(c, shortVersion(), u.f.f8, th.faint, u.r(0, footY, sw, footH))
 }
 
+// pageHeadAction is one button on the right edge of a page's head band.
+type pageHeadAction struct {
+	id, label, icon string
+	primary         bool
+	enabled         bool
+}
+
+// paintPageHead draws the title + subtitle pair every page starts with, plus
+// that page's own actions on the right edge. One function so the head's
+// baseline, the hairline and the right-edge padding cannot drift between pages.
 func (u *natUI) paintPageHead(c *walk.Canvas) {
-	x := u.contentX()
-	u.txt(c, x, 16, u.contentW()-40, 28, tr(u.pageTitle()), u.f.f15b, th.text)
-	u.txt(c, x, 46, u.contentW()-40, 18, tr(u.pageSubtitle()), u.f.f8, th.faint)
-	u.hline(c, x, shellHeadH-2, u.contentW(), th.line2)
+	x, w := u.contentX(), u.contentW()
+	const y = 6.0
+	titleY, titleH := y+2, 24.0
+
+	titleW := float64(u.measure(c, tr(u.pageTitle()), u.f.f15b))/u.k + 4
+	u.txt(c, x, titleY, titleW, titleH, tr(u.pageTitle()), u.f.f15b, th.text)
+	if u.m.page == pageNodes {
+		// The node page's head carries the connection-mode switch where the other
+		// pages carry a subtitle: the switch IS that page's subtitle (it says
+		// which list you are looking at), and the counts moved into the table's
+		// own footer where they describe the visible rows. Its measured width
+		// becomes the left limit the tool group may not cross, so a narrow window
+		// drops tools instead of drawing them over the switch.
+		sw := u.paintConnModeSwitch(c, x+titleW+14, y+2, 34)
+		u.nodesHeadLeft = x + titleW + 14 + sw + 12
+	} else {
+		subX := x + titleW + 12
+		u.txt(c, subX, titleY+3, w-titleW-16, 18, tr(u.pageSubtitle()), u.f.f9, th.faint)
+	}
+
+	switch u.m.page {
+	case pageSettings:
+		acts := []pageHeadAction{{"set:reset", tr("恢复默认"), "refresh", false, true}}
+		u.paintHeadActions(c, x, w, acts)
+	case pageLogs:
+		u.paintLogHeadActions(c, x, w)
+	case pageNodes:
+		u.paintNodesHeadTools(c, x, w)
+	case pageAbout:
+		// The mock keeps the About head empty: the version pill and the update
+		// button live inside the hero card.
+	}
+	u.hline(c, x, shellHeadH-1, w, th.line)
 }
 
-// paintAppearancePills is the theme/language pair in Home's top-right corner.
-func (u *natUI) paintAppearancePills(c *walk.Canvas, y float64) {
-	themeIcon, themeLabel := "sun", tr("浅色")
-	switch {
-	case u.m.set.Theme == themeDark:
-		themeIcon, themeLabel = "moon", tr("深色")
-	case u.m.set.Theme == themeAuto:
-		themeIcon, themeLabel = "monitor", tr("跟随系统")
+// headActionsWidth measures a button group before drawing it, so the caller can
+// reserve room and the group can be laid out right-to-left.
+func headActionsWidth(acts []pageHeadAction) float64 {
+	total := 0.0
+	for i, a := range acts {
+		if i > 0 {
+			total += 8
+		}
+		total += headBtnW(a.label, a.icon != "")
 	}
-	lw := 68.0
-	if u.m.set.Lang == langEN {
-		lw = 96
-	}
-	langLabel := "中文"
-	if u.m.set.Lang == langEN {
-		langLabel = "English"
-	}
-	lx := u.dw - shellPadX - lw
-	const themeW = 100.0
-	tx := lx - 8 - themeW
-	u.headPill(c, tx, y, themeW, themeIcon, themeLabel, "theme:cycle")
-	u.headPill(c, lx, y, lw, "globe", langLabel, "lang:cycle")
+	return total
 }
 
-// headPill is the bordered pill with an icon and a label used in the header.
-func (u *natUI) headPill(c *walk.Canvas, x, y, w float64, icon, label, id string) {
-	r := u.r(x, y, w, 28)
-	bg := th.card
-	if u.m.hover == id {
+// headBtnW is a head button's width: the label plus its icon and padding, with a
+// floor so the icon-only variants stay square.
+func headBtnW(label string, withIcon bool) float64 {
+	w := chipWidth(label) + 6
+	if withIcon {
+		w += 18
+	}
+	if len(label) == 0 {
+		w = 34
+	}
+	if w < 72 && len(label) > 0 {
+		w = 72
+	}
+	return w
+}
+
+// paintHeadActions draws a right-aligned group of head buttons.
+func (u *natUI) paintHeadActions(c *walk.Canvas, x, w float64, acts []pageHeadAction) {
+	bx := x + w - headActionsWidth(acts)
+	for _, a := range acts {
+		bw := headBtnW(a.label, a.icon != "")
+		u.headButton(c, bx, 4, bw, 34, a)
+		bx += bw + 8
+	}
+}
+
+// headButton is the one bordered action button used in every page head: white
+// card, hairline, optional leading glyph. It is deliberately the same shape as
+// the mock's 复制 / 导出 / 清空 / 恢复默认 buttons.
+func (u *natUI) headButton(c *walk.Canvas, x, y, w, h float64, a pageHeadAction) {
+	r := u.r(x, y, w, h)
+	bg, fg, line := th.card, th.text, th.line
+	if a.primary {
+		bg, fg, line = th.accent, th.accentText, th.accent
+	} else if u.m.hover == a.id && a.enabled {
 		bg = th.cardHover
 	}
-	u.fillRound(c, bg, r, pillRad(28))
-	u.strokeRound(c, th.line, r, pillRad(28))
-	u.icon(c, icon, x+10, y+7, 14, th.dim)
-	u.txt(c, x+29, y+4, w-34, 20, label, u.f.f9, th.text)
-	u.addSpot(id, r, true)
+	if !a.enabled {
+		fg = th.faint
+	}
+	u.fillRound(c, bg, r, ctrlRadius-1)
+	u.strokeRound(c, line, r, ctrlRadius-1)
+	if a.icon != "" {
+		const is = 14.0
+		tw := float64(u.measure(c, a.label, u.f.f10))/u.k + 2
+		gx := x + (w-(is+7+tw))/2
+		u.icon(c, a.icon, gx, y+(h-is)/2, is, fg)
+		u.txt(c, gx+is+7, y, tw+2, h, a.label, u.f.f10, fg)
+	} else {
+		u.textC(c, a.label, u.f.f10, fg, r)
+	}
+	if a.enabled {
+		u.addSpot(a.id, r, true)
+	}
+}
+
+// setResetBtn is the settings page's header button (恢复默认). It sits in the
+// head rather than as a row because a destructive reset is not a preference.
+func (u *natUI) setResetBtn(c *walk.Canvas, x, y float64) {
+	u.headButton(c, x, y, 104, 32, pageHeadAction{"set:reset", tr("恢复默认"), "refresh", false, true})
 }
 
 func (u *natUI) pageTitle() string {
 	switch u.m.page {
 	case pageNodes:
-		return "模式"
+		return "节点"
 	case pageSettings:
 		return "设置"
 	case pageAbout:
@@ -421,14 +395,50 @@ func (u *natUI) pageTitle() string {
 func (u *natUI) pageSubtitle() string {
 	switch u.m.page {
 	case pageNodes:
-		return "切换连接模式 · 管理节点与分组"
+		total, _, _, _ := u.modeCounts(u.m.set.ConnMode == "subscription")
+		regions := u.nodeRegionCount()
+		if u.m.set.ConnMode == "subscription" {
+			return trf("%d 个节点 · %d 个地区 · 订阅模式", total, regions)
+		}
+		return trf("%d 个节点 · %d 个地区 · WARP 模式", total, regions)
 	case pageSettings:
-		return "连接与接管 · 分流规则 · 出口与启动"
+		return "改动即时保存"
 	case pageAbout:
 		return "本程序 · 开源许可 · 客户端更新 · 内核"
 	case pageLogs:
-		return "运行日志 · 连接记录 · 调试信息"
+		// The mock's "最近 2000 行" describes its own sample data. This client
+		// keeps trimLogTarget lines, so the head states the real ceiling: a
+		// retention claim the panel does not honour is worse than no claim.
+		return trf("最近 %d 行 · 自动滚动已开启", trimLogTarget)
 	default:
 		return "快速概览 · 连接状态 · 节点信息"
 	}
+}
+
+// nodeRegionCount is how many distinct countries the active mode's list covers,
+// for the nodes head's subtitle. Derived from the same rows the table draws, so
+// the count can never disagree with the visible list.
+func (u *natUI) nodeRegionCount() int {
+	seen := map[string]bool{}
+	if u.m.set.ConnMode == "subscription" {
+		for _, p := range u.subscriptionRows() {
+			cc := p.CC
+			if cc == "" {
+				continue
+			}
+			seen[cc] = true
+		}
+		return len(seen)
+	}
+	for _, r := range u.modeRows(false) {
+		cc := r.ce.NodeISO
+		if cc == "" {
+			cc = r.ce.Country
+		}
+		if cc == "" {
+			continue
+		}
+		seen[cc] = true
+	}
+	return len(seen)
 }

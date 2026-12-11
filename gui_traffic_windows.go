@@ -140,62 +140,9 @@ func byteText(b int64) string {
 	}
 }
 
-// nicePeak rounds a bytes/sec peak up to a clean 1/2/5 × 10^n axis maximum so the
-// gridline labels read as round numbers. The floor keeps an idle chart from
-// collapsing to a zero scale.
-func nicePeak(v int64) int64 {
-	const floor = 1 << 10 // 1 KB/s
-	if v < floor {
-		return floor
-	}
-	mag := int64(1)
-	for mag*10 <= v {
-		mag *= 10
-	}
-	for _, m := range []int64{1, 2, 5, 10} {
-		if mag*m >= v {
-			return mag * m
-		}
-	}
-	return mag * 10
-}
 
-// axisRate labels a gridline at fraction f of the peak, in the unit that keeps
-// the number short: MB/s for big peaks, KB/s otherwise, and a bare 0 at the base.
-func axisRate(peak int64, f float64) string {
-	v := int64(float64(peak) * f)
-	if v <= 0 {
-		return "0"
-	}
-	if peak >= 1<<20 {
-		return fmt.Sprintf("%.0f MB/s", float64(v)/(1<<20))
-	}
-	return fmt.Sprintf("%.0f KB/s", float64(v)/(1<<10))
-}
 
-// maxSeries is the largest sample across two rate rings, the chart's raw peak.
-func maxSeries(a, b []int64) int64 {
-	var m int64
-	for _, v := range a {
-		if v > m {
-			m = v
-		}
-	}
-	for _, v := range b {
-		if v > m {
-			m = v
-		}
-	}
-	return m
-}
 
-// lastN returns the final n samples of a ring (or the whole ring if shorter).
-func lastN(a []int64, n int) []int64 {
-	if len(a) > n {
-		return a[len(a)-n:]
-	}
-	return a
-}
 
 // homeNodeRows is every imported front node, latency-sorted (measured ascending,
 // then untested, then dead), independent of the node page's search/sort state —

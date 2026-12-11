@@ -183,51 +183,45 @@ func (u *natUI) promptSubscription(title string, seed SubSource, showURL bool) (
 	return accepted, true
 }
 
-// modeSubAnchor is the subscription pill in the nodes-page top bar (left of the
-// search box). Its width adapts to the space the right-aligned button group
-// leaves, so the pill never collides with search at the minimum window width.
+// modeSubAnchor is the subscription pill's rectangle. The node page publishes it
+// while drawing (the pill is laid out right-to-left with the other head tools, so
+// its position depends on how many of them fit), and this returns that rectangle
+// so the manager popup opens under the pill the user actually clicked instead of
+// under a recomputed guess.
 func (u *natUI) modeSubAnchor(x, w float64) (float64, float64, float64, float64) {
-	// The pill belongs to the right-aligned tool group, not to the page head:
-	// the "模式" title and its subtitle own the left edge of the same band, so
-	// the pill is right-aligned against the search box (add 76 + gap 8 + delay
-	// 92 + gap 8 + search 250 = 434), leaving room for the refresh button on
-	// its right, and only grows leftward while it still clears the head.
-	right := x + w - 434 - 8
-	pillRight := right - subRefreshBtnW - 8
-	pw := 220.0
-	if minLeft := x + 190; pillRight-pw < minLeft {
-		pw = pillRight - minLeft
+	r := u.m.subPillRect
+	if r.Width <= 0 {
+		return x + w, 4, 0, 34
 	}
-	if pw < 110 {
-		return pillRight, 20, 0, 34 // no room: the head and search keep the band
-	}
-	return pillRight - pw, 20, pw, 34
+	return float64(r.X), float64(r.Y), float64(r.Width), float64(r.Height)
 }
 
 // paintSubPill draws the current-subscription selector plus the refresh button
-// that re-pulls it. It yields to the search box when the window is too narrow.
-func (u *natUI) paintSubPill(c *walk.Canvas, x, w float64) {
-	px, py, pw, ph := u.modeSubAnchor(x, w)
-	if pw < 110 {
+// that re-pulls it, into the box the head tools reserved for it.
+func (u *natUI) paintSubPill(c *walk.Canvas, x, y, w, h float64) {
+	if w < 110 {
 		return
 	}
-	r := u.r(px, py, pw, ph)
+	// Publish the pill's box so the manager popup can anchor to it.
+	u.m.subPillRect = walk.Rectangle{X: int(x), Y: int(y), Width: int(w), Height: int(h)}
+	pw := w - subRefreshBtnW - 8
+	r := u.r(x, y, pw, h)
 	u.fillRound(c, th.chip, r, ctrlRadius)
 	u.strokeRound(c, th.line, r, ctrlRadius)
-	u.icon(c, "list", px+12, py+9, 16, th.accent2)
+	u.icon(c, "list", x+12, y+(h-16)/2, 16, th.accent2)
 	label := tr("全部订阅")
 	if src := u.m.set.subSourceByID(u.m.set.ActiveSub); src != nil {
 		label = src.Name
 	}
-	u.txt(c, px+34, py+8, pw-58, 18, label, u.f.f9, th.text)
-	u.icon(c, "chevron", px+pw-22, py+12, 12, th.dim)
+	u.txt(c, x+34, y, pw-58, h, label, u.f.f9, th.text)
+	u.icon(c, "chevron", x+pw-22, y+h/2-6, 12, th.dim)
 	u.addSpot("drop:submgr", r, true)
 
 	// Refresh: re-download the subscription in view so a node list that changed
 	// on the server shows up without re-importing anything.
 	busy := u.subRefreshBusy.Load()
-	bx := px + pw + 8
-	br := u.r(bx, py, subRefreshBtnW, ph)
+	bx := x + pw + 8
+	br := u.r(bx, y, subRefreshBtnW, h)
 	if !busy && u.m.hover == "subrefreshcur" {
 		u.fillRound(c, th.cardHover, br, ctrlRadius)
 	}
@@ -236,7 +230,7 @@ func (u *natUI) paintSubPill(c *walk.Canvas, x, w float64) {
 	if busy {
 		col = th.faint
 	}
-	u.icon(c, "refresh", bx+(subRefreshBtnW-16)/2, py+9, 16, col)
+	u.icon(c, "refresh", bx+(subRefreshBtnW-16)/2, y+(h-16)/2, 16, col)
 	if !busy {
 		u.addSpot("subrefreshcur", br, true)
 	}

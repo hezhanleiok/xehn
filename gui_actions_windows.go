@@ -94,11 +94,31 @@ func (u *natUI) actionPages(id string) {
 		u.invalidate()
 
 	case strings.HasPrefix(id, "nodefilter:"):
-		m.nodeFilter = strings.TrimPrefix(id, "nodefilter:")
+		v := strings.TrimPrefix(id, "nodefilter:")
+		// The two quick toggles are independent of the region chip, so they flip
+		// instead of replacing the filter: "亚洲 + 只看可用" is a real question.
+		switch v {
+		case "working":
+			m.nodeOnlyUp = !m.nodeOnlyUp
+		case "starred":
+			m.nodeOnlyStar = !m.nodeOnlyStar
+		default:
+			m.nodeFilter = v
+		}
 		m.scroll = 0
 		u.invalidate()
 	case strings.HasPrefix(id, "nodesort:"):
-		m.nodeSort = strings.TrimPrefix(id, "nodesort:")
+		if v := strings.TrimPrefix(id, "nodesort:"); v == "toggle" {
+			// One chip, two keys: the mock's "按延迟排序 ⌄" without a second
+			// popup for a two-item choice.
+			if m.nodeSort == "name" {
+				m.nodeSort = "latency"
+			} else {
+				m.nodeSort = "name"
+			}
+		} else {
+			m.nodeSort = v
+		}
 		m.scroll = 0
 		u.invalidate()
 	case id == "nodesearch":
@@ -339,6 +359,43 @@ func (u *natUI) actionSetting(id string) {
 	case "set:autoconnect":
 		toggle(func(s *clientSettings) { s.AutoConnect = !s.AutoConnect })
 		return
+	case "set:closetotray":
+		next := !u.m.set.CloseToTray
+		toggle(func(s *clientSettings) { s.CloseToTray = next })
+		if next {
+			u.addLog(tr("关闭窗口将最小化到托盘，连接保持"), false)
+		} else {
+			u.addLog(tr("关闭窗口将直接退出程序"), false)
+		}
+		return
+	case "set:capturetun":
+		// One switch for the capture mode, which the old page expressed as a
+		// two-item dropdown. TUN needs elevation; without it the request is
+		// refused with the reason rather than saved into a mode that cannot run.
+		next := captureTun
+		if u.m.set.CaptureMode == captureTun {
+			next = captureProxy
+		}
+		if next == captureTun && !core.IsElevated() {
+			u.addLog(tr("TUN 模式需要管理员权限：请以管理员身份重新运行"), true)
+			u.confirm(tr("TUN 模式需要管理员权限"),
+				tr("TUN 会创建虚拟网卡接管全机流量，Windows 要求管理员权限。请关闭程序后以管理员身份重新运行。"))
+			return
+		}
+		toggle(func(s *clientSettings) {
+			s.CaptureMode = next
+		})
+		if next == captureTun {
+			u.addLog(tr("连接方式已切换为 TUN 虚拟网卡（全机接管）"), false)
+		} else {
+			u.addLog(tr("连接方式已切换为系统代理"), false)
+		}
+		if u.m.connected && !u.m.working && !u.m.connecting {
+			if u.confirm(tr("连接方式已更改"), tr("需要重新连接才能生效。现在重连？")) {
+				u.reconnectForPreset()
+			}
+		}
+		return
 	case "set:rank":
 		next := rankSpeed
 		if u.m.set.EndpointRank == rankSpeed {
@@ -352,6 +409,31 @@ func (u *natUI) actionSetting(id string) {
 		u.addLog(trf("节点排序已切换为「%s」", label), false)
 		if u.m.connected && !u.m.working && !u.m.connecting {
 			if u.confirm(tr("节点排序已更改"), tr("需要重新连接才能生效。现在重连？")) {
+				u.reconnectForPreset()
+			}
+		}
+		return
+	}
+	if v, ok := strings.CutPrefix(id, "pickrank:"); ok {
+		// 设置页的「端点选择模式」直接指定模式，不再靠一枚语义含糊的开关来
+		// 猜当前是哪一档。写入仍是同一个 EndpointRank 字段，连接逻辑一字未改。
+		u.m.dropOpen = ""
+		next := normalizeRank(v)
+		if next == u.m.set.EndpointRank {
+			u.invalidate()
+			return
+		}
+		toggle(func(s *clientSettings) { s.EndpointRank = next })
+		label := tr("延迟优先")
+		if next == rankSpeed {
+			label = tr("速度优先")
+		}
+		u.addLog(trf("端点选择模式已切换为「%s」", label), false)
+		if next == rankSpeed {
+			u.addLog(tr("速度优先会在扫描端点后额外测速，首次连接约多花几秒"), false)
+		}
+		if u.m.connected && !u.m.working && !u.m.connecting {
+			if u.confirm(tr("端点选择模式已更改"), tr("需要重新连接才能生效。现在重连？")) {
 				u.reconnectForPreset()
 			}
 		}
@@ -603,12 +685,14 @@ func (u *natUI) actionUpdate(id string) {
 		}()
 	case "upd:install":
 		u.startUpdate()
-	case "upd:core":
+	case "upd:core", "core:update":
 		u.doCore()
 	case "upd:refresh":
 		resetCoreCapabilityCache()
 		u.addLog(tr("重新探测内核…"), false)
 		go u.probeCore()
+	case "set:reset":
+		u.resetSettings()
 	}
 }
 

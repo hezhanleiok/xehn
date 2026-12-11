@@ -172,6 +172,11 @@ type clientSettings struct {
 	// Behaviour.
 	AutoConnect bool `json:"auto_connect"`
 	AutoStart   bool `json:"auto_start"`
+	// CloseToTray keeps the window's X button from ending the session. It
+	// defaults to TRUE (see defaultSettings): a VPN client that drops the tunnel
+	// because someone tidied their taskbar is a bug, not a preference. The
+	// switch exists because "really quit" is a legitimate thing to want.
+	CloseToTray bool `json:"close_to_tray"`
 
 	// ControlCode is this install's remote-control identity: derived from the
 	// machine on Windows, shown on the About page, and checked against the
@@ -196,18 +201,18 @@ const settingsName = "settings.json"
 
 func defaultSettings() clientSettings {
 	return clientSettings{
-		Theme:        themeLight,
-		Lang:         langZH,
-		Proto:        protoAWG,
-		OuterProto:   protoWG,
-		InnerProto:   protoWG,
-		AutoRepair:   true,
-		MixedPort:    core.DefaultMixedPort,
-		APIPort:      core.DefaultAPIPort,
-		CaptureMode:  captureProxy,
-		IPFamily:     famV4,
-		TimeoutSec:   2,
-		DNSLeak:      true,
+		Theme:       themeLight,
+		Lang:        langZH,
+		Proto:       protoAWG,
+		OuterProto:  protoWG,
+		InnerProto:  protoWG,
+		AutoRepair:  true,
+		MixedPort:   core.DefaultMixedPort,
+		APIPort:     core.DefaultAPIPort,
+		CaptureMode: captureProxy,
+		IPFamily:    famV4,
+		TimeoutSec:  2,
+		DNSLeak:     true,
 		// Global by default. The shipped rule set is the one that sends every
 		// domain through the exit; 自定义 was the default before and it silently
 		// ran on whatever the rule editor happened to contain, which on a fresh
@@ -215,6 +220,7 @@ func defaultSettings() clientSettings {
 		// because nothing is being proxied.
 		ProxyMode:    modeGlobal,
 		EndpointRank: rankSpeed,
+		CloseToTray:  true,
 	}
 }
 
