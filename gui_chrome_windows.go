@@ -157,7 +157,7 @@ func (u *natUI) stripCaptionBar() {
 		// height. clientSizeNow() asks the system directly.
 		w, h := u.clientSizeNow()
 		if w > 10 && h > 10 {
-			u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: w, Height: h})
+			u.syncSurfaceHost(w, h, false)
 		}
 		u.cw.Invalidate()
 	}
@@ -269,7 +269,7 @@ func (u *natUI) fitDesignWindow() {
 
 	if u.cw != nil {
 		b := u.mw.ClientBoundsPixels()
-		u.cw.SetBoundsPixels(walk.Rectangle{Width: b.Width, Height: b.Height})
+		u.syncSurfaceHost(b.Width, b.Height, false)
 		u.cw.Invalidate()
 	}
 }
@@ -285,6 +285,16 @@ func (u *natUI) constrainWindowToWorkArea() {
 
 	if wndProcNew == 0 {
 		wndProcNew = windows.NewCallback(func(h, msg, wp, lp uintptr) uintptr {
+			const wmEraseBkgnd = 0x0014
+			if msg == wmEraseBkgnd {
+				// walk's WindowBase.WndProc swallows WM_ERASEBKGND and returns 0
+				// for non-Widget forms (MainWindow), which prevented
+				// installCanvasClassBackground's GCLP_HBRBACKGROUND brush from
+				// ever painting uncovered pixels. Forward to DefWindowProcW so
+				// the installed class brush actually paints any exposed strip.
+				r, _, _ := proc("DefWindowProcW").Call(h, msg, wp, lp)
+				return r
+			}
 			r, _, _ := callOld.Call(wndProcOld, h, msg, wp, lp)
 			const wmGetMinMaxInfo = 0x0024
 			if msg == wmGetMinMaxInfo && lp != 0 {
@@ -429,14 +439,72 @@ func (u *natUI) inCaption(x, y int) bool {
 	return y >= u.oy && y < u.oy+u.s(capH)
 }
 
-// syncSurfaceToClient re-fits the paint widget to the form's client area and
-// makes the corrected size take effect immediately.
+// syncSurfaceHost resizes both the intermediate container (walk.FormBase's
+// internal clientComposite) and the paint widget to (w, h). walk.MainWindow
+// parents every child widget inside clientComposite rather than mw itself, so
+// resizing u.cw alone leaves clientComposite at its pre-strip height (short by
+// SM_CYCAPTION) and Win32 clips the bottom of u.cw to that shorter parent.
 //
-// It exists for the one moment the two rectangles disagree: stripCaptionBar
-// removes WS_CAPTION after Show(), the client area grows by the caption height,
-// and no WM_SIZE follows because the WINDOW's size did not change. Painting
-// during that gap covers only the old, shorter rectangle and leaves the bottom
-// strip showing the window class brush (a white band in both themes).
+// When onlyGrow is true (the paint-path self-heal), both windows are grown to
+// at least (w, h) and never shrunk.
+func (u *natUI) syncSurfaceHost(w, h int, onlyGrow bool) (int, int) {
+	if u.cw == nil || w <= 10 || h <= 10 {
+		return 0, 0
+	}
+	const (
+		swpNoZOrder   = 0x0004
+		swpNoActivate = 0x0010
+	)
+	cwHwnd := uintptr(u.cw.Handle())
+	var mwHwnd uintptr
+	if u.mw != nil {
+		mwHwnd = uintptr(u.mw.Handle())
+	}
+	if par, _, _ := proc("GetParent").Call(cwHwnd); par != 0 && par != mwHwnd {
+		var pr winRect
+		proc("GetClientRect").Call(par, uintptr(unsafe.Pointer(&pr)))
+		pw, ph := int(pr.right-pr.left), int(pr.bottom-pr.top)
+		tw, th := w, h
+		if onlyGrow {
+			if pw > tw {
+				tw = pw
+			}
+			if ph > th {
+				th = ph
+			}
+		}
+		if pw != tw || ph != th {
+			proc("SetWindowPos").Call(par, 0, 0, 0, uintptr(tw), uintptr(th), swpNoZOrder|swpNoActivate)
+		}
+	}
+	wb := u.cw.BoundsPixels()
+	tw, th := w, h
+	if onlyGrow {
+		if wb.Width > tw {
+			tw = wb.Width
+		}
+		if wb.Height > th {
+			th = wb.Height
+		}
+	}
+	if wb.Width != tw || wb.Height != th {
+		u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: tw, Height: th})
+		if nb := u.cw.BoundsPixels(); nb.Width > 10 && nb.Height > 10 && (!onlyGrow || (nb.Width >= wb.Width && nb.Height >= wb.Height)) {
+			return nb.Width, nb.Height
+		}
+		return tw, th
+	}
+	return wb.Width, wb.Height
+}
+
+// syncSurfaceToClient re-fits the paint widget and its host container to the
+// form's client area and makes the corrected size take effect immediately.
+//
+// It exists for the one moment the rectangles disagree: stripCaptionBar removes
+// WS_CAPTION after Show(), the client area grows by the caption height, and no
+// WM_SIZE follows because the WINDOW's size did not change. Leaving the host
+// container (walk's internal clientComposite) at the older, shorter rectangle
+// clips the bottom of u.cw and exposes the uncovered strip of mw.
 func (u *natUI) syncSurfaceToClient() {
 	if u.mw == nil || u.cw == nil {
 		return
@@ -445,13 +513,18 @@ func (u *natUI) syncSurfaceToClient() {
 	if w <= 10 || h <= 10 {
 		return
 	}
-	u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: w, Height: h})
-	// Read it back: SetBoundsPixels is a request to the OS, and the widget may
-	// clamp it. Fall back to the measured size if the read-back looks stale.
-	if nb := u.cw.BoundsPixels(); nb.Width > 10 && nb.Height > 10 {
-		u.surfaceW, u.surfaceH = nb.Width, nb.Height
+	// Re-fit both clientComposite and u.cw synchronously, then re-run walk's
+	// layout against the post-strip client size so the async layout queued by
+	// mw.Show() (with the pre-strip height) is cancelled instead of shrinking
+	// u.cw back on the next message-loop tick.
+	sw, sh := u.syncSurfaceHost(w, h, false)
+	if sw > 10 && sh > 10 {
+		u.surfaceW, u.surfaceH = sw, sh
 	} else {
 		u.surfaceW, u.surfaceH = w, h
+	}
+	if cb := u.mw.AsContainerBase(); cb != nil {
+		cb.RequestLayout()
 	}
 }
 
@@ -530,16 +603,24 @@ func (u *natUI) diagGeometry(tag string) {
 	winW, winH := int(wr.right-wr.left), int(wr.bottom-wr.top)
 	cliW, cliH := int(cr.right-cr.left), int(cr.bottom-cr.top)
 	wx, wy, www, www2 := 0, 0, 0, 0
+	px, py, pw, ph := 0, 0, 0, 0
 	if u.cw != nil {
 		wb := u.cw.BoundsPixels()
 		wx, wy, www, www2 = wb.X, wb.Y, wb.Width, wb.Height
+		if par, _, _ := proc("GetParent").Call(uintptr(u.cw.Handle())); par != 0 {
+			var pr, pcr winRect
+			proc("GetWindowRect").Call(par, uintptr(unsafe.Pointer(&pr)))
+			proc("GetClientRect").Call(par, uintptr(unsafe.Pointer(&pcr)))
+			px, py = int(pr.left-wr.left), int(pr.top-wr.top)
+			pw, ph = int(pcr.right-pcr.left), int(pcr.bottom-pcr.top)
+		}
 	}
 	nw, nh := u.clientSizeNow()
-	diagLogf("[geom] %s window=%dx%d client=%dx%d(%d,%d) widget=%dx%d@%d,%d "+
-		"clientSizeNow=%dx%d surface=%dx%d k=%.2f capH=%.1f gap=%d",
+	diagLogf("[geom] %s window=%dx%d client=%dx%d(%d,%d) parent=%dx%d@%d,%d widget=%dx%d@%d,%d "+
+		"clientSizeNow=%dx%d surface=%dx%d k=%.2f capH=%.1f gap=%d parentGap=%d",
 		tag, winW, winH, cliW, cliH, int(cr.left), int(cr.top),
-		www, www2, wx, wy, nw, nh, u.surfaceW, u.surfaceH, u.k, capH,
-		cliH-www2)
+		pw, ph, px, py, www, www2, wx, wy, nw, nh, u.surfaceW, u.surfaceH, u.k, capH,
+		cliH-www2, cliH-ph)
 }
 
 // installCanvasClassBackground replaces the window class's background brush with

@@ -757,7 +757,7 @@ func runNativeGUI(ctx context.Context, _ options) error {
 
 	mw.SizeChanged().Attach(func() {
 		b := mw.ClientBoundsPixels()
-		cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: b.Width, Height: b.Height})
+		u.syncSurfaceHost(b.Width, b.Height, false)
 		cw.Invalidate()
 	})
 
@@ -4123,18 +4123,12 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	// together.
 	if u.cw != nil {
 		// Take the widget's own rectangle as the surface, and only ever GROW it
-		// to the form's client area — never shrink. Two independent reports of a
-		// bottom band survived because this compared against
-		// ClientBoundsPixels(), which answers with the pre-strip height while
-		// the caption change is still queued; the comparison then looked equal
-		// and no re-fit happened at all.
+		// (together with walk's intermediate clientComposite parent) to the
+		// form's client area — never shrink.
 		wb := u.cw.BoundsPixels()
-		if w, h := u.clientSizeNow(); w > wb.Width || h > wb.Height {
-			u.cw.SetBoundsPixels(walk.Rectangle{X: 0, Y: 0, Width: w, Height: h})
-			if nb := u.cw.BoundsPixels(); nb.Width >= wb.Width && nb.Height >= wb.Height {
-				wb = nb
-			} else {
-				wb = walk.Rectangle{X: 0, Y: 0, Width: w, Height: h}
+		if w, h := u.clientSizeNow(); w > 10 && h > 10 {
+			if sw, sh := u.syncSurfaceHost(w, h, true); sw > 10 && sh > 10 {
+				wb = walk.Rectangle{X: 0, Y: 0, Width: sw, Height: sh}
 			}
 		}
 		if wb.Width > 10 && wb.Height > 10 {
