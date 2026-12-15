@@ -34,11 +34,10 @@ func (u *natUI) strokeRound(c *walk.Canvas, col walk.Color, r walk.Rectangle, ra
 	if diagFile != "" {
 		defer u.span("描边", time.Now())
 	}
-	p := u.pen(col)
+	p := u.linePen(col)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawRoundedRectanglePixels(p, r, walk.Size{Width: u.s(rad), Height: u.s(rad)})
 }
 
@@ -86,29 +85,67 @@ type brushEntry struct {
 	gen uint32
 }
 
-// sweepBrushes drops cached brushes that no frame has asked for since the frame
-// before last, and advances the generation. Called once per frame.
+type penEntry struct {
+	p   *walk.CosmeticPen
+	gen uint32
+}
+
+type penWKey struct {
+	col walk.Color
+	w   int
+}
+
+type penWEntry struct {
+	p   *walk.GeometricPen
+	gen uint32
+}
+
+// sweepBrushes drops cached brushes and pens that no frame has asked for since
+// the frame before last, and advances the generation. Called once per frame.
 func (u *natUI) sweepBrushes() {
 	u.brushGen++
-	if len(u.brushCache) < 256 {
-		return
+	if len(u.brushCache) >= 256 {
+		for col, e := range u.brushCache {
+			if u.brushGen-e.gen > 2 {
+				e.b.Dispose()
+				delete(u.brushCache, col)
+			}
+		}
 	}
-	for col, e := range u.brushCache {
-		if u.brushGen-e.gen > 2 {
-			e.b.Dispose()
-			delete(u.brushCache, col)
+	if len(u.penCache) >= 128 {
+		for col, e := range u.penCache {
+			if u.brushGen-e.gen > 2 {
+				e.p.Dispose()
+				delete(u.penCache, col)
+			}
+		}
+	}
+	if len(u.penWCache) >= 128 {
+		for k, e := range u.penWCache {
+			if u.brushGen-e.gen > 2 {
+				e.p.Dispose()
+				delete(u.penWCache, k)
+			}
 		}
 	}
 }
 
-// disposeBrushes releases the paint-path brush cache. Every cached handle names
-// a colour from the palette that just went away, so this runs on a theme change
-// and when the window is torn down — not between frames.
+// disposeBrushes releases the paint-path brush and pen caches. Every cached
+// handle names a colour from the palette that just went away, so this runs on a
+// theme change and when the window is torn down — not between frames.
 func (u *natUI) disposeBrushes() {
 	for _, e := range u.brushCache {
 		e.b.Dispose()
 	}
 	u.brushCache = nil
+	for _, e := range u.penCache {
+		e.p.Dispose()
+	}
+	u.penCache = nil
+	for _, e := range u.penWCache {
+		e.p.Dispose()
+	}
+	u.penWCache = nil
 }
 
 // brush hands back a solid brush or nil. A nil result must never reach a paint
@@ -142,6 +179,46 @@ func (u *natUI) pen(col walk.Color) *walk.CosmeticPen {
 // this call — disposing it would leave a dead handle in brushCache for every
 // later frame that asks for this colour. The cache is what stops the old leak
 // of one GDI handle per thick stroke.
+func (u *natUI) linePen(col walk.Color) *walk.CosmeticPen {
+	if e, ok := u.penCache[col]; ok {
+		e.gen = u.brushGen
+		u.penCache[col] = e
+		return e.p
+	}
+	p, err := walk.NewCosmeticPen(walk.PenSolid, col)
+	if err != nil {
+		return nil
+	}
+	if u.penCache == nil {
+		u.penCache = make(map[walk.Color]penEntry, 64)
+	}
+	u.penCache[col] = penEntry{p: p, gen: u.brushGen}
+	return p
+}
+
+func (u *natUI) linePenW(col walk.Color, w float64) *walk.GeometricPen {
+	iw := int(w + 0.5)
+	k := penWKey{col: col, w: iw}
+	if e, ok := u.penWCache[k]; ok {
+		e.gen = u.brushGen
+		u.penWCache[k] = e
+		return e.p
+	}
+	b := u.fillBrush(col)
+	if b == nil {
+		return nil
+	}
+	p, err := walk.NewGeometricPen(walk.PenSolid, iw, b)
+	if err != nil {
+		return nil
+	}
+	if u.penWCache == nil {
+		u.penWCache = make(map[penWKey]penWEntry, 64)
+	}
+	u.penWCache[k] = penWEntry{p: p, gen: u.brushGen}
+	return p
+}
+
 func (u *natUI) penW(col walk.Color, w float64) *walk.GeometricPen {
 	b := u.fillBrush(col)
 	if b == nil {
@@ -176,11 +253,10 @@ func (u *natUI) shadowRound(c *walk.Canvas, r walk.Rectangle, rad float64, tint 
 // circleStrokeW is a thick circle outline (the connect button's concentric
 // rings, the rate badges).
 func (u *natUI) circleStrokeW(c *walk.Canvas, col walk.Color, cx, cy, r, width float64) {
-	p := u.penW(col, width)
+	p := u.linePenW(col, width)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	if err := c.DrawEllipsePixels(p, u.r(cx-r, cy-r, 2*r, 2*r)); err != nil {
 		// fall through: a failed decorative stroke must not break the frame
 		_ = err
@@ -192,11 +268,10 @@ func (u *natUI) polylineW(c *walk.Canvas, col walk.Color, pts []walk.Point, widt
 	if len(pts) < 2 {
 		return
 	}
-	p := u.penW(col, width)
+	p := u.linePenW(col, width)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawPolylinePixels(p, pts)
 }
 
@@ -305,11 +380,10 @@ func glowFall(strength, x, y, cx, cy, ew, eh float64) float64 {
 }
 
 func (u *natUI) circleStroke(c *walk.Canvas, col walk.Color, cx, cy, r float64) {
-	p := u.pen(col)
+	p := u.linePen(col)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawEllipsePixels(p, u.r(cx-r, cy-r, 2*r, 2*r))
 }
 
@@ -322,11 +396,10 @@ func (u *natUI) ring(c *walk.Canvas, col, inner walk.Color, cx, cy, r, width flo
 }
 
 func (u *natUI) line(c *walk.Canvas, col walk.Color, x1, y1, x2, y2 float64) {
-	p := u.pen(col)
+	p := u.linePen(col)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawLinePixels(p, u.p(x1, y1), u.p(x2, y2))
 }
 
@@ -683,21 +756,19 @@ func (u *natUI) icon(c *walk.Canvas, kind string, x, y, size float64, col walk.C
 // thickLine is the straight line with a weighted stroke: the small icons read
 // at 14px only when they are not a single hairline.
 func (u *natUI) thickLine(c *walk.Canvas, col walk.Color, x1, y1, x2, y2, w float64) {
-	p := u.penW(col, w)
+	p := u.linePenW(col, w)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawLinePixels(p, u.p(x1, y1), u.p(x2, y2))
 }
 
 // thickRound is strokeRound with a weighted pen.
 func (u *natUI) thickRound(c *walk.Canvas, col walk.Color, r walk.Rectangle, rad, w float64) {
-	p := u.penW(col, w)
+	p := u.linePenW(col, w)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawRoundedRectanglePixels(p, r, walk.Size{Width: u.s(rad), Height: u.s(rad)})
 }
 

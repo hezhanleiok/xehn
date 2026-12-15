@@ -1074,7 +1074,7 @@ func (u *natUI) rebuildMap(pxW, pxH int, v mapView, sig string) *walk.Bitmap {
 	if pxW < 8 || pxH < 8 {
 		return nil
 	}
-	bmp, err := walk.NewBitmap(walk.Size{Width: pxW, Height: pxH})
+	bmp, err := walk.NewBitmapForDPI(walk.Size{Width: pxW, Height: pxH}, 96)
 	if err != nil {
 		return nil
 	}
@@ -1096,18 +1096,42 @@ func (u *natUI) rebuildMap(pxW, pxH int, v mapView, sig string) *walk.Bitmap {
 		rad = math.Max(0.8, 1.25*u.k)
 	}
 	fw, fh := float64(pxW), float64(pxH)
-	brush := u.fillBrush(th.land)
-	for gy := pitch / 2; gy < fh; gy += pitch {
-		lat := v.lat1 - gy/fh*(v.lat1-v.lat0)
-		for gx := pitch / 2; gx < fw; gx += pitch {
-			lon := v.lon0 + gx/fw*(v.lon1-v.lon0)
-			if !onLand(lon, lat) && !nearLand(lon, lat, 1.2) {
-				continue
+	// Select the solid brush and NULL_PEN once into cv.HDC() instead of doing
+	// 3,000+ SelectObject round-trips through cv.FillEllipsePixels.
+	hdc := cv.HDC()
+	hBrush := win.CreateBrushIndirect(&win.LOGBRUSH{LbStyle: win.BS_SOLID, LbColor: win.COLORREF(th.land)})
+	if hBrush != 0 {
+		oldBrush := win.SelectObject(hdc, win.HGDIOBJ(hBrush))
+		oldPen := win.SelectObject(hdc, win.GetStockObject(win.NULL_PEN))
+		dotSpan := int32(2*rad+1) + 1 // match FillEllipsePixels' sizeCorrection=1
+		for gy := pitch / 2; gy < fh; gy += pitch {
+			lat := v.lat1 - gy/fh*(v.lat1-v.lat0)
+			y0 := int32(gy - rad)
+			for gx := pitch / 2; gx < fw; gx += pitch {
+				lon := v.lon0 + gx/fw*(v.lon1-v.lon0)
+				if !onLand(lon, lat) && !nearLand(lon, lat, 1.2) {
+					continue
+				}
+				x0 := int32(gx - rad)
+				win.Ellipse(hdc, x0, y0, x0+dotSpan, y0+dotSpan)
 			}
-			cv.FillEllipsePixels(brush, walk.Rectangle{
-				X: int(gx - rad), Y: int(gy - rad),
-				Width: int(2*rad + 1), Height: int(2*rad + 1),
-			})
+		}
+		win.SelectObject(hdc, oldPen)
+		win.SelectObject(hdc, oldBrush)
+		win.DeleteObject(win.HGDIOBJ(hBrush))
+	} else if brush := u.fillBrush(th.land); brush != nil {
+		for gy := pitch / 2; gy < fh; gy += pitch {
+			lat := v.lat1 - gy/fh*(v.lat1-v.lat0)
+			for gx := pitch / 2; gx < fw; gx += pitch {
+				lon := v.lon0 + gx/fw*(v.lon1-v.lon0)
+				if !onLand(lon, lat) && !nearLand(lon, lat, 1.2) {
+					continue
+				}
+				cv.FillEllipsePixels(brush, walk.Rectangle{
+					X: int(gx - rad), Y: int(gy - rad),
+					Width: int(2*rad + 1), Height: int(2*rad + 1),
+				})
+			}
 		}
 	}
 	u.mapBmp, u.mapCV, u.mapW, u.mapH, u.mapSig = bmp, cv, pxW, pxH, sig

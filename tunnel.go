@@ -142,6 +142,16 @@ func probeTargets(run protoRun, perPort bool, ips []netip.Addr, ports []int) []p
 		return targets
 	}
 	targets := make([]probeTarget, 0, len(ips)*len(ports))
+	if run.isMASQUE() {
+		// Port-major for MASQUE so standard port 443 across all pool IPs runs
+		// before alternate/throttled UDP ports when earlyStop stops the scan.
+		for _, port := range ports {
+			for _, ip := range ips {
+				targets = append(targets, probeTarget{ip: ip, port: port})
+			}
+		}
+		return targets
+	}
 	for _, ip := range ips {
 		for _, port := range ports {
 			targets = append(targets, probeTarget{ip: ip, port: port})

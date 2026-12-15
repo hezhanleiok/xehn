@@ -164,7 +164,16 @@ type natModel struct {
 	localCC   string
 	localCity string
 
-	logs []natLog // newest last; capped by addLog
+	logs           []natLog // newest last; capped by addLog
+	logRev         uint64   // bumped on appendLog/trimLogs/clear so log page caches stay O(1)
+	logFilterRev   uint64
+	logFilterKey   string
+	logFilterQuery string
+	logFiltered    []natLog
+	logCountRev    uint64
+	logInfoCnt     int
+	logWarnCnt     int
+	logErrCnt      int
 
 	coreInstalled bool
 	coreSize      int64
@@ -487,6 +496,8 @@ type natUI struct {
 	// instead of growing without bound.
 	brushCache map[walk.Color]brushEntry
 	brushGen   uint32
+	penCache   map[walk.Color]penEntry
+	penWCache  map[penWKey]penWEntry
 	// wallBmp is the painted background, kept as a device bitmap: it depends on
 	// the window size and the theme and on nothing else, so repainting it every
 	// frame was pure waste.
@@ -1495,6 +1506,10 @@ func (u *natUI) guardLogLoop() {
 			continue
 		}
 		offset += int64(end + 1)
+		var guardBatch []struct {
+			msg string
+			bad bool
+		}
 		for _, line := range strings.Split(string(data[:end+1]), "\n") {
 			line = strings.TrimRight(line, "\r")
 			i := strings.Index(line, "[guard]")
@@ -1507,7 +1522,20 @@ func (u *natUI) guardLogLoop() {
 			}
 			bad := strings.Contains(txt, "失败") || strings.Contains(txt, "断开") ||
 				strings.Contains(txt, "无法") || strings.Contains(txt, "结束会话")
-			u.sync(func() { u.addLog("守护："+txt, bad) })
+			guardBatch = append(guardBatch, struct {
+				msg string
+				bad bool
+			}{msg: "守护：" + txt, bad: bad})
+		}
+		if len(guardBatch) > 0 {
+			u.sync(func() {
+				for _, g := range guardBatch {
+					u.addLog(g.msg, g.bad)
+				}
+				if u.m.page == pageLogs {
+					u.invalidate()
+				}
+			})
 		}
 	}
 }
@@ -1854,9 +1882,82 @@ func (u *natUI) statusLoop() {
 	}
 }
 
+type spinAction uint8
+
+const (
+	spinNone spinAction = iota
+	spinKeyBox
+	spinFull
+)
+
+// nextSpinAction decides what (if anything) the 16ms UI heartbeat should
+// invalidate on this tick while advancing m.spin for active animations.
+// Page transitions run first at ~60fps for every page/state so returning to Home
+// during connect slides the full view smoothly instead of stalling behind
+// key-box-only repaints and jumping upward when the transition ends.
+func (u *natUI) nextSpinAction(now time.Time, hidden bool) spinAction {
+	if !hidden && !u.pageAnimAt.IsZero() && now.Sub(u.pageAnimAt) < 200*time.Millisecond {
+		u.m.spin++
+		return spinFull
+	}
+	if u.m.connecting || u.m.working {
+		u.m.spin++
+		if hidden {
+			return spinNone
+		}
+		if u.m.page == "home" {
+			// Only the key itself animates; the cards, the rail and the
+			// wallpaper are unchanged from the frame already on screen.
+			// Invalidating the whole window 60 times a second made every
+			// click wait behind a full repaint, which is the "cursor turns
+			// into a spinning ring" report. Ask for the key's box instead,
+			// and fall back to a full frame whenever that box is unknown.
+			// 30fps, not 60: the key breathes on a 2-4s cycle and the pulse
+			// rings expand over 2.4s, so half the frames are indistinguishable
+			// while the CPU cost of the animation halves.
+			if u.m.spin%2 != 0 {
+				return spinNone
+			}
+			return spinKeyBox
+		}
+		if u.m.page == pageNodes && u.subDelayBusy.Load() && u.m.spin%3 == 0 {
+			return spinFull
+		}
+		return spinNone
+	}
+	// The subscription latency test turns a per-node spinner; ~20fps
+	// (every 3rd tick) is smooth enough and only runs while testing.
+	if u.m.page == pageNodes && u.subDelayBusy.Load() {
+		u.m.spin++
+		if u.m.spin%3 == 0 && !hidden {
+			return spinFull
+		}
+		return spinNone
+	}
+	if u.m.page == "home" {
+		// The breathing glow needs ~7.5fps. The map's focus transition is
+		// time-based, so it needs a frame every tick while it is in
+		// flight — and nothing at all once it settles. Asking for the map
+		// even when idle is what would turn an idle client into a CPU
+		// heater.
+		u.m.spin++
+		if hidden {
+			return spinNone
+		}
+		if u.mapMoving() {
+			return spinFull
+		}
+		if u.m.spin%8 == 0 {
+			return spinFull
+		}
+		return spinNone
+	}
+	return spinNone
+}
+
 func (u *natUI) spinLoop() {
-	// 16ms (~60fps) drives the connect button while a connect/disconnect is in
-	// flight, and the page-switch slide. On the home page the hexagon's slow
+	// 16ms (~60fps) drives the page-switch slide and connect key while a
+	// connect/disconnect is in flight. On the home page the hexagon's slow
 	// breathing glow (2.2-4.5s cycles) only needs ~7.5fps (every 8th tick), so
 	// idle repaints cost half what they did at 15fps on old machines; other
 	// pages cost nothing when nothing animates.
@@ -1869,62 +1970,13 @@ func (u *natUI) spinLoop() {
 		case <-t.C:
 		}
 		u.sync(func() {
-			// A minimised or hidden window cannot show a frame, so nothing below
-			// is worth painting. The spin counter still advances so the glow and
-			// spinners resume mid-cycle when the window comes back.
-			hidden := u.windowHidden()
-			if u.m.connecting || u.m.working {
-				u.m.spin++
-				if hidden {
-					return
-				}
-				// Only the key itself animates; the cards, the rail and the
-				// wallpaper are unchanged from the frame already on screen.
-				// Invalidating the whole window 60 times a second made every
-				// click wait behind a full repaint, which is the "cursor turns
-				// into a spinning ring" report. Ask for the key's box instead,
-				// and fall back to a full frame whenever that box is unknown.
-				// 30fps, not 60: the key breathes on a 2-4s cycle and the pulse
-				// rings expand over 2.4s, so half the frames are indistinguishable
-				// while the CPU cost of the animation halves.
-				if u.m.spin%2 != 0 {
-					return
-				}
+			switch u.nextSpinAction(time.Now(), u.windowHidden()) {
+			case spinFull:
+				u.invalidate()
+			case spinKeyBox:
 				if u.invalidateKeyBox() {
 					return
 				}
-				u.invalidate()
-				return
-			}
-			// The subscription latency test turns a per-node spinner; ~20fps
-			// (every 3rd tick) is smooth enough and only runs while testing.
-			if u.m.page == pageNodes && u.subDelayBusy.Load() {
-				u.m.spin++
-				if u.m.spin%3 == 0 && !hidden {
-					u.invalidate()
-				}
-				return
-			}
-			if u.m.page == "home" {
-				// The breathing glow needs ~7.5fps. The map's focus transition is
-				// time-based, so it needs a frame every tick while it is in
-				// flight — and nothing at all once it settles. Asking for the map
-				// even when idle is what would turn an idle client into a CPU
-				// heater.
-				u.m.spin++
-				if hidden {
-					return
-				}
-				if u.mapMoving() {
-					u.invalidate()
-					return
-				}
-				if u.m.spin%8 == 0 {
-					u.invalidate()
-				}
-				return
-			}
-			if time.Since(u.pageAnimAt) < 260*time.Millisecond && !hidden {
 				u.invalidate()
 			}
 		})
@@ -1958,10 +2010,15 @@ func (u *natUI) reloadEndpoints(force bool) {
 			}
 			defer u.rescanBusy.Store(false)
 			opts := defaultConnectOptions(proto, false, true)
-			if proto == protoWWarp {
-				// Mirror runConnectCmd's chain normalisation: a wwarp scan is
+			if proto == protoWWarp || proto == protoMASQUEMASQUE {
+				// Mirror runConnectCmd's chain normalisation: a chained scan is
 				// the inner scan through an auto-picked outer endpoint, never
-				// a scan of "wwarp" as a wire protocol.
+				// a scan of "wwarp" / "masque-mm" as a wire protocol.
+				chainLabel := "WARP-in-WARP"
+				if proto == protoMASQUEMASQUE {
+					outer, inner = protoMASQUE, protoMASQUE
+					chainLabel = "MASQUE-in-MASQUE"
+				}
 				opts.outerProto = outer
 				opts.innerProto = inner
 				if err := ensureAccount(u.ctx, opts); err != nil {
@@ -1971,7 +2028,7 @@ func (u *natUI) reloadEndpoints(force bool) {
 					})
 					return
 				}
-				u.sync(func() { u.addLog("[WARP-in-WARP] 选择外层端点…", false) })
+				u.sync(func() { u.addLog("["+chainLabel+"] 选择外层端点…", false) })
 				endpoint, err := pickOuterEndpoint(u.ctx, opts)
 				if err != nil {
 					u.sync(func() {
@@ -1983,7 +2040,7 @@ func (u *natUI) reloadEndpoints(force bool) {
 				opts.through = endpoint
 				opts.proto = opts.outerProto
 				u.sync(func() {
-					u.addLog(fmt.Sprintf("[WARP-in-WARP] 外层端点 %s，扫描内层端点…", endpoint), false)
+					u.addLog(fmt.Sprintf("["+chainLabel+"] 外层端点 %s，扫描内层端点…", endpoint), false)
 				})
 			}
 			u.sync(func() { u.addLog("重新扫描 WARP 端点（可能需要 1-2 分钟）…", false) })
@@ -2644,6 +2701,7 @@ func (u *natUI) appendLog(text string, lv int, core, stage bool) {
 	if len(u.m.logs) > maxLogLines {
 		u.trimLogs()
 	}
+	u.m.logRev++
 }
 
 // trimLogs keeps the newest lines, giving core chatter at most half the budget
@@ -3082,6 +3140,7 @@ func (u *natUI) action(id string) {
 	case id == "logclear":
 		u.m.logs = nil
 		u.m.logScroll = 0
+		u.m.logRev++
 		u.invalidate()
 	case id == "proxyretry":
 		go u.retryProxySet()
@@ -3149,7 +3208,7 @@ func (u *natUI) connectAsync() {
 	// without touching the window's lifetime.
 	ctx, cancel := context.WithCancel(u.ctx)
 	u.connectCancel = cancel
-	u.persistSession()
+	u.persistSessionAsync()
 	o := defaultConnectOptions(m.proto, m.set.CaptureMode == captureTun, m.set.Rescan)
 	// Settings-page knobs ride on top of the session choices: ports, DNS,
 	// IPv6, MTU, system proxy and split tunnelling.
@@ -3224,7 +3283,9 @@ func (u *natUI) connectAsync() {
 				for _, l := range out {
 					u.addLogFull(l.msg, l.lv, true)
 				}
-				u.invalidate()
+				if u.m.page == pageLogs {
+					u.invalidate()
+				}
 			})
 		}
 		for {
@@ -3382,7 +3443,9 @@ func (u *natUI) connectAsync() {
 func (u *natUI) connectStageHook(s string) {
 	u.sync(func() {
 		u.addLogStage(s)
-		u.invalidate()
+		if u.m.page == pageLogs {
+			u.invalidate()
+		}
 	})
 }
 

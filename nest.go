@@ -61,14 +61,17 @@ func parseEndpointSpec(flagName, spec string) (string, error) {
 }
 
 func dialOuter(ctx context.Context, o options, timeout time.Duration) (*nest, error) {
-	if outerAcct == nil {
-		return nil, fmt.Errorf("%s holds no outer device: run \"xehn register\" again", o.accountPath)
-	}
-	endpoint, err := parseEndpointSpec("-through", o.through)
+	run, err := parseProto(o.proto)
 	if err != nil {
 		return nil, err
 	}
-	run, err := parseProto(o.proto)
+	if !run.isMASQUE() && outerAcct == nil {
+		return nil, fmt.Errorf("%s holds no outer device: run \"xehn register\" again", o.accountPath)
+	}
+	if run.isMASQUE() && masqueAcct == nil {
+		return nil, fmt.Errorf("%s holds no MASQUE device: run \"xehn register\" again", o.accountPath)
+	}
+	endpoint, err := parseEndpointSpec("-through", o.through)
 	if err != nil {
 		return nil, err
 	}
@@ -104,9 +107,17 @@ func dialOuter(ctx context.Context, o options, timeout time.Duration) (*nest, er
 	if tn == nil {
 		return nil, fmt.Errorf("outer dial %s (%s): %w", endpoint, run.name, lastErr)
 	}
-	local := outerAcct.IPv4
-	if o.ipv6 {
-		local = outerAcct.IPv6
+	var local string
+	if run.isMASQUE() {
+		local = masqueAcct.IPv4
+		if o.ipv6 {
+			local = masqueAcct.IPv6
+		}
+	} else {
+		local = outerAcct.IPv4
+		if o.ipv6 {
+			local = outerAcct.IPv6
+		}
 	}
 	addr, err := netip.ParseAddr(local)
 	if err != nil {
@@ -143,7 +154,7 @@ func withOuterKeys(fn func() error) error {
 
 func dialOuterWithItsKeys(ctx context.Context, run protoRun, endpoint string, timeout time.Duration) (tunnel, error) {
 	var tn tunnel
-	err := withOuterKeys(func() error {
+	dialFn := func() error {
 		// The outer dial is a host dial by definition: it must never route
 		// through a nest. A stale `outer` global (an earlier chained scan in
 		// this process left one behind) would otherwise make this dial bind
@@ -162,7 +173,13 @@ func dialOuterWithItsKeys(ctx context.Context, run protoRun, endpoint string, ti
 		}
 		tn = t
 		return nil
-	})
+	}
+	var err error
+	if run.isMASQUE() {
+		err = dialFn()
+	} else {
+		err = withOuterKeys(dialFn)
+	}
 	return tn, err
 }
 

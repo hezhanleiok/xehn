@@ -95,10 +95,10 @@ func (u *natUI) paintShell(c *walk.Canvas) {
 	// rail, wallpaper, popups and caption stay pinned — and spinLoop keeps the
 	// frames coming until the window closes.
 	u.ay = 0
-	if d := time.Since(u.pageAnimAt); d < 240*time.Millisecond {
-		t := float64(d) / float64(240*time.Millisecond)
+	if d := time.Since(u.pageAnimAt); d < 180*time.Millisecond {
+		t := float64(d) / float64(180*time.Millisecond)
 		e := 1 - (1-t)*(1-t)*(1-t)
-		u.ay = int((1 - e) * 14 * u.k)
+		u.ay = int((1 - e) * 10 * u.k)
 	}
 	// Home is the poster view: no head of its own, its hero card starts directly
 	// under the page padding.
@@ -164,7 +164,7 @@ func (u *natUI) blitWallpaper(c *walk.Canvas, pxW, pxH int) bool {
 
 func (u *natUI) rebuildWallpaper(pxW, pxH int, sig string) {
 	u.disposeWallpaper()
-	bmp, err := walk.NewBitmap(walk.Size{Width: pxW, Height: pxH})
+	bmp, err := walk.NewBitmapForDPI(walk.Size{Width: pxW, Height: pxH}, 96)
 	if err != nil {
 		return
 	}

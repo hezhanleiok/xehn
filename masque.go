@@ -27,6 +27,7 @@ import (
 	"github.com/amnezia-vpn/amneziawg-go/tun"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
+	"github.com/yosida95/uritemplate/v3"
 )
 
 // Values the official client uses, copied from Diniboy1123/usque (internal/, so
@@ -98,7 +99,7 @@ var (
 
 // The API hands this list out per account, but it is the same everywhere and
 // usque's own config.json has no port field at all, so it is a constant.
-var masqueEndpointPorts = []int{443, 500, 1701, 4500, 4443, 8443, 8095}
+var masqueEndpointPorts = []int{443, 4443, 8443, 4500, 500, 1701, 8095}
 
 // Every address times every port, the same count for either family - what one
 // find-sni round probes, and how wide its tunnel pool defaults to so the round
@@ -433,7 +434,11 @@ func newMasqueTunnel(h2 bool) (*masqueTunnel, error) {
 	if err != nil {
 		return nil, err
 	}
-	dev, stack, err := newIPStack(local, tunnelMTU)
+	mtu := tunnelMTU
+	if outer != nil {
+		mtu = tunnelMTU - nestedOverhead
+	}
+	dev, stack, err := newIPStack(local, mtu)
 	if err != nil {
 		return nil, err
 	}
@@ -569,11 +574,16 @@ func (t *masqueTunnel) handshake(ctx context.Context, endpoint string, timeout t
 	}
 	t.dropPeer()
 
-	// Fast-fail: a per-attempt ceiling in the 3-5s band. The old behaviour
-	// inherited whatever the caller passed, which for a chained scan is the
-	// whole scan budget — one dark endpoint could eat it.
-	if timeout > masqueFastFail {
-		timeout = masqueFastFail
+	// Fast-fail: a per-attempt ceiling in the 3-5s band (6s when nested inside
+	// an outer tunnel because QUIC+CONNECT-IP crosses two WAN hops). The old
+	// behaviour inherited whatever the caller passed, which for a chained scan
+	// is the whole scan budget — one dark endpoint could eat it.
+	fastFail := masqueFastFail
+	if outer != nil {
+		fastFail = 6 * time.Second
+	}
+	if timeout > fastFail {
+		timeout = fastFail
 	}
 	if timeout < time.Second {
 		timeout = time.Second
@@ -589,23 +599,29 @@ func (t *masqueTunnel) handshake(ctx context.Context, endpoint string, timeout t
 	// the usual defer cancel() - kills the tunnel the moment the dial returns.
 	dialCtx, cancelDial := context.WithCancel(ctx)
 	dialDeadline := time.AfterFunc(timeout, cancelDial)
-	// A blocked endpoint completes the QUIC handshake and then never answers the
-	// CONNECT-IP request, and neither dialCtx nor HandshakeIdleTimeout ends that
-	// wait - measured, the dial returned after quic-go's own MaxIdleTimeout every
-	// time. Both are set anyway, one per stall.
-	udpConn, tr, conn, _, err := api.ConnectTunnel(dialCtx, t.tlsCfg,
-		&quic.Config{
-			EnableDatagrams:      true,
-			KeepAlivePeriod:      masqueKeepalive,
-			HandshakeIdleTimeout: timeout,
-			// Adaptive: grows after a session dies mid-flight, back to base once
-			// a tunnel has proved it can carry traffic.
-			MaxIdleTimeout: masqueIdleTimeout(),
-		},
-		masqueConnectURI, remote, t.h2)
+	qcfg := masqueQUICConfig(timeout)
+	var (
+		udpConn io.Closer
+		qtr     *quic.Transport
+		qconn   *quic.Conn
+		tr      *http3.Transport
+		conn    *connectip.Conn
+	)
+	if outer != nil && !t.h2 {
+		// Dial the inner MASQUE endpoint through the outer netstack rather than
+		// escaping straight to the host's UDP socket.
+		ua, _ := remote.(*net.UDPAddr)
+		udpConn, qtr, qconn, tr, conn, err = connectNestedMasque(dialCtx, outer, t.tlsCfg, qcfg, ua)
+	} else {
+		var rawUDP *net.UDPConn
+		rawUDP, tr, conn, _, err = api.ConnectTunnel(dialCtx, t.tlsCfg, qcfg, masqueConnectURI, remote, t.h2)
+		if rawUDP != nil {
+			udpConn = rawUDP
+		}
+	}
 	if err != nil || !dialDeadline.Stop() {
 		cancelDial()
-		closeMasqueTransport(udpConn, tr, conn)
+		closeMasqueTransport(udpConn, qtr, qconn, tr, conn)
 		noteMasqueUnhealthy()
 		return false
 	}
@@ -619,7 +635,7 @@ func (t *masqueTunnel) handshake(ctx context.Context, endpoint string, timeout t
 	t.drop = func() {
 		cancelPump()
 		cancelDial()
-		closeMasqueTransport(udpConn, tr, conn)
+		closeMasqueTransport(udpConn, qtr, qconn, tr, conn)
 	}
 	t.mu.Unlock()
 	// A completed CONNECT-IP exchange is the healthy signal this layer has.
@@ -627,14 +643,74 @@ func (t *masqueTunnel) handshake(ctx context.Context, endpoint string, timeout t
 	return true
 }
 
-func closeMasqueTransport(udpConn *net.UDPConn, tr *http3.Transport, conn *connectip.Conn) {
+// masqueQUICConfig builds the QUIC transport configuration used for both direct
+// and nested MASQUE tunnels with sized flow-control windows so high-BDP paths
+// are not throttled by quic-go's 512KB defaults during probes or bursts.
+func masqueQUICConfig(timeout time.Duration) *quic.Config {
+	return &quic.Config{
+		EnableDatagrams:                true,
+		KeepAlivePeriod:                masqueKeepalive,
+		HandshakeIdleTimeout:           timeout,
+		InitialStreamReceiveWindow:     2 << 20,
+		MaxStreamReceiveWindow:         16 << 20,
+		InitialConnectionReceiveWindow: 4 << 20,
+		MaxConnectionReceiveWindow:     32 << 20,
+		// Adaptive: grows after a session dies mid-flight, back to base once
+		// a tunnel has proved it can carry traffic.
+		MaxIdleTimeout: masqueIdleTimeout(),
+	}
+}
+
+func connectNestedMasque(ctx context.Context, n *nest, tlsCfg *tls.Config, qcfg *quic.Config, remote *net.UDPAddr) (io.Closer, *quic.Transport, *quic.Conn, *http3.Transport, *connectip.Conn, error) {
+	if remote == nil {
+		return nil, nil, nil, nil, nil, fmt.Errorf("missing UDP endpoint")
+	}
+	pc, err := n.net.ListenUDPAddrPort(netip.AddrPortFrom(n.local, 0))
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	qtr := &quic.Transport{Conn: pc, ConnectionIDLength: 20}
+	qconn, err := qtr.Dial(ctx, remote, tlsCfg, qcfg)
+	if err != nil {
+		_ = qtr.Close()
+		_ = pc.Close()
+		return nil, nil, nil, nil, nil, err
+	}
+	tr := &http3.Transport{
+		EnableDatagrams: true,
+		AdditionalSettings: map[uint64]uint64{
+			0x276: 1,
+		},
+		DisableCompression: true,
+	}
+	hconn := tr.NewClientConn(qconn)
+	tmpl := uritemplate.MustNew(masqueConnectURI)
+	headers := http.Header{"User-Agent": []string{""}}
+	ipConn, _, err := connectip.Dial(ctx, hconn, tmpl, "cf-connect-ip", headers, true)
+	if err != nil {
+		_ = tr.Close()
+		_ = qconn.CloseWithError(0, "connect-ip dial failed")
+		_ = qtr.Close()
+		_ = pc.Close()
+		return nil, nil, nil, nil, nil, err
+	}
+	return pc, qtr, qconn, tr, ipConn, nil
+}
+
+func closeMasqueTransport(udpConn io.Closer, qtr *quic.Transport, qconn *quic.Conn, tr *http3.Transport, conn *connectip.Conn) {
 	if conn != nil {
 		conn.Close()
 	}
 	if tr != nil {
 		tr.Close()
 	}
+	if qconn != nil {
+		_ = qconn.CloseWithError(0, "closed")
+	}
+	if qtr != nil {
+		_ = qtr.Close()
+	}
 	if udpConn != nil {
-		udpConn.Close()
+		_ = udpConn.Close()
 	}
 }

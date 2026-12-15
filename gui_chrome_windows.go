@@ -390,11 +390,10 @@ func (u *natUI) capPoint(x, y float64) walk.Point {
 }
 
 func (u *natUI) capLine(c *walk.Canvas, col walk.Color, x1, y1, x2, y2, w float64) {
-	p := u.penW(col, w)
+	p := u.linePenW(col, w)
 	if p == nil {
 		return
 	}
-	defer p.Dispose()
 	_ = c.DrawLinePixels(p, u.capPoint(x1, y1), u.capPoint(x2, y2))
 }
 

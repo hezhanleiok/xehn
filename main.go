@@ -580,6 +580,8 @@ func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, 
 	// `scan` (and the GUI's endpoint list) still measures everything.
 	var goodCount int32
 	earlyStop := opts.earlyStop
+	scanCtx, scanCancel := context.WithCancel(ctx)
+	defer scanCancel()
 	work := func(tn tunnel, i int) {
 		defer emit(probedMsg{})
 		if earlyStop > 0 && atomic.LoadInt32(&goodCount) >= int32(earlyStop) {
@@ -587,7 +589,7 @@ func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, 
 		}
 		ip := targets[i].ip
 		r := endpointResult{ip: ip}
-		if t, endpoint, ok, rtt, loss, torn := tunnelProbe(ctx, tn, targets[i], timeout, pings, opts.wantMeta); ok {
+		if t, endpoint, ok, rtt, loss, torn := tunnelProbe(scanCtx, tn, targets[i], timeout, pings, opts.wantMeta); ok {
 			r.exit, r.endpoint, r.ok, r.durable = t, endpoint, true, true
 			if pings > 0 {
 				r.tunPing, r.loss, r.measured, r.durable = rtt, loss, true, !torn
@@ -607,10 +609,14 @@ func runScan(ctx context.Context, opts options, run protoRun, ips []netip.Addr, 
 			}
 			emit(found)
 		}
-		if r.durable {
-			atomic.AddInt32(&goodCount, 1)
-		}
 		results[i] = r
+		if r.durable {
+			if earlyStop > 0 && atomic.AddInt32(&goodCount, 1) >= int32(earlyStop) {
+				scanCancel()
+			} else if earlyStop <= 0 {
+				atomic.AddInt32(&goodCount, 1)
+			}
+		}
 	}
 	if err := runTunnelPool(opts.tunnelParallel, run, len(targets), work); err != nil {
 		emit(stepMsg{fail: true, summary: err.Error()})

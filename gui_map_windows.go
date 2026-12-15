@@ -93,13 +93,49 @@ var landPolys = [][]lonLatPoint{
 	},
 }
 
+type lonLatBox struct {
+	minLon, maxLon float64
+	minLat, maxLat float64
+}
+
+var landPolyBounds = func() []lonLatBox {
+	out := make([]lonLatBox, len(landPolys))
+	for i, poly := range landPolys {
+		if len(poly) == 0 {
+			continue
+		}
+		b := lonLatBox{
+			minLon: poly[0].lon, maxLon: poly[0].lon,
+			minLat: poly[0].lat, maxLat: poly[0].lat,
+		}
+		for _, pt := range poly[1:] {
+			if pt.lon < b.minLon {
+				b.minLon = pt.lon
+			} else if pt.lon > b.maxLon {
+				b.maxLon = pt.lon
+			}
+			if pt.lat < b.minLat {
+				b.minLat = pt.lat
+			} else if pt.lat > b.maxLat {
+				b.maxLat = pt.lat
+			}
+		}
+		out[i] = b
+	}
+	return out
+}()
+
 // onLand reports whether a lon/lat point falls inside any land polygon.
 //
 // A plain even-odd crossing test: the polygons never overlap, so there is no
 // winding to resolve, and the whole thing only runs when the map bitmap is
 // rebuilt (on resize or a theme change), not per frame.
 func onLand(lon, lat float64) bool {
-	for _, poly := range landPolys {
+	for idx, poly := range landPolys {
+		b := landPolyBounds[idx]
+		if lon < b.minLon || lon > b.maxLon || lat < b.minLat || lat > b.maxLat {
+			continue
+		}
 		inside := false
 		for i, j := 0, len(poly)-1; i < len(poly); j, i = i, i+1 {
 			yi, yj := poly[i].lat, poly[j].lat
@@ -161,7 +197,11 @@ var countryPoints = map[string]lonLatPoint{
 // edge. The mask is deliberately coarse, so a coastal marker can land a degree
 // or two offshore; this keeps that from being treated as a misplaced dot.
 func nearLand(lon, lat, tol float64) bool {
-	for _, poly := range landPolys {
+	for idx, poly := range landPolys {
+		b := landPolyBounds[idx]
+		if lon < b.minLon-tol || lon > b.maxLon+tol || lat < b.minLat-tol || lat > b.maxLat+tol {
+			continue
+		}
 		for i, j := 0, len(poly)-1; i < len(poly); j, i = i, i+1 {
 			if segDist(lon, lat, poly[j].lon, poly[j].lat, poly[i].lon, poly[i].lat) <= tol {
 				return true

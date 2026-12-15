@@ -623,6 +623,24 @@ func autoStartEnabled() bool {
 // it, so a protocol or switch the user picked survives the process. Called when
 // a connect starts and when the window closes.
 func (u *natUI) persistSession() {
+	snap := u.sessionSnapshot()
+	if err := saveSettings(snap); err != nil {
+		u.addLog(tr("设置保存失败: ")+err.Error(), true)
+	}
+}
+
+// persistSessionAsync copies session choices on the UI thread and writes
+// settings.json off-thread so clicking connect never waits on disk I/O.
+func (u *natUI) persistSessionAsync() {
+	snap := u.sessionSnapshot()
+	go func() {
+		if err := saveSettings(snap); err != nil {
+			u.sync(func() { u.addLog(tr("设置保存失败: ")+err.Error(), true) })
+		}
+	}()
+}
+
+func (u *natUI) sessionSnapshot() clientSettings {
 	m := u.m
 	m.set.Proto = m.proto
 	m.set.Pin = m.pin
@@ -630,9 +648,12 @@ func (u *natUI) persistSession() {
 	m.set.OpenVPN = m.openvpn
 	m.set.OuterProto = m.outerProto
 	m.set.InnerProto = m.innerProto
-	if err := saveSettings(m.set); err != nil {
-		u.addLog(tr("设置保存失败: ")+err.Error(), true)
-	}
+	snap := m.set
+	snap.Subscriptions = append([]string(nil), m.set.Subscriptions...)
+	snap.CustomProxies = append([]ProxySpec(nil), m.set.CustomProxies...)
+	snap.SubSources = append([]SubSource(nil), m.set.SubSources...)
+	snap.Starred = append([]string(nil), m.set.Starred...)
+	return snap
 }
 
 // mutateSettings applies fn to the persisted preferences, saves them and marks

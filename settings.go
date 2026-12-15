@@ -5,9 +5,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/xhwarp/warp-client/internal/core"
 )
+
+var saveSettingsMu sync.Mutex
 
 // Pages of the shell. The window opens on the page the user left, so these
 // values are persisted and must stay stable across releases.
@@ -322,6 +325,8 @@ func loadSettings() clientSettings {
 }
 
 func saveSettings(s clientSettings) error {
+	saveSettingsMu.Lock()
+	defer saveSettingsMu.Unlock()
 	p, err := settingsPath()
 	if err != nil {
 		return err

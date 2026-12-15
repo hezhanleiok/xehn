@@ -477,6 +477,19 @@ const (
 // underlaySocksPort is the localhost SOCKS port reserved for Psiphon's upstream.
 func underlaySocksPort(mixedPort int) int { return mixedPort + psiphonUnderlayPortGap }
 
+// mihomoInnerName returns the proxy name emitted for the inner outbound (and
+// referenced by proxy-groups in renderClientConfig) so chained renders never drift.
+func mihomoInnerName(run protoRun, o *nest) string {
+	name := mihomoName(run)
+	if o == nil {
+		return name
+	}
+	if o.run.isMASQUE() {
+		return name + "-in-MASQUE"
+	}
+	return name + mihomoChainSuffix
+}
+
 func mihomoProxies(o options, endpoint string, run protoRun) ([][]kv, error) {
 	if o.psiphonMode {
 		// Two-axis V1 exit: Psiphon rides ON the base protocol. The base
@@ -534,13 +547,7 @@ func mihomoProxies(o options, endpoint string, run protoRun) ([][]kv, error) {
 	// inner here would only make Cloudflare drop the inner tunnel's packets: it
 	// routes the 172.16.0.2 every WARP device is assigned, nothing else. The
 	// in-process scan nests two 172.16.0.2 netstacks the same way and works.
-	innerSuffix := mihomoChainSuffix
-	if outer.run.isMASQUE() {
-		// "MASQUE H3 WARP-in-MASQUE" tells the reader which hop type is nested;
-		// "-in-WARP" would describe a wwarp pair even when both hops are masque.
-		innerSuffix = "-in-MASQUE"
-	}
-	inner, err := mihomoProxy(o, mihomoName(run)+innerSuffix, endpoint, run, nestedMTU(o.mtu), confDNSList(o))
+	inner, err := mihomoProxy(o, mihomoInnerName(run, outer), endpoint, run, nestedMTU(o.mtu), confDNSList(o))
 	if err != nil {
 		return nil, err
 	}

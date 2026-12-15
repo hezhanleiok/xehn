@@ -105,10 +105,7 @@ func TestMihomoAcceptsRenderedConfig(t *testing.T) {
 			}
 
 			// The proxy the group references must exist under the controller.
-			wantName := mihomoName(run)
-			if outer != nil {
-				wantName += mihomoChainSuffix
-			}
+			wantName := mihomoInnerName(run, outer)
 			proxies, err := controllerProxies(api)
 			if err != nil {
 				t.Fatalf("controller /proxies: %v", err)
@@ -193,10 +190,7 @@ func TestMihomoAcceptsRenderedConfig(t *testing.T) {
 		}
 
 		// The proxy the group references must exist under the controller.
-		wantName := mihomoName(run)
-		if outer != nil {
-			wantName += mihomoChainSuffix
-		}
+		wantName := mihomoInnerName(run, outer)
 		proxies, err := controllerProxies(api)
 		if err != nil {
 			t.Fatalf("controller /proxies: %v", err)
@@ -206,6 +200,75 @@ func TestMihomoAcceptsRenderedConfig(t *testing.T) {
 		}
 
 		// The mixed-port must be listening.
+		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", mixed), 3*time.Second)
+		if err != nil {
+			t.Fatalf("mixed-port not listening: %v", err)
+		}
+		conn.Close()
+	})
+
+	// MASQUE in MASQUE: two masque outbounds chained via dialer-proxy. The inner
+	// outbound carries "-in-MASQUE" in both proxies and proxy-groups.
+	t.Run("masque-mm", func(t *testing.T) {
+		savedOuter := outer
+		defer func() { outer = savedOuter }()
+
+		outerRun := mustParseProto(protoMASQUE)
+		outer = &nest{
+			run:      outerRun,
+			endpoint: "162.159.198.1:443",
+			label:    "162.159.198.1:443 (masque)",
+		}
+
+		mixed, api := freePort(t), freePort(t)
+		opts := defaultConnectOptions(protoMASQUEMASQUE, false, false)
+		opts.outerProto = protoMASQUE
+		opts.innerProto = protoMASQUE
+		opts.through = "162.159.198.1:443"
+		opts.proto = protoMASQUE
+		opts.mixedPort = mixed
+		opts.apiPort = api
+
+		run := mustParseProto(opts.innerProto)
+		ce := cachedEndpoint{Endpoint: "162.159.198.2:443", Country: "US", Colo: "LAX", Working: true}
+		cfg, err := renderClientConfig(opts, ce, run)
+		if err != nil {
+			t.Fatalf("render: %v", err)
+		}
+
+		dir := t.TempDir()
+		c, err := core.New(core.Config{
+			BinaryPath: bin,
+			WorkDir:    dir,
+			MixedPort:  mixed,
+			APIPort:    api,
+		})
+		if err != nil {
+			t.Fatalf("new core: %v", err)
+		}
+		if err := c.WriteConfig(cfg); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
+		if err := c.Start(); err != nil {
+			t.Fatalf("start core: %v", err)
+		}
+		defer c.Stop()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		if err := c.WaitReady(ctx); err != nil {
+			t.Fatalf("mihomo did not come up: %v\n--- rendered config ---\n%s", err, string(cfg))
+		}
+
+		wantName := mihomoInnerName(run, outer)
+		proxies, err := controllerProxies(api)
+		if err != nil {
+			t.Fatalf("controller /proxies: %v", err)
+		}
+		if _, ok := proxies[wantName]; !ok {
+			t.Fatalf("proxy %q missing from controller (have: %v)", wantName, proxyNames(proxies))
+		}
+
 		conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", mixed), 3*time.Second)
 		if err != nil {
 			t.Fatalf("mixed-port not listening: %v", err)

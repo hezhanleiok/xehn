@@ -473,6 +473,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 			if !opts.scanNow {
 				stageMsg(fmt.Sprintf("[%s] 缓存中无可用端点，重新扫描…", label))
 				opts.scanNow = true
+				opts.proto = userProto
 				return runConnectCmd(ctx, opts)
 			}
 			return fmt.Errorf("no working endpoint found")
@@ -620,6 +621,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 	if opts.pick == "" && !opts.scanNow {
 		stageMsg(fmt.Sprintf("[%s] 缓存端点全部失活，重新扫描端点，约 1-2 分钟…", label))
 		opts.scanNow = true
+		opts.proto = userProto
 		// A chain pins its outer endpoint once, so when every inner candidate
 		// died the outer itself is the suspect. Drop an auto-picked outer so
 		// the retry rescans and re-picks it; a -through the user asked for

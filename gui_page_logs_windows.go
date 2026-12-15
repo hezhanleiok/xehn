@@ -54,6 +54,10 @@ func (u *natUI) logLines() []natLog {
 	if filter == "" && q == "" {
 		return all
 	}
+	if u.m.logRev != 0 && u.m.logFilterRev == u.m.logRev && u.m.logFiltered != nil &&
+		u.m.logFilterKey == filter && u.m.logFilterQuery == q {
+		return u.m.logFiltered
+	}
 	out := make([]natLog, 0, len(all))
 	for _, l := range all {
 		switch filter {
@@ -75,7 +79,27 @@ func (u *natUI) logLines() []natLog {
 		}
 		out = append(out, l)
 	}
+	if u.m.logRev != 0 {
+		u.m.logFilterRev = u.m.logRev
+		u.m.logFilterKey = filter
+		u.m.logFilterQuery = q
+		u.m.logFiltered = out
+	}
 	return out
+}
+
+func clipLogDisplay(s string, maxRunes int) string {
+	if len(s) <= maxRunes {
+		return s
+	}
+	n := 0
+	for i := range s {
+		if n == maxRunes {
+			return s[:i] + "…"
+		}
+		n++
+	}
+	return s
 }
 
 // paintLogs is the log page. Its geometry comes from one helper so the
@@ -222,7 +246,7 @@ func (u *natUI) paintRunLog(c *walk.Canvas, x, y, w, h float64) {
 		pill := u.r(x+14+timeW, ly+(logRowH-18)/2, pw, 18)
 		u.fillRound(c, pillBg, pill, 4)
 		u.textC(c, tag, u.f.f8, pillCol, pill)
-		u.txt(c, msgX, ly, x+w-14-msgX, logRowH, l.text, u.f.fmonoM, msgCol)
+		u.txt(c, msgX, ly, x+w-14-msgX, logRowH, clipLogDisplay(l.text, 300), u.f.fmonoM, msgCol)
 		ly += logRowH
 	}
 	u.paintLogScrollbar(c, x, top, w, bodyH)
@@ -235,14 +259,22 @@ func (u *natUI) paintLogFoot(c *walk.Canvas, x, y, w, h float64) {
 	fy := y + h - logFootH
 	u.hline(c, x, fy, w, th.line)
 	var info, warn, errs int
-	for _, l := range u.m.logs {
-		switch l.lv {
-		case 2:
-			errs++
-		case 1:
-			warn++
-		default:
-			info++
+	if u.m.logRev != 0 && u.m.logCountRev == u.m.logRev {
+		info, warn, errs = u.m.logInfoCnt, u.m.logWarnCnt, u.m.logErrCnt
+	} else {
+		for _, l := range u.m.logs {
+			switch l.lv {
+			case 2:
+				errs++
+			case 1:
+				warn++
+			default:
+				info++
+			}
+		}
+		if u.m.logRev != 0 {
+			u.m.logCountRev = u.m.logRev
+			u.m.logInfoCnt, u.m.logWarnCnt, u.m.logErrCnt = info, warn, errs
 		}
 	}
 	u.txt(c, x+14, fy, 260, logFootH,
