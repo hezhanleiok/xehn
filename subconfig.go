@@ -156,15 +156,12 @@ func probeSubscriptionExitConfig(o options, profile ovpnProfile, mixedPort, apiP
 	if len(o.customProxies) == 0 {
 		return nil, fmt.Errorf("订阅模式没有节点可作前置")
 	}
-	base := o.activeProxy
-	found := false
-	for _, p := range o.customProxies {
-		if p.Name == base {
-			found = true
-			break
-		}
-	}
-	if !found {
+	var base string
+	if p, ok := activeSubscriptionProxy(o); ok {
+		base = p.Name
+	} else if o.activeProxy != "" {
+		return nil, fmt.Errorf("订阅前置节点 %q 不在订阅列表中", o.activeProxy)
+	} else {
 		base = o.customProxies[0].Name
 	}
 	var b strings.Builder

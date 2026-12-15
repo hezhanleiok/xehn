@@ -723,9 +723,40 @@ func mihomoProxy(o options, name, endpoint string, run protoRun, mtu int, dns []
 	}
 	p = append(p, kv{"udp", true})
 	if len(dns) > 0 {
-		p = append(p, kv{"remote-dns-resolve", true}, kv{"dns", dns})
+		proxyDNS := dns
+		if run.isMASQUE() {
+			proxyDNS = masqueProxyDNS(dns)
+		}
+		p = append(p, kv{"remote-dns-resolve", true}, kv{"dns", proxyDNS})
 	}
 	return p, nil
+}
+
+// masqueProxyDNS maps plain UDP IPs to DoH endpoints inside MASQUE so outbound
+// remote-dns-resolve rides reliable HTTP/3 streams instead of losing cold UDP/53 datagrams.
+func masqueProxyDNS(dns []string) []string {
+	out := make([]string, 0, len(dns))
+	seen := map[string]bool{}
+	for _, d := range dns {
+		v := strings.TrimSpace(d)
+		if v == "" {
+			continue
+		}
+		if !strings.Contains(v, "://") {
+			if ip := net.ParseIP(v); ip != nil {
+				if ip.To4() == nil {
+					v = "https://[" + ip.String() + "]/dns-query"
+				} else {
+					v = "https://" + ip.String() + "/dns-query"
+				}
+			}
+		}
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 func mihomoPeer(run protoRun, family string, host string, port int, stack, cc string) ([]kv, error) {
@@ -769,7 +800,7 @@ func mihomoPeer(run protoRun, family string, host string, port int, stack, cc st
 			kv{"ip-version", ipVersionForFamily(family)},
 			kv{"congestion-controller", cc},
 			kv{"ip-stack", []kv{{"mode", stack}}},
-			kv{"handshake-timeout", 5},
+			kv{"handshake-timeout", 10},
 		), nil
 	}
 

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"time"
@@ -135,77 +134,7 @@ func TestCapVPNGatePoolStampsAndCaps(t *testing.T) {
 	}
 }
 
-// TestParseVPNGatePoolRejectsIncompleteRows: the file is served from a CDN, so
-// a truncated or malformed copy must degrade to "this route failed", never to a
-// pool of rows that cannot be dialled.
-func TestParseVPNGatePoolRejectsIncompleteRows(t *testing.T) {
-	raw := []byte(`{"at":"2026-12-10T00:00:00Z","nodes":[
-		{"ip":"10.0.3.1","port":443,"proto":"tcp","profile":"p","country_short":"JP"},
-		{"ip":"","port":443,"profile":"p"},
-		{"ip":"10.0.3.2","port":0,"profile":"p"},
-		{"ip":"10.0.3.3","port":443,"profile":"   "}
-	]}`)
-	nodes, at, err := parseVPNGatePool(raw)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if len(nodes) != 1 || nodes[0].IP != "10.0.3.1" {
-		t.Fatalf("kept %d rows, want only the complete one: %+v", len(nodes), nodes)
-	}
-	if at.IsZero() {
-		t.Fatal("snapshot time was dropped")
-	}
-
-	if _, _, err := parseVPNGatePool([]byte(`{"nodes":[]}`)); err == nil {
-		t.Fatal("an empty pool must be an error, not an empty list")
-	}
-	if _, _, err := parseVPNGatePool([]byte(`not json`)); err == nil {
-		t.Fatal("malformed JSON must be an error")
-	}
-}
-
-// TestVPNGateCloudPoolIsServable is the end-to-end check that the published
-// pool is actually reachable from this network and parses with the real
-// consumer. It is skipped under -short because it needs the network, the same
-// way the geo-data primary-source test is.
-//
-// This is the test that proves the point of the whole cloud route: jsDelivr
-// serves the pool branch with no github.com in the path, so a mainland
-// connection can read it without any tunnel.
-func TestVPNGateCloudPoolIsServable(t *testing.T) {
-	if testing.Short() {
-		t.Skip("network test")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	started := time.Now()
-	nodes, err := fetchVPNGateCloudPool(ctx)
-	if err != nil {
-		t.Fatalf("cloud pool unreachable: %v", err)
-	}
-	took := time.Since(started)
-
-	countries := map[string]bool{}
-	for _, n := range nodes {
-		if n.IP == "" || n.Port <= 0 || n.Profile == "" {
-			t.Fatalf("published row is unusable: %+v", n)
-		}
-		countries[n.CountryShort] = true
-	}
-	// A pool below this is evidence the aggregator or the API broke, not that
-	// VPN Gate shrank.
-	if len(nodes) < 20 {
-		t.Fatalf("pool has only %d relays", len(nodes))
-	}
-	t.Logf("cloud pool: %d relays, %d countries, %v", len(nodes), len(countries), took.Round(time.Millisecond))
-}
-
-// TestUnionVPNGateNodesKeepsDisjointVantagePoints reproduces the measurement
-// that justified the second-pass fetch: on 2026-12-10 a mainland fetch returned
-// 99 relays and a US runner fetch returned 96, with only 10 in common. VPN Gate
-// hands out a different subset per source address, so the union of two vantage
-// points is nearly double either one — and no single fetch can ever see it.
+// TestUnionVPNGateNodesKeepsDisjointVantagePoints verifies the merge helper.
 func TestUnionVPNGateNodesKeepsDisjointVantagePoints(t *testing.T) {
 	var mine, theirs []vpnGateNode
 	for i := 0; i < 99; i++ {
@@ -226,32 +155,5 @@ func TestUnionVPNGateNodesKeepsDisjointVantagePoints(t *testing.T) {
 	// Under the cap, so the second pass must not silently drop what it added.
 	if capped := capVPNGatePool(got); len(capped) != 185 {
 		t.Fatalf("cap dropped relays: %d of 185 kept (cap %d)", len(capped), vpnGateMaxNodes)
-	}
-}
-
-// TestParseVPNGatePoolAcceptsThePublishedShape guards the schema contract with
-// tools/vpnpool: the aggregator writes these exact field names, and a rename on
-// either side must fail here rather than silently producing an empty pool.
-func TestParseVPNGatePoolAcceptsThePublishedShape(t *testing.T) {
-	raw := []byte(`{"at":"2026-12-10T04:40:00Z","nodes":[{
-		"host_name":"vpn123.opengw.net","ip":"203.0.113.9","port":995,"proto":"tcp",
-		"country_long":"Japan","country_short":"JP","score":100,"speed":1000000,
-		"ping_ms":30,"sessions":5,"operator":"op","class":"residential",
-		"profile":"client\ndev tun\nproto tcp\nremote 203.0.113.9 995\n","seen_at":"2026-12-10T04:40:00Z"
-	}]}`)
-	nodes, _, err := parseVPNGatePool(raw)
-	if err != nil {
-		t.Fatalf("parse: %v", err)
-	}
-	if len(nodes) != 1 {
-		t.Fatalf("nodes = %d, want 1", len(nodes))
-	}
-	n := nodes[0]
-	if n.HostName != "vpn123.opengw.net" || n.Port != 995 || n.CountryShort != "JP" ||
-		n.Score != 100 || n.PingMS != 30 || n.Class != "residential" {
-		t.Fatalf("field mapping drifted from the published schema: %+v", n)
-	}
-	if n.Profile == "" {
-		t.Fatal("profile was lost")
 	}
 }

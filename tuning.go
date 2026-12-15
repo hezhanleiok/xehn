@@ -17,19 +17,12 @@ const (
 	rankPing  = "ping"
 	rankSpeed = "speed"
 
-	// Shipped MASQUE and WireGuard transport defaults. Optionizing them (S1-5)
-	// must not change what an untouched MASQUE install renders, while WireGuard
-	// defaults to mips + bbr when supported by the running core so packet loss
-	// does not collapse cwnd under CUBIC.
-	defaultIPStack = "gvisor"
+	defaultIPStack = "auto"
 	defaultWGStack = "mips"
 	defaultCC      = "bbr"
 
-	// endpointRankProbeCount caps how many top ping-ranked candidates the speed
-	// ranking measures, so opting in costs seconds rather than a full speedtest.
-	// MASQUE H3 spans 7 ports per IP, so give it a wider probe budget.
 	endpointRankProbeCount = 4
-	masqueRankProbeCount   = 8
+	masqueRankProbeCount   = 5
 
 	// speedTierRatio is how far apart two measured throughputs must be to count
 	// as different tiers. Within a tier, loss and latency decide — a 5% speed
@@ -46,7 +39,7 @@ func normalizeRank(v string) string {
 
 func normalizeStack(v string) string {
 	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "gvisor", "system", "mixed":
+	case "auto", "gvisor", "mips", "system", "mixed":
 		return strings.ToLower(strings.TrimSpace(v))
 	}
 	return defaultIPStack

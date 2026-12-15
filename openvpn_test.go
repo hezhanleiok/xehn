@@ -184,8 +184,8 @@ func TestVPNGateCountrySelfReportedOrder(t *testing.T) {
 		{CountryShort: "JP", CountryLong: "Japan", PingMS: 40},
 	}
 	cs := vpnGateCountries(nodes)
-	if len(cs) != 2 || cs[0].CC != "JP" || cs[0].MinLatency != 40 || cs[0].Responded != 0 {
-		t.Fatalf("self-reported latency must order countries: %+v", cs)
+	if len(cs) != 2 || cs[0].CC != "JP" || cs[0].MinLatency != 0 || cs[0].Responded != 0 {
+		t.Fatalf("self-reported ping must order unprobed countries without forging MinLatency: %+v", cs)
 	}
 }
 
@@ -519,7 +519,7 @@ func TestOpenVPNRender(t *testing.T) {
 		t.Fatalf("render: %v", err)
 	}
 	yaml := string(out)
-	for _, want := range []string{"type: openvpn", "dialer-proxy:", "OPENVPN", "handshake-timeout: 20"} {
+	for _, want := range []string{"type: openvpn", "dialer-proxy:", "OPENVPN", "handshake-timeout: 30"} {
 		if !strings.Contains(yaml, want) {
 			t.Fatalf("render missing %q:\n%s", want, yaml)
 		}

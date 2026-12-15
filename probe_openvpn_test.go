@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/xhwarp/warp-client/internal/core"
 )
 
 // TestProbeBudgetCoversTheWholeList pins the defect behind "90+ nodes, only
@@ -153,5 +157,39 @@ func TestRunOpenVPNProbeEmptyListIsHarmless(t *testing.T) {
 	}, nil)
 	if len(out) != 0 {
 		t.Fatalf("expected no outcomes, got %d", len(out))
+	}
+}
+
+func TestBuildOpenVPNBatchYAMLUsesSharedAnchors(t *testing.T) {
+	ca, cert, key, err := probePEMCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	realProf := "client\ndev tun\nproto tcp\nremote 203.0.113.7 443\ncipher AES-128-CBC\nauth SHA1\n" +
+		"<ca>\n" + ca + "</ca>\n<cert>\n" + cert + "</cert>\n<key>\n" + key + "</key>\n"
+	front := "  - name: \"WARP-FRONT\"\n    type: socks5\n    server: 127.0.0.1\n    port: 1080\n"
+	nodes := []ProbeNode{
+		{ID: "jp-1", Region: "JP", Server: "203.0.113.7", Port: 443, Proto: "tcp", Profile: realProf},
+		{ID: "kr-2", Region: "KR", Server: "203.0.113.8", Port: 443, Proto: "tcp", Profile: strings.Replace(realProf, "203.0.113.7", "203.0.113.8", 1)},
+		{ID: "us-udp", Region: "US", Server: "203.0.113.9", Port: 1194, Proto: "udp", Profile: strings.Replace(realProf, "proto tcp", "proto udp", 1)},
+	}
+	raw, nameMap, err := buildOpenVPNBatchYAML(front, "WARP-FRONT", nodes, 47890, 49090)
+	if err != nil {
+		t.Fatalf("buildOpenVPNBatchYAML: %v", err)
+	}
+	if len(nameMap) != 2 {
+		t.Fatalf("expected 2 TCP proxies mapped, got %d (%v)", len(nameMap), nameMap)
+	}
+	yaml := string(raw)
+	if !strings.Contains(yaml, "ca: &ovpn_ca_0") || !strings.Contains(yaml, "ca: *ovpn_ca_0") {
+		t.Fatalf("expected YAML anchor deduplication for shared CA:\n%s", yaml)
+	}
+	if !strings.Contains(yaml, "OPENVPN-PROBE") || !strings.Contains(yaml, `dialer-proxy: "WARP-FRONT"`) {
+		t.Fatalf("missing OPENVPN-PROBE group or front dialer-proxy:\n%s", yaml)
+	}
+	if bin := os.Getenv("WARP_TEST_MIHOMO"); bin != "" {
+		if err := core.TestConfig(bin, t.TempDir(), raw); err != nil {
+			t.Fatalf("mihomo rejected batch YAML: %v\n%s", err, yaml)
+		}
 	}
 }

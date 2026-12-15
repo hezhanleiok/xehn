@@ -625,6 +625,9 @@ func rankEndpointsBySpeed(ctx context.Context, opts options, run protoRun, resul
 	var idx []int
 	for i := range results {
 		if results[i].Working && results[i].Endpoint != "" && results[i].Speed <= 0 {
+			if run.isMASQUE() && len(idx) >= 2 && results[idx[1]].EpPingMS > 0 && results[idx[1]].EpPingMS < 350 && results[i].EpPingMS > 450 {
+				continue
+			}
 			idx = append(idx, i)
 			if len(idx) >= probeCap {
 				break
@@ -645,8 +648,12 @@ func rankEndpointsBySpeed(ctx context.Context, opts options, run protoRun, resul
 		timeout = 2 * time.Second
 	}
 	workers := len(idx)
-	if workers > 4 {
-		workers = 4
+	maxWorkers := 4
+	if run.isMASQUE() && !run.isH2() {
+		maxWorkers = masqueRankProbeCount
+	}
+	if workers > maxWorkers {
+		workers = maxWorkers
 	}
 	jobs := make(chan int)
 	var (
@@ -970,7 +977,7 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 		// A plaintext resolver cannot be reached through a TCP-only exit, and plain
 		// IPv6 UDP DNS inside v6-only WARP frequently fails/drops AAAA answers.
 		// Left alone, mihomo either falls back to DIRECT or fails domain resolution.
-		if dnsLeakProtected(opts) && !split && (!egressCarriesUDP(opts) || opts.ipFamily() == famV6) {
+		if dnsLeakProtected(opts) && !split && (!egressCarriesUDP(opts) || opts.ipFamily() == famV6 || (opts.dns == "" && (opts.proto == protoMASQUE || opts.proto == protoMASQUEH2))) {
 			if intl := foreignDoHList(opts, egress); len(intl) > 0 {
 				defaultList = intl
 			}
@@ -1056,11 +1063,10 @@ func writeDNSAndTun(b *strings.Builder, opts options, egress string) {
 		if tunMTU <= 0 {
 			tunMTU = tunnelMTU
 		}
-		// gvisor is the shipped default. A high-BDP link can be limited by the
-		// userspace TCP stack; WARP_TUN_STACK=mixed (system TCP + gvisor UDP)
-		// or =system lets a user A/B without rebuilding.
-		tunStack := "gvisor"
-		if v := strings.ToLower(strings.TrimSpace(os.Getenv("WARP_TUN_STACK"))); v == "system" || v == "mixed" {
+		// mixed uses Windows kernel TCP + gVisor UDP so local TUN throughput
+		// is not capped by userspace TCP buffering/windowing.
+		tunStack := "mixed"
+		if v := strings.ToLower(strings.TrimSpace(os.Getenv("WARP_TUN_STACK"))); v == "gvisor" || v == "system" || v == "mixed" {
 			tunStack = v
 		}
 		fmt.Fprintf(b, "tun:\n  enable: true\n  stack: %s\n  mtu: %d\n  auto-route: true\n  auto-detect-interface: true\n  inet4-address: [%s]\n  inet6-address: [%s]\n", tunStack, tunMTU, tunPrefixIPv4, tunPrefixIPv6)
@@ -1903,7 +1909,7 @@ func probeOneSource(client *http.Client, u string, timeout time.Duration) probeS
 		return probeSourceResult{code: resp.StatusCode}
 	}
 	m := parseMeta(raw)
-	if m.colo != "" {
+	if m.colo != "" || m.loc != "" {
 		out.Country, out.Colo, out.NodeCity = m.loc, m.colo, m.coloCity
 	}
 	if m.ip != "" {
@@ -1914,11 +1920,24 @@ func probeOneSource(client *http.Client, u string, timeout time.Duration) probeS
 			out.ExitIP = ip
 		}
 	}
+	if out.Country == "" {
+		if loc := traceField(raw, "loc"); len(loc) == 2 {
+			out.Country = strings.ToUpper(loc)
+		}
+	}
+	if out.Colo == "" {
+		if colo := traceField(raw, "colo"); colo != "" {
+			out.Colo = colo
+		}
+	}
 	if out.ExitIP == "" {
 		// ipify answers with the bare address as the whole body.
 		if ip := strings.TrimSpace(raw); net.ParseIP(ip) != nil {
 			out.ExitIP = ip
 		}
+	}
+	if out.ExitIP != "" && out.Country == "" {
+		out.Country = lookupCountryMMDB(out.ExitIP)
 	}
 	return probeSourceResult{state: out, code: resp.StatusCode, reachable: true}
 }
@@ -1971,35 +1990,50 @@ func fetchExitProbe(mixedPort int, sourceTimeout, budget time.Duration) (clientS
 		proven   bool
 		lastErr  error
 		lastCode int
+		geoGrace <-chan time.Time
 	)
-	// Collect every answer. Return early only on a 2xx that also identified the
-	// exit, because that is the one result the UI can show in full.
-	for range dataPlaneSources {
-		r := <-results
-		if r.reachable {
-			if !proven {
-				proven = true
-				out = r.state
+	pending := len(dataPlaneSources)
+collect:
+	for pending > 0 {
+		select {
+		case r := <-results:
+			pending--
+			if r.reachable {
+				if !proven {
+					proven = true
+					out = r.state
+				}
+				if r.state.ExitIP != "" {
+					if r.state.Country != "" {
+						out = r.state
+						return out, nil
+					}
+					if out.ExitIP == "" {
+						out = r.state
+					}
+					if pending > 0 && geoGrace == nil {
+						geoGrace = time.After(350 * time.Millisecond)
+					}
+				}
+				continue
 			}
-			if r.state.ExitIP != "" {
-				// Prefer an answer that carries the exit address; it also
-				// carries colo/country when it came from Cloudflare's meta.
-				out = r.state
-				return out, nil
+			if r.err != nil {
+				if lastErr == nil {
+					lastErr = r.err
+				}
+				continue
 			}
-			continue
-		}
-		if r.err != nil {
-			if lastErr == nil {
-				lastErr = r.err
+			if lastCode == 0 {
+				lastCode = r.code
 			}
-			continue
-		}
-		if lastCode == 0 {
-			lastCode = r.code
+		case <-geoGrace:
+			break collect
 		}
 	}
 	if proven {
+		if out.ExitIP != "" && out.Country == "" {
+			out.Country = lookupCountryMMDB(out.ExitIP)
+		}
 		// The tunnel forwards bytes but no source identified the exit. That is
 		// still a live tunnel: reporting it dead is what tears sessions down.
 		return out, nil

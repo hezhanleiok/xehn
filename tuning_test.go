@@ -117,10 +117,10 @@ func TestMihomoPeerTransportOptions(t *testing.T) {
 		return renderProxiesYAML([][]kv{p})
 	}
 
-	// Defaults are unchanged: bbr / gvisor.
+	// Defaults use auto stack + bbr congestion.
 	def := render("", "")
-	if !strings.Contains(def, "congestion-controller: bbr") || !strings.Contains(def, "mode: gvisor") {
-		t.Fatalf("default transport must stay bbr/gvisor\n%s", def)
+	if !strings.Contains(def, "congestion-controller: bbr") || !strings.Contains(def, "mode: auto") {
+		t.Fatalf("default transport must stay bbr/auto\n%s", def)
 	}
 
 	// An override flows through to the rendered fields.

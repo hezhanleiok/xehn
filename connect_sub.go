@@ -373,11 +373,25 @@ func subscriptionRelayCandidates(opts options) ([]vpnGateNode, error) {
 	return relays, nil
 }
 
-// subscriptionFronts orders the nodes worth carrying a list fetch: the active
-// one first, then the fastest measured ones. A single dead front must not cost
-// the whole refresh — one 12-second timeout would otherwise read as "订阅模式
-// 拉不到节点" even though 50 other nodes were fine.
+// subscriptionFronts orders the nodes allowed to carry an OpenVPN list fetch
+// or probe: when the user pinned a specific node (!SubAutoSelect), strictly
+// lock to that node alone; in Auto mode (SubAutoSelect), sort by fastest
+// measured delay first.
 func subscriptionFronts(s clientSettings) []string {
+	hasProxy := func(name string) bool {
+		if name == "" {
+			return false
+		}
+		for _, p := range s.CustomProxies {
+			if p.Name == name {
+				return true
+			}
+		}
+		return false
+	}
+	if !s.SubAutoSelect && hasProxy(s.ActiveProxy) {
+		return []string{s.ActiveProxy}
+	}
 	out := []string{}
 	seen := map[string]bool{}
 	add := func(name string) {
@@ -387,7 +401,6 @@ func subscriptionFronts(s clientSettings) []string {
 		seen[name] = true
 		out = append(out, name)
 	}
-	add(s.ActiveProxy)
 	type cand struct {
 		name string
 		ms   int
@@ -409,12 +422,52 @@ func subscriptionFronts(s clientSettings) []string {
 		best[i], best[min] = best[min], best[i]
 		add(best[i].name)
 	}
+	if !s.SubAutoSelect {
+		add(s.ActiveProxy)
+	} else if len(out) == 0 && hasProxy(s.ActiveProxy) {
+		add(s.ActiveProxy)
+	}
 	if len(out) == 0 {
 		for _, p := range s.CustomProxies {
 			add(p.Name)
 		}
 	}
 	return out
+}
+
+// pickFastestWorking picks the fastest working WARP endpoint by measured speed
+// (then lowest RTT), ignoring ranking overrides so OpenVPN always rides the
+// highest-throughput WARP front available.
+func pickFastestWorking(results []cachedEndpoint) (cachedEndpoint, bool) {
+	var best cachedEndpoint
+	found := false
+	for _, ce := range results {
+		if !ce.Working || ce.Endpoint == "" {
+			continue
+		}
+		if !found {
+			best = ce
+			found = true
+			continue
+		}
+		if ce.Speed != best.Speed {
+			if ce.Speed > best.Speed {
+				best = ce
+			}
+			continue
+		}
+		ceRTT, bestRTT := ce.TunPingMS, best.TunPingMS
+		if ceRTT <= 0 {
+			ceRTT = ce.EpPingMS
+		}
+		if bestRTT <= 0 {
+			bestRTT = best.EpPingMS
+		}
+		if ceRTT > 0 && (bestRTT <= 0 || ceRTT < bestRTT) {
+			best = ce
+		}
+	}
+	return best, found
 }
 
 // applySubscriptionURL imports a Clash subscription into this run so the CLI can

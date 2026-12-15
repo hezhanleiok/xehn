@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -35,20 +36,13 @@ import (
 //     日志只走 cfg.Log。
 // ---------------------------------------------------------------------------
 
-// ProbeNode 是一个待探测的 OpenVPN 出口节点。ID 为 vpnGateNode.id()（例如
-// "ca-179.194.130.222-995"），Region 仅用于日志展示；调用方应传入「当前地区
-// Top N、已按优先级排好序」的候选，本文件只做截断 TopN，不做地区筛选。
 type ProbeNode struct {
-	ID     string
-	Region string
-	// Server / Port are the relay's own TCP endpoint. They are only used for a
-	// cheap reachability pre-check: a relay whose port does not answer a SYN in
-	// three seconds cannot complete an OpenVPN handshake either, and finding
-	// that out by spending the full 30s node budget (plus a core start) is what
-	// made an 8-node sweep look like "everything failed".
-	Server string
-	Port   int
-	Proto  string
+	ID      string
+	Region  string
+	Server  string
+	Port    int
+	Proto   string
+	Profile string
 }
 
 // ProbeOutcome 是单个节点的真实探测结果。
@@ -84,6 +78,10 @@ type ProbeConfig struct {
 	WorkDir        string
 	CoreBin        string
 	Render         func(nodeID string) ([]byte, error)
+	// BuildBatchYAML renders a single mihomo config containing the front proxy
+	// and all TCP OpenVPN relays using shared YAML anchors + OPENVPN-PROBE
+	// selector group so one core probes all relays concurrently via group delay.
+	BuildBatchYAML func(batch []ProbeNode, mixedPort, apiPort int) ([]byte, string, map[string]int, error)
 	Log            func(string)
 	// Progress is called with (done, total, currentNodeID) before the first
 	// node and after each completed node. Purely for UI; may be nil.
@@ -230,15 +228,28 @@ func normalizeProbeConfig(cfg ProbeConfig) (ProbeConfig, func()) {
 		}
 	}
 	if cfg.CoreBin == "" {
-		if exe, err := os.Executable(); err == nil {
-			cfg.CoreBin = filepath.Join(filepath.Dir(exe), "core", "mihomo.exe")
+		if bin := os.Getenv("XEHN_PROBE_CORE"); bin != "" {
+			cfg.CoreBin = bin
+		} else if exe, err := os.Executable(); err == nil {
+			p := filepath.Join(filepath.Dir(exe), "core", "mihomo.exe")
+			if fi, serr := os.Stat(p); serr == nil && fi.Size() > 0 {
+				cfg.CoreBin = p
+			}
+		}
+		if cfg.CoreBin == "" {
+			if cDir, err := coreDir(); err == nil {
+				if bin, berr := core.EnsureBinary(cDir, ""); berr == nil {
+					cfg.CoreBin = bin
+				}
+			}
 		}
 	}
 	return cfg, cleanup
 }
 
-// RunOpenVPNProbe 对 nodes 的前 TopN 个节点做真实 OpenVPN 握手 + 真实下载测速。
-// 全程受 ctx 取消控制，返回与输入顺序一一对应的 []ProbeOutcome。
+// RunOpenVPNProbe probes OpenVPN exit relays; when BuildBatchYAML is supplied
+// it uses a single isolated mihomo core with YAML-anchored certificates and
+// /group/OPENVPN-PROBE/delay to test the whole batch concurrently in ~10s.
 func RunOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) []ProbeOutcome {
 	cfg, cleanup := normalizeProbeConfig(cfg)
 	defer cleanup()
@@ -260,14 +271,17 @@ func RunOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode) []
 		}
 		return outcomes
 	}
-	if cfg.Render == nil {
-		return failAll(errors.New("Render 回调未设置"))
-	}
 	if cfg.CoreBin == "" {
 		return failAll(errors.New("未定位到 mihomo.exe（CoreBin 为空）"))
 	}
 	if err := os.MkdirAll(cfg.WorkDir, 0o755); err != nil {
 		return failAll(fmt.Errorf("创建隔离 WorkDir 失败: %w", err))
+	}
+	if cfg.BuildBatchYAML != nil {
+		return runBatchOpenVPNProbe(ctx, cfg, nodes, outcomes)
+	}
+	if cfg.Render == nil {
+		return failAll(errors.New("Render 回调未设置"))
 	}
 
 	// 全局下载预算，原子扣减，供所有并发 worker 共享。
@@ -804,4 +818,246 @@ func probeDownloadFrom(client *http.Client, src, maxBytes int, maxDuration time.
 		return bps, got, nil
 	}
 	return bps, got, fmt.Errorf("仅收到 %d 字节（低于 %d 的采样下限）", got, minBytes)
+}
+
+const (
+	openVPNProbeGroupName   = "OPENVPN-PROBE"
+	openVPNBatchTimeoutMS   = 10000
+	openVPNBatchHandshakeTO = 15
+)
+
+// buildOpenVPNBatchYAML renders a single mihomo config containing frontProxiesYAML
+// plus every TCP relay in nodes using YAML anchors so shared CA/cert/key PEMs
+// are written once and one mihomo core probes the entire batch via group delay.
+func buildOpenVPNBatchYAML(frontProxiesYAML, frontName string, nodes []ProbeNode, mixedPort, apiPort int) ([]byte, map[string]int, error) {
+	if strings.TrimSpace(frontProxiesYAML) == "" || strings.TrimSpace(frontName) == "" {
+		return nil, nil, errors.New("缺少 OpenVPN 测速前置节点配置")
+	}
+
+	type anchorKey struct {
+		ca, cert, key, tlsAuth, tlsCrypt, tlsCryptV2 string
+	}
+	var anchors []anchorKey
+	anchorIdx := map[anchorKey]int{}
+	nameToIdx := make(map[string]int, len(nodes))
+	proxyNames := make([]string, 0, len(nodes))
+
+	var pb strings.Builder
+	for i, n := range nodes {
+		if !openvpnTransportSupported(n.Proto) || strings.TrimSpace(n.Profile) == "" {
+			continue
+		}
+		p, perr := parseOVPNProfile(n.Profile)
+		if perr != nil {
+			continue
+		}
+		p = normalizeOVPNProfile(p)
+		if !openvpnTransportSupported(p.Proto) {
+			continue
+		}
+		ak := anchorKey{p.CA, p.Cert, p.Key, p.TLSAuth, p.TLSCrypt, p.TLSCryptV2}
+		idx, seenAnchor := anchorIdx[ak]
+		if !seenAnchor {
+			idx = len(anchors)
+			anchorIdx[ak] = idx
+			anchors = append(anchors, ak)
+		}
+		pname := fmt.Sprintf("OVPN-P-%03d", i)
+		if reg := strings.TrimSpace(n.Region); reg != "" {
+			pname += "-" + reg
+		}
+		nameToIdx[pname] = i
+		proxyNames = append(proxyNames, pname)
+
+		fmt.Fprintf(&pb, "  - name: %q\n    type: openvpn\n    server: %s\n    port: %d\n    proto: %s\n    dev: %s\n",
+			pname, p.Remote, p.Port, p.Proto, p.Dev)
+		if p.Cipher != "" {
+			fmt.Fprintf(&pb, "    cipher: %s\n", p.Cipher)
+		}
+		if len(p.DataCiphers) > 0 {
+			qdc, _ := json.Marshal(p.DataCiphers)
+			fmt.Fprintf(&pb, "    data-ciphers: %s\n", string(qdc))
+		}
+		if p.Auth != "" {
+			fmt.Fprintf(&pb, "    auth: %s\n", p.Auth)
+		}
+		if p.KeyDirection != "" {
+			fmt.Fprintf(&pb, "    key-direction: %s\n", p.KeyDirection)
+		}
+		if p.CompLZO != "" {
+			fmt.Fprintf(&pb, "    comp-lzo: %s\n", p.CompLZO)
+		}
+		emitAnchorField := func(field, val, tag string) {
+			if val == "" {
+				return
+			}
+			if !seenAnchor {
+				qb, _ := json.Marshal(val)
+				fmt.Fprintf(&pb, "    %s: &%s_%d %s\n", field, tag, idx, string(qb))
+			} else {
+				fmt.Fprintf(&pb, "    %s: *%s_%d\n", field, tag, idx)
+			}
+		}
+		emitAnchorField("ca", p.CA, "ovpn_ca")
+		emitAnchorField("cert", p.Cert, "ovpn_cert")
+		emitAnchorField("key", p.Key, "ovpn_key")
+		emitAnchorField("tls-auth", p.TLSAuth, "ovpn_ta")
+		emitAnchorField("tls-crypt", p.TLSCrypt, "ovpn_tc")
+		emitAnchorField("tls-crypt-v2", p.TLSCryptV2, "ovpn_tcv2")
+		fmt.Fprintf(&pb, "    udp: true\n    handshake-timeout: %d\n    dialer-proxy: %q\n", openVPNBatchHandshakeTO, frontName)
+	}
+	if len(proxyNames) == 0 {
+		return nil, nil, errors.New("没有支持 TCP 传输的可测 OpenVPN 节点")
+	}
+
+	var b strings.Builder
+	fmt.Fprintf(&b, "mixed-port: %d\nallow-lan: false\nbind-address: 127.0.0.1\n", mixedPort)
+	fmt.Fprintf(&b, "external-controller: 127.0.0.1:%d\nmode: rule\nlog-level: warning\nipv6: false\n", apiPort)
+	b.WriteString("tcp-concurrent: true\nunified-delay: true\n")
+	fmt.Fprintf(&b, "dns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  nameserver:\n    - https://1.1.1.1/dns-query#%s\n    - 1.1.1.1\n", frontName)
+	b.WriteString("proxies:\n")
+	b.WriteString(frontProxiesYAML)
+	if !strings.HasSuffix(frontProxiesYAML, "\n") {
+		b.WriteByte('\n')
+	}
+	b.WriteString(pb.String())
+	fmt.Fprintf(&b, "proxy-groups:\n  - name: %s\n    type: select\n    proxies:\n", openVPNProbeGroupName)
+	for _, pn := range proxyNames {
+		fmt.Fprintf(&b, "      - %q\n", pn)
+	}
+	fmt.Fprintf(&b, "rules:\n  - MATCH,%s\n", openVPNProbeGroupName)
+	return []byte(b.String()), nameToIdx, nil
+}
+
+func runBatchOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode, outcomes []ProbeOutcome) []ProbeOutcome {
+	failRest := func(err error) []ProbeOutcome {
+		cfg.Log("[probe] " + err.Error())
+		for i := range outcomes {
+			if outcomes[i].Stage == "" {
+				outcomes[i] = ProbeOutcome{NodeID: nodes[i].ID, Stage: "start", Err: err}
+			}
+		}
+		return outcomes
+	}
+
+	// Mark unsupported UDP relays up front before handing TCP nodes to mihomo.
+	for i, n := range nodes {
+		if !openvpnTransportSupported(n.Proto) {
+			outcomes[i] = ProbeOutcome{NodeID: n.ID, Stage: "handshake", Err: errors.New("不支持 UDP 传输")}
+		}
+	}
+
+	mixedPort, err := freeTCPPort()
+	if err != nil {
+		mixedPort = cfg.MixedPort
+	}
+	apiPort, err := freeTCPPort()
+	if err != nil {
+		apiPort = cfg.APIPort
+	}
+	if apiPort == mixedPort {
+		apiPort++
+	}
+
+	rawCfg, frontName, nameToIdx, err := cfg.BuildBatchYAML(nodes, mixedPort, apiPort)
+	if err != nil {
+		return failRest(err)
+	}
+	if len(nameToIdx) == 0 {
+		return failRest(errors.New("没有可测 OpenVPN 节点"))
+	}
+
+	slotDir, err := os.MkdirTemp(cfg.WorkDir, "batch-")
+	if err != nil {
+		return failRest(fmt.Errorf("创建测速临时目录失败: %w", err))
+	}
+	defer os.RemoveAll(slotDir)
+
+	c, err := core.New(core.Config{
+		BinaryPath: cfg.CoreBin,
+		WorkDir:    slotDir,
+		MixedPort:  mixedPort,
+		APIPort:    apiPort,
+	})
+	if err != nil {
+		return failRest(err)
+	}
+	if err := c.WriteConfig(rawCfg); err != nil {
+		return failRest(fmt.Errorf("写入测速配置失败: %w", err))
+	}
+	if err := c.Start(); err != nil {
+		return failRest(fmt.Errorf("测速内核启动失败: %w", err))
+	}
+	stopDone := make(chan struct{})
+	defer func() {
+		close(stopDone)
+		_ = c.Stop()
+	}()
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = c.Stop()
+		case <-stopDone:
+		}
+	}()
+
+	readyCtx, cancelReady := context.WithTimeout(ctx, 10*time.Second)
+	err = c.WaitReady(readyCtx)
+	cancelReady()
+	if err != nil {
+		return failRest(fmt.Errorf("测速内核未就绪: %w", err))
+	}
+
+	if cfg.Progress != nil {
+		cfg.Progress(0, len(nodes), "预热前置节点")
+	}
+	if frontName != "" {
+		if d, werr := core.ProxyDelay(apiPort, frontName, probeHandshakeURL); werr == nil && d > 0 {
+			cfg.Log(fmt.Sprintf("[probe] 前置节点 %s 已就绪（%d ms），并发测试 %d 个 OpenVPN 节点…", frontName, d, len(nameToIdx)))
+		} else {
+			cfg.Log(fmt.Sprintf("[probe] 前置节点 %s 预热告警: %v（继续并发测速 %d 个节点）", frontName, werr, len(nameToIdx)))
+		}
+	}
+	if cfg.Progress != nil {
+		cfg.Progress(0, len(nodes), "并发测速中")
+	}
+
+	delays, derr := core.ProxyGroupDelay(apiPort, openVPNProbeGroupName, probeHandshakeURL, openVPNBatchTimeoutMS)
+	if ctx.Err() != nil {
+		return failRest(ctx.Err())
+	}
+	if derr != nil && len(delays) == 0 {
+		return failRest(fmt.Errorf("批量延迟测试失败: %w", derr))
+	}
+
+	ok := 0
+	for pname, idx := range nameToIdx {
+		if idx < 0 || idx >= len(outcomes) {
+			continue
+		}
+		if ms, exists := delays[pname]; exists && ms > 0 {
+			outcomes[idx] = ProbeOutcome{
+				NodeID:      nodes[idx].ID,
+				Stage:       "done",
+				HandshakeMS: ms,
+			}
+			ok++
+		} else {
+			outcomes[idx] = ProbeOutcome{
+				NodeID: nodes[idx].ID,
+				Stage:  "handshake",
+				Err:    context.DeadlineExceeded,
+			}
+		}
+	}
+	for i := range outcomes {
+		if outcomes[i].Stage == "" {
+			outcomes[i] = ProbeOutcome{NodeID: nodes[i].ID, Stage: "handshake", Err: errors.New("节点配置无法解析")}
+		}
+	}
+	if cfg.Progress != nil {
+		cfg.Progress(len(nodes), len(nodes), "")
+	}
+	cfg.Log(fmt.Sprintf("[probe] 单核批量延迟测试完成：%d/%d 个节点有响应", ok, len(nameToIdx)))
+	return outcomes
 }

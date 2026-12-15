@@ -460,6 +460,15 @@ func runConnectInner(ctx context.Context, opts options) error {
 				cands = append(cands, ce)
 			}
 		}
+		if fastest, ok := pickFastestWorking(cands); ok && len(cands) > 1 && cands[0].Endpoint != fastest.Endpoint {
+			reordered := []cachedEndpoint{fastest}
+			for _, ce := range cands {
+				if ce.Endpoint != fastest.Endpoint {
+					reordered = append(reordered, ce)
+				}
+			}
+			cands = reordered
+		}
 		if len(cands) > connectMaxAttempts {
 			cands = cands[:connectMaxAttempts]
 		}
@@ -714,6 +723,15 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 				cands = append(cands, ce)
 			}
 		}
+		if fastest, ok := pickFastestWorking(cands); ok && len(cands) > 1 && cands[0].Endpoint != fastest.Endpoint {
+			reordered := []cachedEndpoint{fastest}
+			for _, ce := range cands {
+				if ce.Endpoint != fastest.Endpoint {
+					reordered = append(reordered, ce)
+				}
+			}
+			cands = reordered
+		}
 		if len(cands) > connectMaxAttempts {
 			cands = cands[:connectMaxAttempts]
 		}
@@ -899,6 +917,15 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 			if ce.Working && ce.Endpoint != "" {
 				cands = append(cands, ce)
 			}
+		}
+		if fastest, ok := pickFastestWorking(cands); ok && len(cands) > 1 && cands[0].Endpoint != fastest.Endpoint {
+			reordered := []cachedEndpoint{fastest}
+			for _, ce := range cands {
+				if ce.Endpoint != fastest.Endpoint {
+					reordered = append(reordered, ce)
+				}
+			}
+			cands = reordered
 		}
 		if len(cands) > connectMaxAttempts {
 			cands = cands[:connectMaxAttempts]
@@ -1961,6 +1988,13 @@ func startAndVerify(ctx context.Context, opts options, ce cachedEndpoint, run pr
 	state.ExitIPv6 = probe.ExitIPv6
 	if probe.Country != "" {
 		state.Country = probe.Country
+	} else if probe.ExitIP != "" && !opts.openvpnMode {
+		if cc := lookupCountryMMDB(probe.ExitIP); cc != "" {
+			state.Country = cc
+		}
+	}
+	if state.Country == "" && opts.psiphonMode && opts.psiphonRegion != "" {
+		state.Country = opts.psiphonRegion
 	}
 	if probe.Colo != "" {
 		state.Colo = probe.Colo

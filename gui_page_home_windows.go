@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -980,13 +982,17 @@ func (u *natUI) paintNodeMap(c *walk.Canvas, x, y, w, h float64, countries map[s
 	// copied with a pixel offset and only the newly exposed strip is left to
 	// the background fill. It is slightly wrong at the edges for the duration of
 	// the drag and is rebuilt crisply the moment the pointer comes up.
-	if u.m.mapDrag && u.mapCV != nil && u.mapSig != "" && !u.mapReceding(v) {
+	if (u.m.mapDrag || u.mapMoving()) && u.mapCV != nil && u.mapSig != "" && u.mapW == r.Width && u.mapH == r.Height && !u.mapReceding(v) {
 		dx := int(math.Round((u.mapShownLon0 - v.lon0) / (v.lon1 - v.lon0) * float64(r.Width)))
 		dy := int(math.Round((v.lat1 - u.mapShownLat1) / (v.lat1 - v.lat0) * float64(r.Height)))
 		u.fillRect(c, th.inset, r)
 		win.BitBlt(c.HDC(), int32(r.X+dx), int32(r.Y+dy), int32(r.Width), int32(r.Height),
 			u.mapCV.HDC(), 0, 0, win.SRCCOPY)
+		if u.mapMoving() {
+			u.mapNeedSettle = true
+		}
 	} else {
+		u.mapNeedSettle = false
 		if u.mapCV == nil || u.mapSig != sig {
 			if u.rebuildMap(r.Width, r.Height, v, sig) == nil {
 				u.fillRect(c, th.inset, r)
@@ -2132,7 +2138,11 @@ type probeCarrier struct {
 func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 	proto := u.m.proto
 	if protoChained(proto) {
-		proto = protoAWG
+		if u.m.outerProto != "" && !protoChained(u.m.outerProto) {
+			proto = u.m.outerProto
+		} else {
+			proto = protoAWG
+		}
 	}
 	switch proto {
 	case protoWG, protoAWG, protoMASQUE, protoMASQUEH2:
@@ -2145,26 +2155,29 @@ func (u *natUI) prepareProbeCarrier() (*probeCarrier, error) {
 		return nil, err
 	}
 	var results []cachedEndpoint
-	// The cache key is the *scan* family, not the tunnel's ip_family. Reading it
-	// with o.ipv6 while every writer uses scanFamilyV6() meant a user who had
-	// once selected "IPv6 only" never found the cached endpoints: the probe then
-	// fell back to direct dials, where VPN Gate relays are unreachable, and a
-	// 46-node run reported 1/46 or 0/46.
 	if cs, ok := cachedScanFor(proto, scanFamilyV6()); ok {
 		results = cs.Results
 	}
-	prefer := u.m.pin
-	if st, err := loadState(); err == nil && st.Endpoint != "" && prefer == "" && st.Proto == proto {
-		prefer = st.Endpoint
+	if len(results) == 0 {
+		u.sync(func() {
+			u.addLog(tr("缓存里没有可用 WARP 端点，正在自动扫描以选出最快前置…"), false)
+		})
+		fresh, _, serr := runCachedScan(u.ctx, o)
+		if serr == nil && len(fresh) > 0 {
+			results = fresh
+		}
 	}
-	if prefer != "" {
-		if ce, ok := pickForced(results, prefer); ok {
+	if u.m.pin != "" {
+		if ce, ok := pickForced(results, u.m.pin); ok {
 			return &probeCarrier{opts: o, ce: ce, run: mustParseProto(proto)}, nil
 		}
 	}
+	if fastest, ok := pickFastestWorking(results); ok {
+		return &probeCarrier{opts: o, ce: fastest, run: mustParseProto(proto)}, nil
+	}
 	best, ok := pickBest(results)
 	if !ok {
-		return nil, fmt.Errorf("缓存里没有可用的 WARP 端点")
+		return nil, fmt.Errorf("未找到可用的 WARP 端点")
 	}
 	return &probeCarrier{opts: o, ce: best, run: mustParseProto(proto)}, nil
 }
@@ -2255,19 +2268,17 @@ func (u *natUI) runVPNProbe() {
 	u.m.vpnProbeTotal = len(nodes)
 	u.m.vpnProbeCurrent = tr("准备中")
 	u.m.vpnProbeNote = scope
-	u.addLog(trf("开始延迟测试：%s，共 %d 个节点（真实 OpenVPN 握手 + 下载）", scope, len(nodes)), false)
+	u.addLog(trf("开始延迟测试：%s，共 %d 个节点（单核并发检测）", scope, len(nodes)), false)
 	u.invalidate()
 
 	ctx, cancel := context.WithCancel(u.ctx)
 	vpnProbeCancelFn = cancel
 
-	cfg := DefaultProbeConfig() // Top 8 / 单节点 2MiB / 总 16MiB / 独立端口
+	cfg := DefaultProbeConfig()
 	cfg.Render = u.probeRenderConfig
 	cfg.Log = func(s string) {
 		u.sync(func() { u.addLog(s, false) })
 	}
-	// Live progress for the row under the button; marshalled back to the GUI
-	// thread because the probe workers run concurrently.
 	cfg.Progress = func(done, total int, current string) {
 		u.sync(func() {
 			u.m.vpnProbeDone = done
@@ -2276,41 +2287,89 @@ func (u *natUI) runVPNProbe() {
 			u.invalidate()
 		})
 	}
-	// 在 GUI 线程把候选快照成 []ProbeNode，goroutine 只读，避免并发触碰 model。
 	pnodes := make([]ProbeNode, 0, len(nodes))
 	for _, n := range nodes {
 		pnodes = append(pnodes, ProbeNode{
-			ID:     n.id(),
-			Region: strings.ToUpper(n.CountryShort),
-			// The relay's own endpoint, so the probe can drop a silent port in
-			// three seconds instead of spending the whole node budget on it.
-			Server: n.IP,
-			Port:   n.Port,
-			Proto:  n.Proto,
+			ID:      n.id(),
+			Region:  strings.ToUpper(n.CountryShort),
+			Server:  n.IP,
+			Port:    n.Port,
+			Proto:   n.Proto,
+			Profile: n.Profile,
 		})
 	}
-	// Snapshot the mode before leaving the GUI thread: settings can be edited
-	// while the probe runs, and reading u.m.set from a worker is a data race.
-	subMode := u.m.set.ConnMode == "subscription"
+	setCopy := u.m.set
+	subMode := setCopy.ConnMode == "subscription"
 	go func() {
-		// Probe through the same carrier the session will use. Dialling the
-		// relay directly is what made a 94-node list look 90% dead: most of
-		// these relays are only reachable through the tunnel.
+		var frontYAML string
+		var frontName string
+		var frontErr error
 		if subMode {
-			cfg.SkipReachCheck = true
+			fronts, snapSet, serr := u.ensureSubscriptionFrontReady(setCopy)
+			if serr != nil || len(fronts) == 0 {
+				if serr == nil {
+					serr = fmt.Errorf("订阅模式没有可用前置节点")
+				}
+				frontErr = serr
+			} else {
+				frontName = fronts[0]
+				var pb strings.Builder
+				writeProxySpecs(&pb, snapSet.CustomProxies)
+				frontYAML = pb.String()
+				modeDesc := tr("自动最快")
+				if !snapSet.SubAutoSelect {
+					modeDesc = tr("固定前置")
+				}
+				u.sync(func() {
+					u.addLog(trf("OpenVPN 延迟测试前置（%s）：%s", modeDesc, frontName), false)
+				})
+			}
 		} else if c, cerr := u.prepareProbeCarrier(); cerr == nil {
 			u.probeCarrier = c
-			cfg.SkipReachCheck = true
-			u.sync(func() {
-				u.addLog(trf("测速经 WARP 底座 %s（与真实连接同一条路径）", c.ce.Endpoint), false)
-			})
+			ro := c.opts
+			ro.confType = confTypeMihomo
+			ep := c.ce.Endpoint
+			if _, _, serr := net.SplitHostPort(ep); serr != nil {
+				ep = net.JoinHostPort(ep, strconv.Itoa(primaryWarpPorts[0]))
+			}
+			const warpFront = "WARP"
+			base, berr := mihomoProxy(ro, warpFront, ep, c.run, ro.mtu, nil)
+			if berr != nil {
+				frontErr = berr
+			} else {
+				var wb strings.Builder
+				writeYAML(&wb, base, "  ", "- ")
+				frontYAML = wb.String()
+				frontName = warpFront
+				u.sync(func() {
+					u.addLog(trf("OpenVPN 延迟测试前置（WARP 最快节点）：%s", c.ce.Endpoint), false)
+				})
+			}
 		} else {
-			u.sync(func() {
-				u.addLog(tr("未找到可用 WARP 端点，本次按直连测速："+cerr.Error()), true)
-			})
+			frontErr = cerr
 		}
+
+		if frontErr != nil {
+			u.probeCarrier = nil
+			u.sync(func() {
+				cancel()
+				vpnProbeCancelFn = nil
+				u.m.vpnProbeBusy = false
+				u.m.vpnProbeCurrent = ""
+				u.addLog(tr("OpenVPN 延迟测试启动失败：")+frontErr.Error(), true)
+				u.invalidate()
+			})
+			return
+		}
+		cfg.SkipReachCheck = true
+		cfg.BuildBatchYAML = func(batch []ProbeNode, mixedPort, apiPort int) ([]byte, string, map[string]int, error) {
+			raw, nameMap, err := buildOpenVPNBatchYAML(frontYAML, frontName, batch, mixedPort, apiPort)
+			return raw, frontName, nameMap, err
+		}
+
 		outcomes := RunOpenVPNProbe(ctx, cfg, pnodes)
 		u.probeCarrier = nil
+		var toSave []vpnGateNode
 		u.sync(func() {
 			cancel()
 			vpnProbeCancelFn = nil
@@ -2319,8 +2378,6 @@ func (u *natUI) runVPNProbe() {
 			u.m.vpnProbeCurrent = ""
 			okN, failN := 0, 0
 			for _, o := range outcomes {
-				// Publish 类型 / 延迟 / 速度 (or 失败) straight into the pool so
-				// the picker rows update immediately, not on the next reload.
 				class := ""
 				for i := range u.m.vpnNodes {
 					if u.m.vpnNodes[i].id() != o.NodeID {
@@ -2330,9 +2387,11 @@ func (u *natUI) runVPNProbe() {
 					if u.m.probeResults == nil {
 						u.m.probeResults = map[string]probeResult{}
 					}
-					if o.Err == nil && o.Bps > 0 {
+					if o.Err == nil && (o.Bps > 0 || (o.HandshakeMS > 0 && !o.HandshakeOnly)) {
 						okN++
-						rememberVPNGateSpeed(o.NodeID, o.Bps)
+						if o.Bps > 0 {
+							rememberVPNGateSpeed(o.NodeID, o.Bps)
+						}
 						u.m.probeResults[o.NodeID] = probeResult{State: "ok", MS: o.HandshakeMS, Bps: o.Bps}
 						u.m.vpnNodes[i].ProbeState = "ok"
 						u.m.vpnNodes[i].ProbeMS = o.HandshakeMS
@@ -2340,9 +2399,6 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].MeasuredBps = o.Bps
 						u.m.vpnNodes[i].ProbeErr = ""
 					} else if o.HandshakeOnly {
-						// Linked and forwarded bytes, but the rate sample did not
-						// reach the floor. Usable: count it, keep its latency,
-						// and show "partial" rather than painting it 超时.
 						okN++
 						u.m.probeResults[o.NodeID] = probeResult{State: "partial", MS: o.HandshakeMS}
 						u.m.vpnNodes[i].ProbeState = "partial"
@@ -2351,11 +2407,6 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].MeasuredBps = 0
 						u.m.vpnNodes[i].ProbeErr = ""
 					} else if o.BudgetSkipped() {
-						// The handshake completed, so the relay demonstrably
-						// works; only the speed sample was skipped because the
-						// shared download budget ran out. Count it as usable and
-						// show its handshake latency — painting it 超时 is what
-						// made a 99-node list report 20-30 usable.
 						okN++
 						u.m.probeResults[o.NodeID] = probeResult{State: "partial", MS: o.HandshakeMS}
 						u.m.vpnNodes[i].ProbeState = "partial"
@@ -2364,11 +2415,6 @@ func (u *natUI) runVPNProbe() {
 						u.m.vpnNodes[i].MeasuredBps = 0
 						u.m.vpnNodes[i].ProbeErr = ""
 					} else if errors.Is(o.Err, context.Canceled) {
-						// The sweep was stopped (window closed, the button
-						// pressed again, mode switched). That says nothing
-						// about the relay, so it must not be painted 失败 —
-						// a half-finished sweep that marks every unvisited
-						// node dead is exactly the "测速把节点测没了" report.
 						u.m.probeResults[o.NodeID] = probeResult{State: "skip"}
 						u.m.vpnNodes[i].ProbeState = ""
 						u.m.vpnNodes[i].ProbeErr = ""
@@ -2388,14 +2434,19 @@ func (u *natUI) runVPNProbe() {
 				}
 				u.addLog(prefix+" "+o.Summary(), o.Err != nil)
 			}
+			u.m.vpnCountries = vpnGateCountries(u.m.vpnNodes)
 			u.m.vpnProbeOK = okN
 			u.m.vpnProbeFail = failN
 			u.m.vpnMeasured = true
 			if ctx.Err() == nil {
 				u.addLog(trf("延迟测试完成：成功 %d / 失败 %d（共 %d 个节点）", okN, failN, len(outcomes)), false)
+				toSave = append([]vpnGateNode(nil), u.m.vpnNodes...)
 			}
 			u.invalidate()
 		})
+		if len(toSave) > 0 {
+			saveVPNGateCache(toSave)
+		}
 	}()
 }
 
@@ -2434,7 +2485,7 @@ func (u *natUI) vpnCountryPopupRow(c *walk.Canvas, x, y, w, h float64, co vpnGat
 	subX := latX - 10 - subW
 	u.txt(c, x+68, y+(h-20)/2, subX-8-(x+68), 20, vpnCountryName(co), u.f.f10, col)
 	u.textR(c, vpnCountrySub(co), u.f.f8, th.faint, u.r(subX, y+(h-18)/2, subW, 18))
-	if co.MinLatency > 0 {
+	if co.Responded > 0 && co.MinLatency > 0 {
 		u.textR(c, trf("%d ms", co.MinLatency), u.f.f8, th.dim, u.r(latX, y+(h-18)/2, latW, 18))
 	} else {
 		u.textR(c, tr("未测"), u.f.f8, th.faint, u.r(latX, y+(h-18)/2, latW, 18))

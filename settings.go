@@ -502,10 +502,10 @@ func (s *clientSettings) normalize() {
 	if s.APIPort == s.MixedPort {
 		s.APIPort = s.MixedPort + 1
 	}
-	// Performance tuning: clamp to the known spellings so a hand-edited file
-	// cannot render a transport the core rejects. Empty keeps the defaults.
+	// Performance tuning: keep internal IPStack aligned to the shipped default
+	// unless overridden via WARP_IP_STACK at connect time.
 	s.EndpointRank = normalizeRank(s.EndpointRank)
-	s.IPStack = normalizeStack(s.IPStack)
+	s.IPStack = defaultIPStack
 	s.Congestion = normalizeCC(s.Congestion)
 	// The egress region is an ISO alpha-2 hint or empty for automatic.
 	s.PsiphonRegion = strings.ToUpper(strings.TrimSpace(s.PsiphonRegion))

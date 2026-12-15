@@ -725,6 +725,15 @@ var enStrings = map[string]string{
 	"始终使用浅色界面": "Always use the light interface",
 	"始终使用深色界面": "Always use the dark interface",
 	"跟随 Windows 的应用主题": "Follow the Windows app theme",
+	"刷新节点：正在通过前置节点拉取最新列表…": "Refreshing nodes: fetching latest list via front proxy…",
+	"订阅自动选择：正在快速测速以挑选最快前置节点…": "Subscription auto-select: probing latency to pick the fastest front node…",
+	"正在经最快 WARP 节点获取列表…": "Fetching list via fastest WARP node…",
+	"正在扫描 WARP 端点（约 1 分钟）…": "Scanning WARP endpoints (~1 minute)…",
+	"缓存端点无法转发，重新扫描 WARP 端点…": "Cached endpoints could not forward traffic; rescanning WARP endpoints…",
+	"缓存里没有可用 WARP 端点，正在自动扫描以选出最快前置…": "No usable WARP endpoints cached; auto-scanning to pick the fastest front…",
+	"自动最快": "Auto fastest",
+	"固定前置": "Pinned front",
+	"OpenVPN 延迟测试启动失败：": "OpenVPN latency probe failed to start: ",
 }
 
 // trfKeys holds the parameterised strings. fmt verbs are part of the key, so
@@ -815,6 +824,11 @@ var enFormats = map[string]string{
 	"用时 %02d:%02d": "Elapsed %02d:%02d",
 	"当前 v%s · 已是最新": "v%s · up to date",
 	"更新到 v%s": "Update to v%s",
+	"刷新完成：%d 个节点，%d 个国家（%s）": "Refresh done: %d nodes, %d countries (%s)",
+	"正在经订阅节点 %s 获取列表…": "Fetching list via subscription node %s…",
+	"开始延迟测试：%s，共 %d 个节点（单核并发检测）": "Latency test started: %s, %d nodes (single-core concurrent probe)",
+	"OpenVPN 延迟测试前置（%s）：%s": "OpenVPN latency probe front (%s): %s",
+	"OpenVPN 延迟测试前置（WARP 最快节点）：%s": "OpenVPN latency probe front (WARP fastest): %s",
 }
 
 // tr translates a UI string. Chinese is the source language, so zh needs no

@@ -850,7 +850,6 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 	// only ever burn its full timeout before the WARP fallback started, and the
 	// cloud file needs no tunnel at all.
 	fresh, _, rerrs := raceVPNGateRoutes(ctx, []vpnGateRoute{
-		vpnGateCloudRoute(),
 		vpnGateCSVRoute("直连", fetchVPNGateDirect),
 	}, vpnGateRaceGrace, nil)
 	derr := error(nil)
@@ -893,50 +892,57 @@ func vpnGateNodesFor(ctx context.Context, results []cachedEndpoint, run protoRun
 	return fresh, nil
 }
 
-// fetchVPNGateDirect is the ordinary HTTPS fetch. It is tried first because it
-// is cheap when the network allows it; the WARP fallback exists for networks
-// that block the API outright (mainland China is the normal case here).
-func fetchVPNGateDirect(ctx context.Context) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, vpnGateFetchTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, vpnGateAPIURL, nil)
-	if err != nil {
-		return nil, err
+var vpnGateFallbackURL = "http://" + vpnGateHost + "/api/iphone/"
+
+func fetchVPNGateAPI(ctx context.Context, client *http.Client, timeout time.Duration) ([]byte, error) {
+	if client == nil {
+		client = http.DefaultClient
 	}
-	req.Header.Set("User-Agent", "xehn/"+shortVersion())
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
+	var lastErr error
+	for _, rawURL := range []string{vpnGateAPIURL, vpnGateFallbackURL} {
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "xehn/"+shortVersion())
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			lastErr = err
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		resp.Body.Close()
+		cancel()
+		if rerr != nil {
+			lastErr = rerr
+			continue
+		}
+		if resp.StatusCode != http.StatusOK {
+			lastErr = fmt.Errorf("VPN Gate API: HTTP %d", resp.StatusCode)
+			continue
+		}
+		if len(body) > 0 {
+			return body, nil
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("VPN Gate API: HTTP %d", resp.StatusCode)
+	if lastErr == nil {
+		lastErr = fmt.Errorf("VPN Gate API: empty response")
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	return nil, lastErr
 }
 
-// fetchVPNGateViaProxy asks the API through the running core's mixed port. The
-// GUI uses it to refresh the country list once a session exists: on networks
-// that block vpngate.net directly, the just-verified tunnel is already the
-// working route and no in-process netstack has to be built.
+// fetchVPNGateDirect tries direct HTTPS and falls back to HTTP.
+func fetchVPNGateDirect(ctx context.Context) ([]byte, error) {
+	return fetchVPNGateAPI(ctx, http.DefaultClient, vpnGateFetchTimeout)
+}
+
+// fetchVPNGateViaProxy asks the API through a local mixed proxy port.
 func fetchVPNGateViaProxy(ctx context.Context, mixedPort int) ([]byte, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, vpnGateProxyFetchTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, vpnGateAPIURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "xehn/"+shortVersion())
-	client := vpnGateProxyClient(mixedPort, vpnGateProxyFetchTimeout)
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("VPN Gate API: HTTP %d", resp.StatusCode)
-	}
-	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	return fetchVPNGateAPI(ctx, vpnGateProxyClient(mixedPort, vpnGateProxyFetchTimeout), vpnGateProxyFetchTimeout)
 }
 
 // vpnGateProxyClient routes requests through the running core's mixed port; it
@@ -992,16 +998,9 @@ func fetchVPNGateNodesViaWARP(ctx context.Context, results []cachedEndpoint, run
 			continue
 		}
 		if stack := t.stack(); stack != nil && stack.tnet != nil {
-			// 8s, not 20: this only labels each relay as 家宽/机房. It ran after
-			// the list was already parsed, so its full budget was pure wait on the
-			// "正在获取节点" spinner — a 39-second fetch was mostly this. A relay
-			// that misses the window just shows without the tag.
 			enrichCtx, enrichCancel := context.WithTimeout(ctx, 8*time.Second)
 			_, _ = enrichVPNGateClasses(enrichCtx, newStackHTTPClient(stack, 15*time.Second), nodes)
 			enrichCancel()
-			probeVPNGateLatency(ctx, nodes, func(c context.Context, addr string) (net.Conn, error) {
-				return stack.tnet.DialContext(c, "tcp", addr)
-			})
 		}
 		sortVPNGateNodesByLatency(nodes)
 		saveVPNGateUnderlay(ce.Endpoint)
@@ -1945,6 +1944,7 @@ type vpnGateCountry struct {
 
 func vpnGateCountries(nodes []vpnGateNode) []vpnGateCountry {
 	byCC := map[string]*vpnGateCountry{}
+	selfPing := map[string]int64{}
 	for _, n := range nodes {
 		cc := strings.ToUpper(n.CountryShort)
 		if cc == "" {
@@ -1956,19 +1956,19 @@ func vpnGateCountries(nodes []vpnGateNode) []vpnGateCountry {
 			byCC[cc] = c
 		}
 		c.Count++
+		// MinLatency records ONLY real measured latency (LatencyMS > 0);
+		// CSV PingMS stays strictly an internal tie-break so unmeasured or
+		// failed relays never display fake "1 ms" on country headers.
 		if n.LatencyMS > 0 {
 			c.Responded++
-		}
-		// Ordering uses the same display latency as the phone picker: the
-		// measured handshake when there is one, otherwise the self-reported
-		// value, so countries sort sensibly before the probe finishes. The
-		// responded count stays measured-only.
-		lat := n.LatencyMS
-		if lat <= 0 {
-			lat = int64(n.PingMS)
-		}
-		if lat > 0 && (c.MinLatency == 0 || lat < c.MinLatency) {
-			c.MinLatency = lat
+			if c.MinLatency == 0 || n.LatencyMS < c.MinLatency {
+				c.MinLatency = n.LatencyMS
+			}
+		} else if n.PingMS > 0 {
+			p := int64(n.PingMS)
+			if cur := selfPing[cc]; cur == 0 || p < cur {
+				selfPing[cc] = p
+			}
 		}
 	}
 	out := make([]vpnGateCountry, 0, len(byCC))
@@ -1983,6 +1983,15 @@ func vpnGateCountries(nodes []vpnGateNode) []vpnGateCountry {
 		}
 		if am && a.MinLatency != b.MinLatency {
 			return a.MinLatency < b.MinLatency
+		}
+		if !am {
+			ap, bp := selfPing[a.CC], selfPing[b.CC]
+			if (ap > 0) != (bp > 0) {
+				return ap > 0
+			}
+			if ap > 0 && ap != bp {
+				return ap < bp
+			}
 		}
 		if a.Count != b.Count {
 			return a.Count > b.Count
