@@ -275,11 +275,21 @@ func (cw *CustomWidget) bufferedPaint(canvas *Canvas, updateBounds Rectangle) er
 	win.SetViewportOrgEx(buffered.hdc, -int32(updateBounds.X), -int32(updateBounds.Y), nil)
 	win.SetBrushOrgEx(buffered.hdc, -int32(updateBounds.X), -int32(updateBounds.Y), nil)
 
+	var savedDC int32
+	if w < fw || h < fh {
+		savedDC = win.SaveDC(buffered.hdc)
+		win.IntersectClipRect(buffered.hdc, int32(updateBounds.X), int32(updateBounds.Y), int32(updateBounds.X)+w, int32(updateBounds.Y)+h)
+	}
+
 	var err error
 	if cw.paintPixels != nil {
 		err = cw.paintPixels(&buffered, updateBounds)
 	} else {
 		err = cw.paint(&buffered, RectangleTo96DPI(updateBounds, cw.DPI()))
+	}
+
+	if savedDC != 0 {
+		win.RestoreDC(buffered.hdc, savedDC)
 	}
 
 	if !win.BitBlt(canvas.hdc,

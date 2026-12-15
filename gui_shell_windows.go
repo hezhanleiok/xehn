@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/lxn/walk"
@@ -51,7 +52,19 @@ const (
 
 // sidebarW is the rail width. Constant on purpose: stepping it with the window
 // made the nav change size between a restored and a maximised window.
-func (u *natUI) sidebarW() float64 { return railW }
+func (u *natUI) sidebarW() float64 {
+	if u.dw <= 0 {
+		return railW
+	}
+	sw := math.Round(u.dw * railW / 1440.0)
+	if sw < 140 {
+		sw = 140
+	}
+	if sw > 260 {
+		sw = 260
+	}
+	return sw
+}
 
 func (u *natUI) contentX() float64 { return u.sidebarW() + shellPadX }
 
@@ -203,16 +216,27 @@ func (u *natUI) paintWallpaperDirect(c *walk.Canvas, pxW, pxH int) {
 // halo blends into exactly what is behind it.
 func (u *natUI) wallpaperAt(x, y float64) walk.Color { return th.window }
 
+func clampScale(v, lo, hi float64) float64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
 // navRowBg paints the active/hover backing for one nav row: the mock draws the
 // active row as a white card lifted off the rail, with a 3px accent bar on its
 // left edge. Hover is the same card one shade quieter.
-func (u *natUI) navRowBg(c *walk.Canvas, r walk.Rectangle, page string, x, y, w, h float64) {
+func (u *natUI) navRowBg(c *walk.Canvas, r walk.Rectangle, page string, x, y, w, h, rowR float64) {
 	switch {
 	case u.m.page == page:
-		u.fillRound(c, th.card, r, navRowR)
-		u.fillRound(c, th.accent, u.r(x, y+8, 3, h-16), 1.5)
+		u.fillRound(c, th.card, r, rowR)
+		padV := 8.0 * (h / navRowH)
+		u.fillRound(c, th.accent, u.r(x, y+padV, 3, h-2*padV), 1.5)
 	case u.m.hover == "nav:"+page:
-		u.fillRound(c, th.cardHover, r, navRowR)
+		u.fillRound(c, th.cardHover, r, rowR)
 	}
 }
 
@@ -229,6 +253,7 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 		h = u.sx(u.dh + capH)
 	}
 	sw := u.sidebarW()
+	rs := sw / railW
 	sep := u.sx(sw)
 
 	// The rail runs the full height of the window — a pane, not a card — so it
@@ -237,27 +262,35 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 	u.fillRect(c, th.line, pxRect(sep-1, 0, 1, h))
 
 	// Brand: the mark centred at the top, the wordmark under it. The mock's
-	// logo is 76 at 1440 (57 here) and the wordmark is 13px tracked out 2px.
-	const logoW = 76.0
-	brandTop := 20.0
+	// logo is 76 at 1440 (scales proportionally with the rail).
+	logoW := 76.0 * rs
+	brandTop := 20.0 * clampScale(rs, 0.78, 1.15)
 	u.drawLogo(c, (sw-logoW)/2, brandTop, logoW)
 	logoH := logoW * logoAspect
-	nameY := brandTop + logoH + 4
+	nameY := brandTop + logoH + 4*clampScale(rs, 0.78, 1.15)
 	u.textC(c, "XEHN", u.f.f10b, th.text, u.r(0, nameY, sw, 16))
 
 	// Navigation. The active row is the only one with a backing; the rest are
-	// icon + label in --t2, brightening to --t1 on hover.
-	const (
-		navPadX = 12.0 // the mock's page nav padding
-		navInX  = 16.0 // the row's own padding
-		navIcon = 22.0 // the mock's icon size
-		navGap  = 14.0 // icon-to-label
-	)
-	navY := nameY + 16 + 10
+	// icon + label in --t2, brightening to --t1 on hover. All spacing scales
+	// proportionally with the rail so resizing the window never cramps labels.
+	navPadX := 12.0 * rs
+	navInX := 16.0 * rs
+	navIcon := 22.0 * clampScale(rs, 0.76, 1.15)
+	navGap := 14.0 * clampScale(rs, 0.70, 1.15)
+	rowH := navRowH * clampScale(rs, 0.76, 1.12)
+	rowGap := navRowGap * clampScale(rs, 0.76, 1.12)
+	rowR := navRowR * clampScale(rs, 0.76, 1.12)
+	navFont := u.f.f15
+	if sw < 148 {
+		navFont = u.f.f13
+	} else if sw < 168 {
+		navFont = u.f.f14
+	}
+	navY := nameY + 16 + 10*clampScale(rs, 0.75, 1.15)
 	for i, n := range navItems {
-		y := navY + float64(i)*(navRowH+navRowGap)
-		r := u.r(navPadX, y, sw-2*navPadX, navRowH)
-		u.navRowBg(c, r, n.page, navPadX, y, sw-2*navPadX, navRowH)
+		y := navY + float64(i)*(rowH+rowGap)
+		r := u.r(navPadX, y, sw-2*navPadX, rowH)
+		u.navRowBg(c, r, n.page, navPadX, y, sw-2*navPadX, rowH, rowR)
 		iconCol, txtCol := th.dim, th.dim
 		switch {
 		case u.m.page == n.page:
@@ -265,9 +298,9 @@ func (u *natUI) paintSidebar(c *walk.Canvas) {
 		case u.m.hover == "nav:"+n.page:
 			iconCol, txtCol = th.dim, th.text
 		}
-		u.icon(c, n.icon, navPadX+navInX, y+(navRowH-navIcon)/2, navIcon, iconCol)
+		u.icon(c, n.icon, navPadX+navInX, y+(rowH-navIcon)/2, navIcon, iconCol)
 		tx := navPadX + navInX + navIcon + navGap
-		u.txt(c, tx, y, sw-navPadX-tx-4, navRowH, tr(n.label), u.f.f15, txtCol)
+		u.txt(c, tx, y, sw-navPadX-tx-4, rowH, tr(n.label), navFont, txtCol)
 		u.addSpot("nav:"+n.page, r, true)
 	}
 

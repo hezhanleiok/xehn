@@ -715,7 +715,7 @@ func mihomoProxy(o options, name, endpoint string, run protoRun, mtu int, dns []
 	// identical in shape to the scan tunnel and capability probe, and keeps
 	// it stable if a future core changes its default.
 	effectiveMTU := mtu
-	if effectiveMTU <= 0 && run.isMASQUE() {
+	if effectiveMTU <= 0 {
 		effectiveMTU = tunnelMTU
 	}
 	if effectiveMTU > 0 {

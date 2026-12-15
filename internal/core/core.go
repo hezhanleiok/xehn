@@ -328,11 +328,19 @@ func waitPortFree(host string, port int, timeout time.Duration) error {
 // (ms) of the named proxy or proxy-group, through the given test URL. The GUI
 // poller feeds this into its latency chart.
 func ProxyDelay(apiPort int, name, testURL string) (int64, error) {
+	return ProxyDelayTimeout(apiPort, name, testURL, 5000)
+}
+
+// ProxyDelayTimeout behaves like ProxyDelay with a custom per-proxy timeout (ms).
+func ProxyDelayTimeout(apiPort int, name, testURL string, timeoutMS int) (int64, error) {
+	if timeoutMS <= 0 {
+		timeoutMS = 5000
+	}
 	// Proxy names come from user subscriptions and can contain spaces, '#' or
 	// non-ASCII characters; the API path must be escaped or mihomo answers 404.
 	base := "http://127.0.0.1:" + strconv.Itoa(apiPort) + "/proxies/" + url.PathEscape(name) + "/delay"
-	client := httpClient(6 * time.Second)
-	u := base + "?url=" + url.QueryEscape(testURL) + "&timeout=5000"
+	client := httpClient(time.Duration(timeoutMS)*time.Millisecond + 2*time.Second)
+	u := base + "?url=" + url.QueryEscape(testURL) + "&timeout=" + strconv.Itoa(timeoutMS)
 	resp, err := client.Get(u)
 	if err != nil {
 		return 0, err

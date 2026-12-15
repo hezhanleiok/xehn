@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1139,14 +1138,12 @@ func spawnHealthGuard(st clientState) {
 	if port <= 0 {
 		port = core.DefaultMixedPort
 	}
-	cmd := exec.Command(exe, "guard",
+	pid, err := core.StartHiddenNoFeedback(exe, "guard",
 		"--mixed-port", strconv.Itoa(port),
 		"--api-port", strconv.Itoa(st.APIPort))
-	hideGuard(cmd)
-	if err := cmd.Start(); err != nil {
+	if err != nil {
 		fmt.Fprintln(os.Stderr, errPal.warn("health guard not started: "+err.Error()))
 		return
 	}
-	_ = cmd.Process.Release()
-	fmt.Fprintln(os.Stderr, errPal.dim(fmt.Sprintf("health guard: pid %d watches the data plane on port %d", cmd.Process.Pid, port)))
+	fmt.Fprintln(os.Stderr, errPal.dim(fmt.Sprintf("health guard: pid %d watches the data plane on port %d", pid, port)))
 }

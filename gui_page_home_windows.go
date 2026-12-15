@@ -277,9 +277,7 @@ func (u *natUI) paintHome(c *walk.Canvas) {
 // paintHero is the mock's hero card: one white surface with the state word, a
 // measured second line, the ring key and the protocol pill, all centred on the
 // card's own axis.
-func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
-	u.cardPlain(c, g.x, g.heroY, g.w, g.heroH)
-
+func (u *natUI) paintHeroWord(c *walk.Canvas, g homeGeo) {
 	// State word. The colour is the state, so the word alone answers "what is
 	// happening" from across the room; 直连中 is its own state because a tunnel
 	// that is up while the host proxy points elsewhere must not say 已连接.
@@ -298,6 +296,44 @@ func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
 		word, col = tr("连接失败"), th.bad
 	}
 	u.textC(c, word, u.f.f17b, col, u.r(g.x, g.wordY, g.w, g.wordH))
+}
+
+func (u *natUI) canPaintKeyBoxOnly(bounds walk.Rectangle, pxW, pxH int) bool {
+	if u.m == nil || u.m.page != pageHome || u.m.dropOpen != "" || u.m.topOverlay() != nil || u.mapNeedSettle {
+		return false
+	}
+	if bounds.Width <= 0 || bounds.Height <= 0 || (bounds.Width >= pxW && bounds.Height >= pxH) {
+		return false
+	}
+	g := u.homeLayout()
+	// Stay strictly inside the Hero card's solid interior so rounded corners,
+	// shadow, border, info bar and map card remain untouched in the backbuffer.
+	minX, minY := u.sx(g.x)+3, u.sy(g.heroY)+3
+	maxX, maxY := u.sx(g.x+g.w)-3, u.sy(g.heroY+g.heroH)-3
+	if bounds.X < minX || bounds.Y < minY || bounds.X+bounds.Width > maxX || bounds.Y+bounds.Height > maxY {
+		return false
+	}
+	return !g.showRetry || bounds.Y+bounds.Height <= u.sy(g.retryY)
+}
+
+func (u *natUI) paintKeyBoxOnly(c *walk.Canvas, bounds walk.Rectangle) {
+	g := u.homeLayout()
+	u.fillRect(c, th.card, bounds)
+	u.paintHeroWord(c, g)
+	u.paintHomeLine(c, g)
+	u.paintRingKey(c, g)
+	if bounds.Y+bounds.Height > u.sy(g.ddY) {
+		if w, ok := u.homeDropdownWidth(c, g); ok {
+			g.ddW = w
+			g.ddX = g.cx - w/2
+		}
+		u.paintHomeDropdown(c, g.ddX, g.ddY, g.ddW, g.ddH)
+	}
+}
+
+func (u *natUI) paintHero(c *walk.Canvas, g homeGeo) {
+	u.cardPlain(c, g.x, g.heroY, g.w, g.heroH)
+	u.paintHeroWord(c, g)
 
 	// Second line: the session clock once up, the elapsed attempt while one is
 	// running, the last attempt's duration otherwise.

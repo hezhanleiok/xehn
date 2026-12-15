@@ -819,3 +819,104 @@ func TestFontScaleAppliesWithoutRestart(t *testing.T) {
 	}
 	t.Logf("live rung change: small %d, medium %d, large %d", small, medium, large)
 }
+
+func TestSidebarScalesRenderWidths(t *testing.T) {
+	for _, tc := range []struct {
+		pxW, pxH, dpi int
+	}{
+		{960, 660, 96},
+		{1920, 1200, 192},
+		{2384, 1365, 192},
+		{2880, 1800, 192},
+	} {
+		fu := frameModel(pageHome, false)
+		fu.k = float64(tc.dpi) / 96.0
+		_ = renderSurface(t, fu, tc.pxW, tc.pxH, tc.dpi)
+		fu.disposeWallpaper()
+		fu.disposeMap()
+		fu.disposeBrushes()
+		fu.disposeFonts()
+		fu.freeGlowSprites()
+	}
+}
+
+func TestKeyBoxPartialPaintFastPathAndTiming(t *testing.T) {
+	u := frameModel(pageHome, false)
+	defer func() {
+		u.disposeWallpaper()
+		u.disposeMap()
+		u.disposeBrushes()
+		u.disposeFonts()
+		u.freeGlowSprites()
+	}()
+	u.m.connecting = true
+	u.m.working = true
+	u.m.connectAt = time.Now()
+	const pxW, pxH, dpi = 2384, 1365, 192
+	initWalkOnce.Do(func() {
+		w, err := walk.NewMainWindow()
+		if err != nil {
+			t.Fatalf("walk init: %v", err)
+		}
+		w.Dispose()
+	})
+	diagFile = filepath.Join(t.TempDir(), "diag.log")
+	defer func() { diagFile = "" }()
+
+	bmp, err := walk.NewBitmapFromImage(image.NewRGBA(image.Rect(0, 0, pxW, pxH)))
+	if err != nil {
+		t.Fatalf("bitmap: %v", err)
+	}
+	defer bmp.Dispose()
+	cv, err := walk.NewCanvasFromImage(bmp)
+	if err != nil {
+		t.Fatalf("canvas: %v", err)
+	}
+	defer cv.Dispose()
+	u.surfaceW, u.surfaceH, u.forceDPI = pxW, pxH, dpi
+
+	if err := u.paint(cv, walk.Rectangle{Width: pxW, Height: pxH}); err != nil {
+		t.Fatalf("full paint: %v", err)
+	}
+	fullSpots := len(u.sp)
+	if fullSpots == 0 {
+		t.Fatal("expected clickable spots after full paint")
+	}
+
+	g := u.homeLayout()
+	reach := g.discR * 1.45
+	kx := u.sx(g.cx - reach)
+	ky := u.sy(g.wordY)
+	kw := u.s(reach * 2)
+	kh := u.sy(g.discCY+reach) - ky
+	if bottom := u.sy(g.uptimeY + g.uptimeH); bottom > ky+kh {
+		kh = bottom - ky
+	}
+	keyRect := walk.Rectangle{X: kx, Y: ky, Width: kw, Height: kh}
+	if !u.canPaintKeyBoxOnly(keyRect, pxW, pxH) {
+		t.Fatalf("expected canPaintKeyBoxOnly(%+v) = true on home page", keyRect)
+	}
+
+	tFull := time.Now()
+	const N = 20
+	for i := 0; i < N; i++ {
+		_ = u.paint(cv, walk.Rectangle{Width: pxW, Height: pxH})
+	}
+	fullAvg := time.Since(tFull) / N
+
+	tKey := time.Now()
+	for i := 0; i < N; i++ {
+		if err := u.paint(cv, keyRect); err != nil {
+			t.Fatalf("key paint: %v", err)
+		}
+	}
+	keyAvg := time.Since(tKey) / N
+
+	if len(u.sp) != fullSpots {
+		t.Fatalf("partial keyBox paint altered clickable spots: got %d, want %d", len(u.sp), fullSpots)
+	}
+	t.Logf("2384x1365@200%% frame timings: full=%v/frame, keyBox-only=%v/frame", fullAvg.Round(time.Microsecond), keyAvg.Round(time.Microsecond))
+	if keyAvg > 12*time.Millisecond {
+		t.Fatalf("keyBox-only frame too slow (%v > 12ms budget)", keyAvg)
+	}
+}

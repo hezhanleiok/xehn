@@ -87,6 +87,14 @@ func logoBitmap(px int) *walk.Bitmap {
 	if err != nil {
 		return nil
 	}
+	// Dragging a window border with a proportional sidebar smoothly varies logo
+	// pixel widths; cap cached bitmaps so live resize does not accumulate handles.
+	if len(logoBmps) >= 16 {
+		for k, old := range logoBmps {
+			old.Dispose()
+			delete(logoBmps, k)
+		}
+	}
 	logoBmps[px] = b
 	return b
 }

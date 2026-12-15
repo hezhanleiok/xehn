@@ -506,6 +506,11 @@ type natUI struct {
 	wallW   int
 	wallH   int
 	wallSig string
+	// Last full-frame geometry/theme stamped onto the cached window backbuffer,
+	// so partial keyBox paints never reuse an outdated full buffer.
+	lastFullW   int
+	lastFullH   int
+	lastFullWin walk.Color
 	// mapBmp is the node map's dot-matrix land, cached for the same reason: the
 	// point-in-polygon scan is ~5000 grid samples against twelve land masses, far
 	// more than one frame's budget. It is keyed by pixel size alone (the land
@@ -2984,6 +2989,21 @@ func (u *natUI) action(id string) {
 		// could not be seen. 自动选择 (and picking a single node) are the only two
 		// actions that close the popup — they answer "I am done choosing".
 		cc := strings.TrimPrefix(id, "vpncountry:")
+		// Clicking an already-selected country row toggles it back to Automatic
+		// ("") and collapses its branch so users can cancel a country scope
+		// without switching to another country or closing the popup.
+		if strings.EqualFold(m.set.OpenVPNRegion, cc) && m.set.OpenVPNNode == "" {
+			u.mutateSettings(func(s *clientSettings) {
+				s.OpenVPNRegion = ""
+				s.OpenVPNNode = ""
+			})
+			clearPinnedRelay()
+			if strings.EqualFold(m.vpnExpanded, cc) {
+				m.vpnExpanded = ""
+			}
+			u.invalidate()
+			return
+		}
 		m.vpnExpanded = cc
 		if !strings.EqualFold(m.set.OpenVPNRegion, cc) || m.set.OpenVPNNode != "" {
 			u.mutateSettings(func(s *clientSettings) {
@@ -4133,7 +4153,7 @@ func (u *natUI) wheelStep(delta int, rowH float64) int {
 // log at sixteen repaints a second.
 var paintPanics int
 
-func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
+func (u *natUI) paint(c *walk.Canvas, bounds walk.Rectangle) (err error) {
 	paintStart := time.Now()
 	u.sweepBrushes()
 	// Registered first so it runs last: the frame is counted even when a panic
@@ -4251,6 +4271,19 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 		u.span("预备", paintStart)
 	}
 
+	if len(prevSpots) > 0 && u.lastFullW == pxW && u.lastFullH == pxH && u.lastFullWin == th.window && u.canPaintKeyBoxOnly(bounds, pxW, pxH) {
+		tKey := time.Now()
+		u.paintKeyBoxOnly(c, bounds)
+		u.sp = prevSpots
+		if diagFile != "" {
+			u.beginSpanFrame()
+			u.span("页面", tKey)
+			u.span("总", paintStart)
+		}
+		frameOK = true
+		return nil
+	}
+
 	// The wallpaper covers the whole client area, and its own fallback path
 	// opens with the very same solid fill — so painting the window colour first
 	// was a second full-surface fill per frame (measured 3.4ms of a 14ms
@@ -4278,6 +4311,9 @@ func (u *natUI) paint(c *walk.Canvas, _ walk.Rectangle) (err error) {
 	// impossible, at the cost of one rectangle fill that is a no-op in the normal
 	// case (zero height).
 	u.fillUnderflow(c, pxW, pxH)
+	u.lastFullW = pxW
+	u.lastFullH = pxH
+	u.lastFullWin = th.window
 	if diagFile != "" {
 		u.beginSpanFrame()
 		// 总 − 页面 is the wallpaper, so the pair covers the whole frame without

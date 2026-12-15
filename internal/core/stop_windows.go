@@ -1,4 +1,4 @@
-//go:build windows
+﻿//go:build windows
 
 package core
 
@@ -30,8 +30,8 @@ func hideConsole(cmd *exec.Cmd) {
 // this process's lifetime: a client killed without disconnecting (crash,
 // task manager, a test harness) must never leave a stray mihomo holding the
 // mixed port with the system proxy still pointing at it. When the client
-// dies, the watchdog runs the disconnect cleanup — stop the core, restore
-// the proxy, clear the state — and reaps any core its state cannot reach.
+// dies, the watchdog runs the disconnect cleanup 鈥?stop the core, restore
+// the proxy, clear the state 鈥?and reaps any core its state cannot reach.
 //
 // This replaces the job-object guard: on hosts where every process already
 // lives in a job (VDI/silo images) AssignProcessToJobObject is denied
@@ -41,32 +41,61 @@ func hideConsole(cmd *exec.Cmd) {
 // The watchdog retires the moment ITS core exits: candidate rotation stops
 // the failed core and starts a fresh one (with a fresh watchdog), and a
 // guard whose core is gone must neither linger nor clean up a live session.
+// StartHiddenNoFeedback launches a detached hidden subprocess with
+// STARTF_FORCEOFFFEEDBACK so spawning a `-H windowsgui` helper (such as watchdog
+// or guard) from the running GUI never triggers Windows' application-starting
+// spinning cursor (IDC_APPSTARTING).
+func StartHiddenNoFeedback(exe string, args ...string) (int, error) {
+	if exe == "" {
+		return 0, errors.New("core: empty executable path")
+	}
+	exePtr, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		return 0, err
+	}
+	cmdLine := windows.ComposeCommandLine(append([]string{exe}, args...))
+	cmdPtr, err := windows.UTF16PtrFromString(cmdLine)
+	if err != nil {
+		return 0, err
+	}
+	const startfForceOffFeedback = 0x00000080
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Flags = windows.STARTF_USESHOWWINDOW | startfForceOffFeedback
+	si.ShowWindow = windows.SW_HIDE
+	var pi windows.ProcessInformation
+	flags := uint32(windows.CREATE_NO_WINDOW | windows.DETACHED_PROCESS)
+	if err := windows.CreateProcess(exePtr, cmdPtr, nil, nil, false, flags, nil, nil, &si, &pi); err != nil {
+		return 0, err
+	}
+	pid := int(pi.ProcessId)
+	_ = windows.CloseHandle(pi.Thread)
+	_ = windows.CloseHandle(pi.Process)
+	return pid, nil
+}
+
 func spawnWatchdog(corePID int) {
 	exe, err := os.Executable()
 	if err != nil {
 		log.Printf("core: watchdog: resolve executable: %v", err)
 		return
 	}
-	cmd := exec.Command(exe, "watchdog",
+	wdPID, err := StartHiddenNoFeedback(exe, "watchdog",
 		"--client-pid", strconv.Itoa(os.Getpid()),
 		"--core-pid", strconv.Itoa(corePID))
-	hideConsole(cmd)
-	if err := cmd.Start(); err != nil {
+	if err != nil {
 		log.Printf("core: watchdog: spawn: %v", err)
 		return
 	}
-	wdPID := cmd.Process.Pid
-	// Deliberately never waited on, and the handle released at once: the
-	// watchdog is meant to outlive this process.
-	_ = cmd.Process.Release()
 	log.Printf("core: watchdog active: pid %d guards core pid %d until client pid %d dies",
 		wdPID, corePID, os.Getpid())
 }
 
+
 // WaitClientOrCore blocks until either the client or the core process exits
 // and reports which one died first. It is the watchdog's entire event loop:
 // WaitForMultipleObjects performs the "either handle signals" select in one
-// call — no polling, no CPU. A pid that cannot be opened is treated as
+// call 鈥?no polling, no CPU. A pid that cannot be opened is treated as
 // already exited (Windows refuses OpenProcess on gone pids).
 func WaitClientOrCore(clientPID, corePID int) (clientDied bool, err error) {
 	if clientPID <= 0 || corePID <= 0 {
@@ -74,12 +103,12 @@ func WaitClientOrCore(clientPID, corePID int) (clientDied bool, err error) {
 	}
 	ch, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(clientPID))
 	if err != nil {
-		return true, nil // the client is already gone — cleanup case
+		return true, nil // the client is already gone 鈥?cleanup case
 	}
 	defer windows.CloseHandle(ch)
 	kh, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(corePID))
 	if err != nil {
-		return false, nil // the core is already gone — retire
+		return false, nil // the core is already gone 鈥?retire
 	}
 	defer windows.CloseHandle(kh)
 	handles := [2]windows.Handle{ch, kh}
@@ -96,7 +125,7 @@ func WaitClientOrCore(clientPID, corePID int) (clientDied bool, err error) {
 	}
 }
 
-// KillByPID terminates the core process with the given id — the companion to
+// KillByPID terminates the core process with the given id 鈥?the companion to
 // Core.PID for the disconnect path, which runs in a different process (CLI) or
 // at least in a different Core instance (GUI) than the one that started the
 // core, so Core.Stop alone cannot reach it.
@@ -110,7 +139,7 @@ func WaitClientOrCore(clientPID, corePID int) (clientDied bool, err error) {
 // spawned right after a kill that returned early races the dying process's
 // socket cleanup, fails its mixed-port/controller bind (mihomo logs the error
 // but keeps running as a zombie), and the connect's readiness and tunnel
-// verification then get answered by the dying ghost — "connected" on screen,
+// verification then get answered by the dying ghost 鈥?"connected" on screen,
 // dead port seconds later.
 // KillStaleCores terminates every process still running this exact core
 // binary and returns how many were killed. This is the recovery path after a
@@ -118,7 +147,7 @@ func WaitClientOrCore(clientPID, corePID int) (clientDied bool, err error) {
 // core keeps the mixed and API ports bound, and the next connect fails every
 // endpoint with "port still in use". state.json only remembers one PID and it
 // is not even written when the crash happens before the save, so the binary
-// path — which we know — is the reliable signature.
+// path 鈥?which we know 鈥?is the reliable signature.
 func KillStaleCores(exe string) int {
 	want, err := filepath.Abs(exe)
 	if err != nil {
@@ -164,7 +193,7 @@ func KillByPID(pid int, expectExe string) error {
 
 	// An exited-but-still-referenced process opens fine, yet refuses
 	// TerminateProcess with access denied. A signalled handle means the pid
-	// is dead already — report success instead of a scary non-error.
+	// is dead already 鈥?report success instead of a scary non-error.
 	if event, _ := windows.WaitForSingleObject(h, 0); event == windows.WAIT_OBJECT_0 {
 		return nil
 	}
@@ -215,8 +244,8 @@ func processImagePath(pid int) (string, bool) {
 // it holds the ports the new build needs. KillStaleCores cannot see it because
 // the image path differs from the current build's.
 //
-// The match is deliberately narrow — the file must be the core executable AND
-// its path must contain "xehn" — so a Clash Party / Verge sidecar
+// The match is deliberately narrow 鈥?the file must be the core executable AND
+// its path must contain "xehn" 鈥?so a Clash Party / Verge sidecar
 // ("...\resources\sidecar\mihomo.exe") is never touched.
 func KillStalePortableCores() int {
 	want := strings.ToLower(ExeName())

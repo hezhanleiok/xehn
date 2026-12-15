@@ -822,8 +822,10 @@ func probeDownloadFrom(client *http.Client, src, maxBytes int, maxDuration time.
 
 const (
 	openVPNProbeGroupName   = "OPENVPN-PROBE"
-	openVPNBatchTimeoutMS   = 10000
-	openVPNBatchHandshakeTO = 15
+	openVPNBatchTimeoutMS   = 15000
+	openVPNBatchHandshakeTO = 25
+	openVPNBatchMaxSize     = 90
+	openVPNBatchWarmupMS    = 9000
 )
 
 // buildOpenVPNBatchYAML renders a single mihomo config containing frontProxiesYAML
@@ -930,21 +932,72 @@ func buildOpenVPNBatchYAML(frontProxiesYAML, frontName string, nodes []ProbeNode
 }
 
 func runBatchOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode, outcomes []ProbeOutcome) []ProbeOutcome {
-	failRest := func(err error) []ProbeOutcome {
+	// Mark unsupported UDP relays up front before handing TCP nodes to mihomo.
+	var tcpIdx []int
+	for i, n := range nodes {
+		if !openvpnTransportSupported(n.Proto) {
+			outcomes[i] = ProbeOutcome{NodeID: n.ID, Stage: "handshake", Err: errors.New("不支持 UDP 传输")}
+		} else {
+			tcpIdx = append(tcpIdx, i)
+		}
+	}
+	if len(tcpIdx) == 0 {
+		for i := range outcomes {
+			if outcomes[i].Stage == "" {
+				outcomes[i] = ProbeOutcome{NodeID: nodes[i].ID, Stage: "start", Err: errors.New("没有可测 OpenVPN 节点")}
+			}
+		}
+		return outcomes
+	}
+
+	okTotal := 0
+	doneCount := len(nodes) - len(tcpIdx)
+	for start := 0; start < len(tcpIdx); start += openVPNBatchMaxSize {
+		if ctx.Err() != nil {
+			break
+		}
+		end := start + openVPNBatchMaxSize
+		if end > len(tcpIdx) {
+			end = len(tcpIdx)
+		}
+		waveGlobal := tcpIdx[start:end]
+		waveNodes := make([]ProbeNode, len(waveGlobal))
+		for k, gi := range waveGlobal {
+			waveNodes[k] = nodes[gi]
+		}
+		waveOut := make([]ProbeOutcome, len(waveNodes))
+		okWave := runBatchOpenVPNWave(ctx, cfg, waveNodes, waveOut, len(nodes), doneCount)
+		okTotal += okWave
+		for k, gi := range waveGlobal {
+			outcomes[gi] = waveOut[k]
+		}
+		doneCount += len(waveGlobal)
+	}
+	for i := range outcomes {
+		if outcomes[i].Stage == "" {
+			stage, err := "handshake", errors.New("节点配置无法解析")
+			if ctx.Err() != nil {
+				stage, err = "start", ctx.Err()
+			}
+			outcomes[i] = ProbeOutcome{NodeID: nodes[i].ID, Stage: stage, Err: err}
+		}
+	}
+	if cfg.Progress != nil {
+		cfg.Progress(len(nodes), len(nodes), "")
+	}
+	cfg.Log(fmt.Sprintf("[probe] 单核批量延迟测试完成：%d/%d 个节点有响应", okTotal, len(tcpIdx)))
+	return outcomes
+}
+
+func runBatchOpenVPNWave(ctx context.Context, cfg ProbeConfig, nodes []ProbeNode, outcomes []ProbeOutcome, totalNodes, doneBefore int) int {
+	failRest := func(err error) int {
 		cfg.Log("[probe] " + err.Error())
 		for i := range outcomes {
 			if outcomes[i].Stage == "" {
 				outcomes[i] = ProbeOutcome{NodeID: nodes[i].ID, Stage: "start", Err: err}
 			}
 		}
-		return outcomes
-	}
-
-	// Mark unsupported UDP relays up front before handing TCP nodes to mihomo.
-	for i, n := range nodes {
-		if !openvpnTransportSupported(n.Proto) {
-			outcomes[i] = ProbeOutcome{NodeID: n.ID, Stage: "handshake", Err: errors.New("不支持 UDP 传输")}
-		}
+		return 0
 	}
 
 	mixedPort, err := freeTCPPort()
@@ -1009,17 +1062,17 @@ func runBatchOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNod
 	}
 
 	if cfg.Progress != nil {
-		cfg.Progress(0, len(nodes), "预热前置节点")
+		cfg.Progress(doneBefore, totalNodes, "预热前置节点")
 	}
 	if frontName != "" {
-		if d, werr := core.ProxyDelay(apiPort, frontName, probeHandshakeURL); werr == nil && d > 0 {
+		if d, werr := core.ProxyDelayTimeout(apiPort, frontName, probeHandshakeURL, openVPNBatchWarmupMS); werr == nil && d > 0 {
 			cfg.Log(fmt.Sprintf("[probe] 前置节点 %s 已就绪（%d ms），并发测试 %d 个 OpenVPN 节点…", frontName, d, len(nameToIdx)))
 		} else {
 			cfg.Log(fmt.Sprintf("[probe] 前置节点 %s 预热告警: %v（继续并发测速 %d 个节点）", frontName, werr, len(nameToIdx)))
 		}
 	}
 	if cfg.Progress != nil {
-		cfg.Progress(0, len(nodes), "并发测速中")
+		cfg.Progress(doneBefore, totalNodes, "并发测速中")
 	}
 
 	delays, derr := core.ProxyGroupDelay(apiPort, openVPNProbeGroupName, probeHandshakeURL, openVPNBatchTimeoutMS)
@@ -1050,14 +1103,8 @@ func runBatchOpenVPNProbe(ctx context.Context, cfg ProbeConfig, nodes []ProbeNod
 			}
 		}
 	}
-	for i := range outcomes {
-		if outcomes[i].Stage == "" {
-			outcomes[i] = ProbeOutcome{NodeID: nodes[i].ID, Stage: "handshake", Err: errors.New("节点配置无法解析")}
-		}
-	}
 	if cfg.Progress != nil {
-		cfg.Progress(len(nodes), len(nodes), "")
+		cfg.Progress(doneBefore+len(nodes), totalNodes, "")
 	}
-	cfg.Log(fmt.Sprintf("[probe] 单核批量延迟测试完成：%d/%d 个节点有响应", ok, len(nameToIdx)))
-	return outcomes
+	return ok
 }
