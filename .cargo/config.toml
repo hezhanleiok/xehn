@@ -1,0 +1,5 @@
+﻿# Linker fix: the default windows-gnu self-contained GNU ld produces binaries
+# that crash before main() on larger dependency graphs (tokio/gotatun, Slint).
+[target.x86_64-pc-windows-gnu]
+linker = "rust-lld"
+rustflags = ["-C", "linker-flavor=ld.lld"]

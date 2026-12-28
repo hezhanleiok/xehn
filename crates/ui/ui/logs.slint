@@ -1,0 +1,217 @@
+// Logs page: head actions (复制 / 导出 / 清空), one card with level pills and
+// keyword box, the log body, and the footer counts + log path. Geometry from
+// `gui_page_logs_windows.go`.
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { Icon, HeadButton } from "widgets.slint";
+
+export component LogsPage inherits Rectangle {
+    in property <string> log-path: "";
+    in property <bool> has-logs: false;
+    in property <int> info-count: 0;
+    in property <int> warn-count: 0;
+    in property <int> err-count: 0;
+    // Visible rows after the level filter (Go logLines()); parallel arrays so
+    // the painter stays a plain loop.
+    in property <int> tab: 0;
+    in property <[string]> log-times;
+    in property <[string]> log-tags;
+    in property <[int]> log-levels;
+    in property <[string]> log-msgs;
+    in-out property <string> log-query: "";
+    // Scroll model: total matching rows, rows that fit on screen, and how many
+    // lines the view is scrolled up from the newest (0 = follow live).
+    in property <int> log-total: 0;
+    in property <int> log-rows: 0;
+    in property <int> log-offset: 0;
+    callback tab-picked(idx: int);
+    callback logs-scrolled(delta-lines: int);
+    callback copy-clicked();
+    callback export-clicked();
+    callback clear-clicked();
+    callback query-changed(text: string);
+
+    background: transparent;
+
+    property <length> card-x: 26px;
+    property <length> card-w: root.width - 52px;
+    property <length> card-y: 97px;
+    property <length> card-h: min(root.height - 105px, 623px);
+    // Scrollbar geometry: track height, max scroll offset, thumb height.
+    property <length> sb-track-h: root.card-h - 74px;
+    property <int> sb-max-scroll: max(root.log-total - root.log-rows, 1);
+    property <length> sb-thumb-h: max(root.sb-track-h * (root.log-rows * 1.0 / root.log-total), 20px);
+    property <length> act-clear-x: root.width - 26px - 66px;
+    property <length> act-export-x: root.act-clear-x - 8px - 66px;
+    property <length> act-copy-x: root.act-export-x - 8px - 66px;
+
+    Text { x: 26px; y: 38px; width: 44px; height: 20px; text: Tr.pick(Tr.en, "日志", "Logs"); color: Theme.text; font-size: Theme.f-title; font-weight: 700; vertical-alignment: center; }
+    Text { x: 84px; y: 40px; width: root.width - 300px; height: 16px; text: Tr.pick(Tr.en, "最近 12000 行 · 自动滚动已开启", "Last 12,000 lines · Auto-scroll on"); color: Theme.faint; font-size: Theme.f-label; vertical-alignment: center; }
+    // Go: the three actions are only enabled when the log has lines; with an
+    // empty log they are painted in the faint colour.
+    HeadButton { x: root.act-copy-x; y: 36px; btn-w: 66px; label: Tr.pick(Tr.en, "复制", "Copy"); icon: "copy"; enabled: root.has-logs; clicked => { root.copy-clicked(); } }
+    HeadButton { x: root.act-export-x; y: 36px; btn-w: 66px; label: Tr.pick(Tr.en, "导出", "Export"); icon: "download"; enabled: root.has-logs; clicked => { root.export-clicked(); } }
+    HeadButton { x: root.act-clear-x; y: 36px; btn-w: 66px; label: Tr.pick(Tr.en, "清空", "Clear"); icon: "trash"; enabled: root.has-logs; clicked => { root.clear-clicked(); } }
+    Rectangle { x: 26px; y: 85px; width: root.width - 52px; height: 1px; background: Theme.line; }
+
+    Rectangle {
+        x: root.card-x; y: root.card-y;
+        width: root.card-w; height: root.card-h;
+        border-radius: Theme.radius-card;
+        background: Theme.card;
+        border-width: 1px; border-color: Theme.line2;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: Theme.shadow;
+    }
+
+    // Level pills
+    Rectangle {
+        x: root.card-x + 14px; y: root.card-y + 7px; width: 54px; height: 26px;
+        border-radius: 13px;
+        background: root.tab == 0 ? Theme.accent-soft : Theme.card;
+        border-width: root.tab == 0 ? 0px : 1px; border-color: Theme.line;
+        Text { width: 100%; height: 100%; text: Tr.pick(Tr.en, "全部", "All"); color: root.tab == 0 ? Theme.accent : Theme.dim; font-size: Theme.f-body; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea { mouse-cursor: pointer; clicked => { root.tab-picked(0); } }
+    }
+    Rectangle {
+        x: root.card-x + 14px + 54px + 8px; y: root.card-y + 7px; width: 54px; height: 26px;
+        border-radius: 13px;
+        background: root.tab == 1 ? Theme.accent-soft : Theme.card;
+        border-width: root.tab == 1 ? 0px : 1px; border-color: Theme.line;
+        Text { width: 100%; height: 100%; text: Tr.pick(Tr.en, "信息", "Info"); color: root.tab == 1 ? Theme.accent : Theme.dim; font-size: Theme.f-body; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea { mouse-cursor: pointer; clicked => { root.tab-picked(1); } }
+    }
+    Rectangle {
+        x: root.card-x + 14px + (54px + 8px) * 2; y: root.card-y + 7px; width: 54px; height: 26px;
+        border-radius: 13px;
+        background: root.tab == 2 ? Theme.accent-soft : Theme.card;
+        border-width: root.tab == 2 ? 0px : 1px; border-color: Theme.line;
+        Text { width: 100%; height: 100%; text: Tr.pick(Tr.en, "警告", "Warn"); color: root.tab == 2 ? Theme.accent : Theme.dim; font-size: Theme.f-body; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea { mouse-cursor: pointer; clicked => { root.tab-picked(2); } }
+    }
+    Rectangle {
+        x: root.card-x + 14px + (54px + 8px) * 3; y: root.card-y + 7px; width: 54px; height: 26px;
+        border-radius: 13px;
+        background: root.tab == 3 ? Theme.accent-soft : Theme.card;
+        border-width: root.tab == 3 ? 0px : 1px; border-color: Theme.line;
+        Text { width: 100%; height: 100%; text: Tr.pick(Tr.en, "错误", "Error"); color: root.tab == 3 ? Theme.accent : Theme.dim; font-size: Theme.f-body; horizontal-alignment: center; vertical-alignment: center; }
+        TouchArea { mouse-cursor: pointer; clicked => { root.tab-picked(3); } }
+    }
+    // Keyword box
+    Rectangle {
+        x: root.card-x + root.card-w - 14px - 200px; y: root.card-y + 6px; width: 200px; height: 28px;
+        border-radius: 6px;
+        background: Theme.input;
+        border-width: 1px; border-color: Theme.line;
+        Icon { x: 9px; y: 7px; width: 14px; height: 14px; kind: "search"; tint: Theme.faint; sw: 2.0px; }
+        if root.log-query == "" : Text {
+            x: 29px; y: 0; width: 160px; height: 28px;
+            text: Tr.pick(Tr.en, "筛选关键字", "Filter logs");
+            color: Theme.faint;
+            font-size: Theme.f-label;
+            vertical-alignment: center;
+        }
+        TextInput {
+            x: 29px; y: 5px; width: 164px; height: 18px;
+            text <=> root.log-query;
+            color: Theme.text;
+            font-size: Theme.f-label;
+            edited => { root.query-changed(root.log-query); }
+        }
+    }
+    Rectangle { x: root.card-x; y: root.card-y + 40px; width: root.card-w; height: 1px; background: Theme.line; }
+
+    // Log body (Go paintRunLog): newest rows from the top of the body; column
+    // grid time 78 + tag 48, then the message in mono. Level tags carry the
+    // tinted pill (INFO inset/dim, WARN warnSoft/warn, ERROR badSoft/bad).
+    if root.log-msgs.length == 0 : Text {
+        x: root.card-x + 14px;
+        y: root.card-y + 40px + (root.card-h - 70px) / 2 - 12px;
+        width: root.card-w - 28px;
+        height: 24px;
+        text: root.has-logs ? Tr.pick(Tr.en, "没有匹配的日志行", "No matching log lines") : Tr.pick(Tr.en, "暂无日志", "No logs yet");
+        color: Theme.faint;
+        font-size: Theme.f-body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    body-ta := TouchArea {
+        x: root.card-x; y: root.card-y + 41px;
+        width: root.card-w; height: root.card-h - 71px;
+        mouse-cursor: default;
+        scroll-event(e) => {
+            root.logs-scrolled(round((0.0 - (e.delta-y / 1px)) / 40.0));
+            return accept;
+        }
+    }
+    for msg[i] in root.log-msgs : Rectangle {
+        x: root.card-x; y: root.card-y + 44px + i * 26px;
+        width: root.card-w; height: 26px;
+        background: transparent;
+        Text {
+            x: 14px; y: 0; width: 78px; height: 26px;
+            text: root.log-times[i];
+            color: Theme.faint; font-family: Theme.font-mono; font-size: Theme.f-mono-m;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            x: 92px; y: 4px;
+            width: root.log-levels[i] == 2 ? 44px : 40px;
+            height: 18px;
+            border-radius: 4px;
+            background: root.log-levels[i] == 2 ? Theme.bad-soft : (root.log-levels[i] == 1 ? Theme.warn-soft : Theme.inset);
+            Text {
+                width: 100%; height: 100%;
+                text: root.log-tags[i];
+                color: root.log-levels[i] == 2 ? Theme.bad : (root.log-levels[i] == 1 ? Theme.warn : Theme.dim);
+                font-size: Theme.f-caption;
+                horizontal-alignment: center; vertical-alignment: center;
+            }
+        }
+        Text {
+            x: 140px; y: 0; width: parent.width - 154px; height: 26px;
+            text: msg;
+            color: root.log-levels[i] == 2 ? Theme.bad : Theme.text;
+            font-family: Theme.font-mono; font-size: Theme.f-mono-m;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    // Footer: counts + log path
+    Rectangle { x: root.card-x; y: root.card-y + root.card-h - 30px; width: root.card-w; height: 1px; background: Theme.line; }
+    Text {
+        x: root.card-x + 14px; y: root.card-y + root.card-h - 30px; width: 260px; height: 30px;
+        text: "INFO \{root.info-count} · WARN \{root.warn-count} · ERROR \{root.err-count}";
+        color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center;
+    }
+    Text {
+        x: root.card-x + 280px; y: root.card-y + root.card-h - 30px;
+        width: root.card-w - 294px; height: 30px;
+        text: root.log-path;
+        color: Theme.faint; font-size: Theme.f-caption;
+        horizontal-alignment: right; vertical-alignment: center;
+        overflow: elide;
+    }
+
+    // Scrollbar: track + thumb proportional to visible rows/total; scroll
+    // offset counts lines up from the newest row (Go logScroll).
+    if root.log-total > root.log-rows && root.log-rows > 0 : Rectangle {
+        x: 0; y: 0; width: 0; height: 0; background: transparent;
+        Rectangle {
+            x: root.card-x + root.card-w - 8px; y: root.card-y + 44px;
+            width: 3px; height: root.sb-track-h;
+            border-radius: 1.5px; background: Theme.line;
+        }
+        Rectangle {
+            x: root.card-x + root.card-w - 8px;
+            // Go: thumb runs top (oldest) to bottom (newest); log-offset counts
+            // lines up from the newest, so the track position is inverted.
+            y: root.card-y + 44px + (root.sb-track-h - root.sb-thumb-h) * ((root.sb-max-scroll - root.log-offset) * 1.0 / root.sb-max-scroll);
+            width: 3px; height: root.sb-thumb-h;
+            border-radius: 1.5px; background: Theme.faint;
+        }
+    }
+}

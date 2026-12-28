@@ -1,0 +1,25 @@
+// Runtime UI localization: `Tr.t("中文", "English")` returns the English text
+// when the app crate sets `Tr.en` (界面语言 = English). Bindings that call `t`
+// depend on `en`, so switching the language re-evaluates them immediately.
+
+export global Tr {
+    in-out property <bool> en: false;
+
+    pure public function pick(en: bool, zh: string, english: string) -> string {
+        en ? english : zh
+    }
+
+    // Node counts with English singular/plural ("1 node" / "5 nodes") and the
+    // Chinese "共 N 个节点" / "N 个节点" forms.
+    pure public function n-nodes(n: int, en: bool) -> string {
+        en ? (n == 1 ? "1 node" : "\{n} nodes") : "\{n} 个节点"
+    }
+
+    pure public function total-nodes(n: int, en: bool) -> string {
+        en ? (n == 1 ? "1 node" : "\{n} nodes") : "共 \{n} 个节点"
+    }
+
+    pure public function n-subs(n: int, en: bool) -> string {
+        en ? (n == 1 ? "1 subscription" : "\{n} subscriptions") : "\{n} 个订阅"
+    }
+}

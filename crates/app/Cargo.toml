@@ -1,0 +1,25 @@
+[package]
+name = "xehnext-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xehn"
+path = "src/main.rs"
+
+[dependencies]
+log.workspace = true
+serde_json.workspace = true
+slint.workspace = true
+xehnext-core = { path = "../core" }
+xehnext-ipc = { path = "../ipc" }
+xehnext-sys = { path = "../sys" }
+xehnext-ui = { path = "../ui" }
+
+[dev-dependencies]
+xcore = { path = "../../../xcore" }
+
+[lints]
+workspace = true

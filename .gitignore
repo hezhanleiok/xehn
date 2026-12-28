@@ -1,0 +1,13 @@
+﻿/target/
+/releases/
+/dist/xehn.exe
+/dist/core/*.exe
+/dist/core/*.dll
+/dist/core/*.dat
+/dist/core/*.metadb
+/dist/core/client.config
+/dist/core/cache.db
+*.log
+warpscout-account.json
+settings.json
+*.yaml.local

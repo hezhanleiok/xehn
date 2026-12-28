@@ -1,0 +1,84 @@
+// Modal text-input dialog for settings rows (mixed port / LAN auth / domain
+// lists / default node). The Go client uses a native Win32 input box here; this
+// is the self-drawn equivalent using the shell's panel/card tokens.
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+
+export component InputDialog inherits Rectangle {
+    in property <string> title;
+    in property <string> hint: "";
+    in property <string> error: "";
+    in-out property <string> value: "";
+    in property <string> confirm-label: Tr.pick(Tr.en, "保存", "Save");
+    callback save(text: string);
+    callback cancel();
+
+    width: 100%;
+    height: 100%;
+    background: transparent;
+
+    // Backdrop: clicking outside the card cancels.
+    TouchArea { mouse-cursor: default; clicked => { root.cancel(); } }
+
+    Rectangle {
+        x: (parent.width - 380px) / 2;
+        y: (parent.height - 190px) / 2;
+        width: 380px;
+        height: 190px;
+        border-radius: Theme.radius-panel;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.line2;
+        drop-shadow-blur: 20px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.shadow;
+
+        // Consume clicks on the card itself.
+        TouchArea { x: 0; y: 0; width: parent.width; height: parent.height; }
+
+        Text {
+            x: 20px; y: 16px; width: 340px; height: 22px;
+            text: root.title; color: Theme.text; font-size: Theme.f-row; font-weight: 700;
+            vertical-alignment: center; overflow: elide;
+        }
+        Text {
+            x: 20px; y: 42px; width: 340px; height: 16px;
+            text: root.hint; color: Theme.faint; font-size: Theme.f-caption;
+            vertical-alignment: center; overflow: elide;
+        }
+        Rectangle {
+            x: 20px; y: 70px; width: 340px; height: 36px;
+            border-radius: 7px;
+            background: Theme.input;
+            border-width: 1px;
+            border-color: inp.has-focus ? Theme.accent-line : Theme.line;
+            inp := TextInput {
+                x: 10px; y: 8px; width: 320px; height: 20px;
+                text <=> root.value;
+                color: Theme.text;
+                font-size: Theme.f-body;
+            }
+        }
+        if root.error != "" : Text {
+            x: 20px; y: 110px; width: 340px; height: 14px;
+            text: root.error; color: Theme.bad; font-size: Theme.f-caption;
+            vertical-alignment: center; overflow: elide;
+        }
+        Rectangle {
+            x: 380px - 20px - 76px - 84px; y: 142px; width: 76px; height: 32px;
+            border-radius: 7px;
+            background: c-ta.has-hover ? Theme.card-hover : Theme.card;
+            border-width: 1px; border-color: Theme.line;
+            Text { width: 100%; height: 100%; text: Tr.pick(Tr.en, "取消", "Cancel"); color: Theme.text; font-size: Theme.f-body; horizontal-alignment: center; vertical-alignment: center; }
+            c-ta := TouchArea { mouse-cursor: pointer; clicked => { root.cancel(); } }
+        }
+        Rectangle {
+            x: 380px - 20px - 76px; y: 142px; width: 76px; height: 32px;
+            border-radius: 7px;
+            background: s-ta.has-hover ? Theme.accent.with-alpha(0.9) : Theme.accent;
+            Text { width: 100%; height: 100%; text: root.confirm-label; color: Theme.accent-text; font-size: Theme.f-body; horizontal-alignment: center; vertical-alignment: center; }
+            s-ta := TouchArea { mouse-cursor: pointer; clicked => { root.save(root.value); } }
+        }
+    }
+}

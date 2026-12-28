@@ -1,0 +1,411 @@
+// Settings page: one scrolling column of grouped flat cards. Row height 50,
+// caption 16 + gap 8, group gap 20, card radius 10.5, control column 228/176/
+// 148/108 wide (Go: gui_page_settings_windows.go). Conditional rows follow the
+// Go `settingsGroups()`: 共享认证用户名/密码 when 局域网共享 is on, and a region
+// dropdown under each exit switch that is on.
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { Icon, Toggle, HeadButton } from "widgets.slint";
+import { ChoicePopup } from "choicepopup.slint";
+
+component SetRow inherits Rectangle {
+    in property <string> label;
+    in property <string> sub: "";
+    in property <string> kind: "toggle";
+    in property <string> value: "";
+    in property <bool> enabled: true;
+    in property <length> ctrl-w: 228px;
+    in property <bool> green: false;
+    in property <bool> divider: true;
+    in property <bool> open: false;
+    in-out property <bool> checked: false;
+    callback clicked();
+    callback toggled(bool);
+
+    width: 100%;
+    height: 50px;
+    background: transparent;
+
+    if root.divider : Rectangle {
+        x: 18px; y: 49px; width: root.width - 36px; height: 1px; background: Theme.line;
+    }
+    // Go paintSetRow: a label with a subtitle is centred as one block (17px
+    // label + 1px gap + 13px subtitle).
+    if root.sub == "" : Text {
+        x: 18px; y: 0;
+        width: root.width - 36px - root.ctrl-w - 24px;
+        height: 50px;
+        text: root.label;
+        color: (root.enabled || root.kind == "static") ? Theme.text : Theme.faint;
+        font-size: Theme.f-body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.sub != "" : Text {
+        x: 18px; y: 9.5px;
+        width: root.width - 36px - root.ctrl-w - 24px;
+        height: 17px;
+        text: root.label;
+        color: (root.enabled || root.kind == "static") ? Theme.text : Theme.faint;
+        font-size: Theme.f-body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.sub != "" : Text {
+        x: 18px; y: 27.5px;
+        width: root.width - 36px - root.ctrl-w - 24px;
+        height: 13px;
+        text: root.sub;
+        color: Theme.faint;
+        font-size: Theme.f-caption;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    if root.kind == "toggle" : Toggle {
+        x: root.width - 18px - 44px;
+        y: 12px;
+        checked <=> root.checked;
+        enabled: root.enabled;
+        toggled(v) => { root.toggled(v); }
+    }
+    if root.kind == "static" : Text {
+        x: root.width - 18px - root.ctrl-w;
+        y: 0;
+        width: root.ctrl-w;
+        height: 50px;
+        text: root.value;
+        color: root.green ? Theme.ok : Theme.dim;
+        font-size: Theme.f-body;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.kind == "select" || root.kind == "edit" : Rectangle {
+        x: root.width - 18px - root.ctrl-w;
+        y: 8px;
+        width: root.ctrl-w;
+        height: 34px;
+        border-radius: 7px;
+        background: Theme.input;
+        border-width: 1px;
+        border-color: (box-ta.has-hover && root.enabled) || root.open ? Theme.accent-line : transparent;
+        Text {
+            x: 10px; y: 0;
+            width: root.ctrl-w - 34px;
+            height: 34px;
+            text: root.value == "" ? "—" : root.value;
+            color: root.enabled ? Theme.text : Theme.faint;
+            font-size: Theme.f-body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.enabled && root.kind == "select" : Icon {
+            x: root.ctrl-w - 22px; y: 11px; width: 12px; height: 12px;
+            kind: "chevron"; tint: Theme.faint; sw: 1.8px;
+        }
+        if root.enabled && root.kind == "edit" : Icon {
+            x: root.ctrl-w - 22px; y: 10px; width: 13px; height: 13px;
+            kind: "edit"; tint: Theme.faint; sw: 1.8px;
+        }
+        box-ta := TouchArea {
+            mouse-cursor: root.enabled ? pointer : default;
+            clicked => { if (root.enabled) { root.clicked(); } }
+        }
+    }
+    if root.kind == "action" : Rectangle {
+        x: root.width - 18px - root.ctrl-w;
+        y: 8px;
+        width: root.ctrl-w;
+        height: 34px;
+        border-radius: 7px;
+        background: Theme.accent-soft;
+        Text {
+            width: 100%; height: 100%;
+            text: root.value;
+            color: root.enabled ? Theme.accent : Theme.faint;
+            font-size: Theme.f-body;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        TouchArea { mouse-cursor: pointer; clicked => { if (root.enabled) { root.clicked(); } } }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    background: transparent;
+
+    in-out property <bool> t-autostart: false;
+    in-out property <bool> t-autoconnect: false;
+    in-out property <bool> t-closetotray: true;
+    in-out property <bool> t-tun: false;
+    in-out property <bool> t-allowlan: false;
+    in-out property <bool> t-psiphon: false;
+    in-out property <bool> t-openvpn: false;
+    in property <string> active-proto: "";
+    // GOOL / MASQUE in MASQUE are chained protocols: exits are forbidden.
+    property <bool> exit-allowed: root.active-proto != "GOOL" && root.active-proto != "MASQUE in MASQUE";
+    in-out property <string> drop-open: "";
+    // Current choice indexes (Go settings model; Phase 2 demo defaults match
+    // the approved settings mock: light / 简体中文 / medium / IPv4 / 全局).
+    in-out property <int> theme-index: 0;
+    in-out property <int> lang-index: 0;
+    in-out property <int> font-index: 1;
+    in-out property <int> family-index: 0;
+    in-out property <int> preset-index: 2;
+    in-out property <int> rank-index: 0;
+    in-out property <int> region-index: 0;
+    in-out property <bool> geo-ready: false;
+    in-out property <string> vpn-region-label: Tr.pick(Tr.en, "自动选择", "Auto Select");
+    in-out property <string> psiphon-region-text: Tr.pick(Tr.en, "自动选择", "Auto Select");
+    in-out property <string> mixed-port-text: "7890";
+    in-out property <string> lan-user-text: "";
+    in-out property <string> lan-pass-text: "";
+    in-out property <string> domain-direct-text: "";
+    in-out property <string> domain-proxy-text: "";
+    in-out property <string> default-node-text: Tr.pick(Tr.en, "自动（延迟最低）", "Auto (lowest latency)");
+    property <string> theme-label: root.theme-index == 1 ? Tr.pick(Tr.en, "浅色 2", "Light 2") : (root.theme-index == 2 ? Tr.pick(Tr.en, "深色", "Dark") : (root.theme-index == 3 ? Tr.pick(Tr.en, "跟随系统", "System") : Tr.pick(Tr.en, "浅色", "Light")));
+    property <string> lang-label: root.lang-index == 1 ? "English" : Tr.pick(Tr.en, "简体中文", "Chinese (Simplified)");
+    property <string> fontscale-label: root.font-index == 0 ? Tr.pick(Tr.en, "小", "Small") : (root.font-index == 2 ? Tr.pick(Tr.en, "大", "Large") : Tr.pick(Tr.en, "中", "Medium"));
+    property <string> family-label: root.family-index == 1 ? Tr.pick(Tr.en, "仅 IPv6", "IPv6 Only") : (root.family-index == 2 ? Tr.pick(Tr.en, "IPv4 + IPv6（双栈）", "IPv4 + IPv6 (Dual Stack)") : Tr.pick(Tr.en, "仅 IPv4", "IPv4 Only"));
+    property <string> preset-label: root.preset-index == 0 ? Tr.pick(Tr.en, "绕过大陆", "Bypass China") : (root.preset-index == 1 ? Tr.pick(Tr.en, "黑名单", "Blacklist") : (root.preset-index == 3 ? Tr.pick(Tr.en, "直连", "Direct") : (root.preset-index == 4 ? Tr.pick(Tr.en, "自定义", "Custom") : Tr.pick(Tr.en, "全局", "Global"))));
+    property <string> rank-label: root.rank-index == 1 ? Tr.pick(Tr.en, "按速度选择", "By Speed") : Tr.pick(Tr.en, "按延迟选择", "By Latency");
+    property <string> preset-hint: root.preset-index == 0 && !root.geo-ready ? Tr.pick(Tr.en, "缺少 Geo 数据：点开「规则预设」选「绕过大陆」会自动下载", "Geo data missing: open Preset and choose Bypass China to download it")
+        : (root.preset-index == 0 ? Tr.pick(Tr.en, "国内站点与 IP 直连，其余流量走代理", "Direct for domestic sites and IPs; proxy everything else")
+        : (root.preset-index == 1 ? Tr.pick(Tr.en, "仅「代理域名」走代理，其余直连", "Only proxy domains use the proxy; everything else connects directly")
+        : (root.preset-index == 3 ? Tr.pick(Tr.en, "所有流量直连，不使用代理", "All traffic connects directly; no proxy")
+        : (root.preset-index == 4 ? Tr.pick(Tr.en, "代理域名走代理、直连域名绕过，其余走代理", "Proxy domains use the proxy, direct domains bypass it, all other traffic uses the proxy")
+        : Tr.pick(Tr.en, "所有流量走代理，域名列表不生效", "All traffic uses the proxy; domain lists are ignored")))));
+    property <string> rank-hint: root.rank-index == 1 ? Tr.pick(Tr.en, "速度优先：额外测速后选最快出口，首次连接多花几秒", "Speed first: run an extra speed test for the fastest exit (adds a few seconds on first connect)") : Tr.pick(Tr.en, "延迟优先：扫描完端点即用，连接最快", "Latency first: use the first scanned endpoint, fastest connect");
+    property <bool> v6-ok: !((root.t-psiphon || root.t-openvpn) && root.exit-allowed);
+
+    // ---- Dropdown placement (Go popupBelow / popupPlace on the control rect)
+    property <float> drop-row-y-f: root.drop-open == "theme" ? 174.0
+        : root.drop-open == "lang" ? 224.0
+        : root.drop-open == "fontscale" ? 274.0
+        : root.drop-open == "family" ? 368.0
+        : root.drop-open == "region" ? (root.card-exit-y / 1px) + 50.0
+        : root.drop-open == "preset" ? (root.card-route-y / 1px) + 50.0
+        : root.drop-open == "rank" ? (root.card-engine-y / 1px)
+        : 0.0;
+    property <float> drop-ctrl-w-f: root.drop-open == "fontscale" ? 108.0
+        : (root.drop-open == "family" || root.drop-open == "rank" || root.drop-open == "region" ? 176.0 : 148.0);
+    property <float> drop-ph-f: root.drop-open == "theme" ? 144.0
+        : root.drop-open == "lang" ? 78.0
+        : root.drop-open == "fontscale" ? 132.0
+        : root.drop-open == "family" ? 120.0
+        : root.drop-open == "preset" ? 154.5
+        : root.drop-open == "rank" ? 92.0
+        : 454.0;
+    property <float> drop-x-f: (root.width / 1px) - 18.0 - root.drop-ctrl-w-f;
+    // Flickable content-y is negative when scrolled down: add it (not
+    // subtract) to convert a content row into a window coordinate.
+    property <float> drop-ay-f: 97.0 + root.drop-row-y-f + (flick.content-y / 1px) + 8.0;
+    property <float> drop-below-f: root.drop-ay-f + 34.0 + 6.0;
+    property <float> drop-above-f: root.drop-ay-f - 6.0 - root.drop-ph-f;
+    property <float> drop-y-f: root.drop-below-f + root.drop-ph-f <= (root.height / 1px) - 8.0
+        ? root.drop-below-f
+        : (root.drop-above-f >= 4.0
+            ? root.drop-above-f
+            : max((root.height / 1px) - 8.0 - root.drop-ph-f, 4.0));
+    // Opens/closes the 出口地区 picker (owned by MainWindow as an overlay);
+    // anchor is the window-space rectangle of the row's select control.
+    callback vpn-region-toggled(open: bool, ax: length, ay: length, mode: string);
+    callback vpn-picker-dismiss();
+    callback settings-changed();
+    callback geo-download();
+    callback edit-requested(field: string);
+
+    property <length> card-x: 26px;
+    property <length> card-w: root.width - 52px;
+    property <length> card-net-y: 368px;
+    property <length> net-h: root.t-allowlan ? 300px : 200px;
+    property <length> card-exit-y: root.card-net-y + root.net-h + 20px + 24px;
+    property <length> exit-h: 100px + ((root.t-psiphon && root.exit-allowed) ? 50px : 0px) + ((root.t-openvpn && root.exit-allowed) ? 50px : 0px);
+    property <length> card-route-y: root.card-exit-y + root.exit-h + 20px + 24px;
+    property <length> card-engine-y: root.card-route-y + 250px + 20px + 24px;
+    property <length> ovpn-row-y: root.card-exit-y + ((root.t-psiphon && root.exit-allowed) ? 100px : 50px);
+    property <length> vpn-row-y: root.ovpn-row-y + 50px;
+    property <length> vpn-anchor-x: 208px + root.card-x + root.card-w - 18px - 176px;
+    property <length> vpn-anchor-y: 97px + root.vpn-row-y + flick.content-y + 8px;
+    property <length> psiphon-anchor-y: 97px + root.card-exit-y + 50px + flick.content-y + 8px;
+
+    property <float> content-h-f: (root.card-engine-y + 200px) / 1px;
+    property <float> body-h-f: max((root.height / 1px) - 105.0, 160.0);
+    property <float> track-h-f: root.body-h-f - 4.0;
+    property <float> max-scroll-f: max(root.content-h-f - root.body-h-f, 0.0);
+    property <float> thumb-h-f: max(root.track-h-f * root.body-h-f / root.content-h-f, 42.0);
+    property <float> thumb-y-f: 99.0 + (root.max-scroll-f > 0.0
+        ? (min(-flick.content-y / 1px, root.max-scroll-f) / root.max-scroll-f) * (root.track-h-f - root.thumb-h-f)
+        : 0.0);
+
+    // ---- Page head -------------------------------------------------------
+    Text { x: 26px; y: 38px; width: 44px; height: 20px; text: Tr.pick(Tr.en, "设置", "Settings"); color: Theme.text; font-size: Theme.f-title; font-weight: 700; vertical-alignment: center; }
+    Text { x: 84px; y: 40px; width: 200px; height: 16px; text: Tr.pick(Tr.en, "改动即时保存", "Changes save instantly"); color: Theme.faint; font-size: Theme.f-label; vertical-alignment: center; }
+    HeadButton { x: root.width - 26px - 104px; y: 38px; btn-w: 104px; btn-h: 32px; label: Tr.pick(Tr.en, "恢复默认", "Restore Defaults"); icon: "refresh"; }
+    Rectangle { x: 26px; y: 85px; width: root.width - 52px; height: 1px; background: Theme.line; }
+
+    // ---- Scrolling body --------------------------------------------------
+    flick := Flickable {
+        x: 26px;
+        y: 97px;
+        width: root.width - 52px;
+        height: root.height - 105px;
+        content-width: self.width;
+        content-height: root.content-h-f * 1px;
+
+        // 常规
+        Text { x: 2px; y: 0; width: root.card-w - 4px; height: 16px; text: Tr.pick(Tr.en, "常规", "General"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
+        Rectangle { x: 0; y: 24px; width: root.card-w; height: 300px; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
+        SetRow { x: 0; y: 24px; width: root.card-w; label: Tr.pick(Tr.en, "开机自动启动", "Start with Windows"); kind: "toggle"; checked <=> root.t-autostart; toggled(v) => { root.settings-changed(); } }
+        SetRow { x: 0; y: 74px; width: root.card-w; label: Tr.pick(Tr.en, "启动即连接", "Connect on launch"); kind: "toggle"; checked <=> root.t-autoconnect; toggled(v) => { root.settings-changed(); } }
+        SetRow { x: 0; y: 124px; width: root.card-w; label: Tr.pick(Tr.en, "关闭时最小化到托盘", "Minimize to tray on close"); kind: "toggle"; checked <=> root.t-closetotray; toggled(v) => { root.settings-changed(); } }
+        SetRow { x: 0; y: 174px; width: root.card-w; label: Tr.pick(Tr.en, "界面主题", "Theme"); kind: "select"; value: root.theme-label; ctrl-w: 148px; open: root.drop-open == "theme"; clicked => { root.drop-open = root.drop-open == "theme" ? "" : "theme"; root.vpn-picker-dismiss(); } }
+        SetRow { x: 0; y: 224px; width: root.card-w; label: Tr.pick(Tr.en, "界面语言", "Language"); kind: "select"; value: root.lang-label; ctrl-w: 148px; open: root.drop-open == "lang"; clicked => { root.drop-open = root.drop-open == "lang" ? "" : "lang"; root.vpn-picker-dismiss(); } }
+        SetRow { x: 0; y: 274px; width: root.card-w; label: Tr.pick(Tr.en, "界面字号", "Font Size"); kind: "select"; value: root.fontscale-label; ctrl-w: 108px; divider: false; open: root.drop-open == "fontscale"; clicked => { root.drop-open = root.drop-open == "fontscale" ? "" : "fontscale"; root.vpn-picker-dismiss(); } }
+
+        // 网络
+        Text { x: 2px; y: 344px; width: root.card-w - 4px; height: 16px; text: Tr.pick(Tr.en, "网络", "Network"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
+        Rectangle { x: 0; y: root.card-net-y; width: root.card-w; height: root.net-h; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
+        SetRow { x: 0; y: 368px; width: root.card-w; label: Tr.pick(Tr.en, "IP 协议", "IP Protocol"); kind: "select"; value: root.family-label; ctrl-w: 176px; sub: root.t-psiphon || root.t-openvpn ? Tr.pick(Tr.en, "叠加出口仅支持 IPv4", "Stacked exits support IPv4 only") : ""; enabled: root.v6-ok; open: root.drop-open == "family"; clicked => { root.drop-open = root.drop-open == "family" ? "" : "family"; root.vpn-picker-dismiss(); } }
+        SetRow { x: 0; y: 418px; width: root.card-w; label: Tr.pick(Tr.en, "TUN 模式", "TUN Mode"); kind: "toggle"; checked <=> root.t-tun; toggled(v) => { root.settings-changed(); } }
+        SetRow { x: 0; y: 468px; width: root.card-w; label: Tr.pick(Tr.en, "混合端口", "Mixed Port"); kind: "edit"; value: root.mixed-port-text; ctrl-w: 148px; clicked => { root.edit-requested("mixed_port"); } }
+        SetRow { x: 0; y: 518px; width: root.card-w; label: Tr.pick(Tr.en, "局域网共享", "LAN Sharing"); kind: "toggle"; checked <=> root.t-allowlan; divider: root.t-allowlan; toggled(v) => { root.settings-changed(); } }
+        if root.t-allowlan : SetRow { x: 0; y: 568px; width: root.card-w; label: Tr.pick(Tr.en, "共享认证用户名", "Shared Auth Username"); sub: Tr.pick(Tr.en, "留空不验证", "Leave blank for no auth"); kind: "edit"; value: root.lan-user-text; ctrl-w: 228px; clicked => { root.edit-requested("lan_user"); } }
+        if root.t-allowlan : SetRow { x: 0; y: 618px; width: root.card-w; label: Tr.pick(Tr.en, "共享认证密码", "Shared Auth Password"); sub: Tr.pick(Tr.en, "留空不验证", "Leave blank for no auth"); kind: "edit"; value: root.lan-pass-text; ctrl-w: 228px; divider: false; clicked => { root.edit-requested("lan_pass"); } }
+
+        // 出口
+        Text { x: 2px; y: root.card-exit-y - 24px; width: root.card-w - 4px; height: 16px; text: Tr.pick(Tr.en, "出口", "Exit"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
+        Rectangle { x: 0; y: root.card-exit-y; width: root.card-w; height: root.exit-h; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
+        SetRow { x: 0; y: root.card-exit-y; width: root.card-w; label: Tr.pick(Tr.en, "Psiphon 出口", "Psiphon Exit"); kind: "toggle"; enabled: root.exit-allowed; sub: root.exit-allowed ? "" : Tr.pick(Tr.en, "GOOL / MASQUE in MASQUE does not use exits", "GOOL / MASQUE in MASQUE 不使用出口"); checked <=> root.t-psiphon; toggled(v) => { if (v) { root.t-openvpn = false; } root.settings-changed(); } }
+        if root.t-psiphon && root.exit-allowed : SetRow {
+            x: 0; y: root.card-exit-y + 50px; width: root.card-w;
+            label: Tr.pick(Tr.en, "赛风出口地区", "Psiphon Exit Region"); kind: "select";
+            value: root.psiphon-region-text; ctrl-w: 176px;
+            open: root.drop-open == "psiphonregion";
+            clicked => {
+                root.drop-open = root.drop-open == "psiphonregion" ? "" : "psiphonregion";
+                root.vpn-region-toggled(root.drop-open == "psiphonregion", root.vpn-anchor-x, root.psiphon-anchor-y, "psiphon");
+            }
+        }
+        SetRow { x: 0; y: root.ovpn-row-y; width: root.card-w; label: Tr.pick(Tr.en, "OpenVPN 出口", "OpenVPN Exit"); kind: "toggle"; enabled: root.exit-allowed; sub: root.exit-allowed ? "" : Tr.pick(Tr.en, "GOOL / MASQUE in MASQUE does not use exits", "GOOL / MASQUE in MASQUE 不使用出口"); checked <=> root.t-openvpn; divider: root.t-openvpn; toggled(v) => { if (v) { root.t-psiphon = false; } root.settings-changed(); } }
+        if root.t-openvpn && root.exit-allowed : SetRow {
+            x: 0; y: root.vpn-row-y; width: root.card-w;
+            label: Tr.pick(Tr.en, "OpenVPN 出口地区", "OpenVPN Exit Region"); kind: "select"; value: root.vpn-region-label; ctrl-w: 176px;
+            open: root.drop-open == "vpnregion";
+            divider: false;
+            clicked => {
+                root.drop-open = root.drop-open == "vpnregion" ? "" : "vpnregion";
+                root.vpn-region-toggled(root.drop-open == "vpnregion", root.vpn-anchor-x, root.vpn-anchor-y, "openvpn");
+            }
+        }
+
+        // DNS 与分流
+        Text { x: 2px; y: root.card-route-y - 24px; width: root.card-w - 4px; height: 16px; text: Tr.pick(Tr.en, "DNS 与分流", "DNS & Routing"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
+        Rectangle { x: 0; y: root.card-route-y; width: root.card-w; height: 250px; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
+        SetRow { x: 0; y: root.card-route-y; width: root.card-w; label: Tr.pick(Tr.en, "DNS 防泄漏", "DNS Leak Protection"); kind: "static"; value: Tr.pick(Tr.en, "已内置启用", "Built-in and enabled"); green: true; ctrl-w: 176px; }
+        SetRow { x: 0; y: root.card-route-y + 50px; width: root.card-w; label: Tr.pick(Tr.en, "分流规则", "Routing Rules"); kind: "select"; value: root.preset-label; ctrl-w: 148px; sub: root.preset-hint; open: root.drop-open == "preset"; clicked => { root.drop-open = root.drop-open == "preset" ? "" : "preset"; root.vpn-picker-dismiss(); } }
+        SetRow { x: 0; y: root.card-route-y + 100px; width: root.card-w; label: Tr.pick(Tr.en, "直连域名", "Direct Domains"); kind: "edit"; value: root.domain-direct-text; ctrl-w: 228px; clicked => { root.edit-requested("domain_direct"); } enabled: root.preset-index != 2 && root.preset-index != 3 && root.preset-index != 1; }
+        SetRow { x: 0; y: root.card-route-y + 150px; width: root.card-w; label: Tr.pick(Tr.en, "代理域名", "Proxy Domains"); kind: "edit"; value: root.domain-proxy-text; ctrl-w: 228px; clicked => { root.edit-requested("domain_proxy"); } enabled: root.preset-index != 2 && root.preset-index != 3; }
+        SetRow { x: 0; y: root.card-route-y + 200px; width: root.card-w; label: Tr.pick(Tr.en, "QUIC 拦截", "Block QUIC"); kind: "static"; value: Tr.pick(Tr.en, "已内置启用", "Built-in and enabled"); green: true; ctrl-w: 176px; divider: false; }
+
+        // 协议引擎
+        Text { x: 2px; y: root.card-engine-y - 24px; width: root.card-w - 4px; height: 16px; text: Tr.pick(Tr.en, "协议引擎", "Protocol Engine"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
+        Rectangle { x: 0; y: root.card-engine-y; width: root.card-w; height: 200px; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
+        SetRow { x: 0; y: root.card-engine-y; width: root.card-w; label: Tr.pick(Tr.en, "端点选择", "Endpoint Selection"); kind: "select"; value: root.rank-label; ctrl-w: 176px; sub: root.rank-hint; open: root.drop-open == "rank"; clicked => { root.drop-open = root.drop-open == "rank" ? "" : "rank"; root.vpn-picker-dismiss(); } }
+        SetRow { x: 0; y: root.card-engine-y + 50px; width: root.card-w; label: Tr.pick(Tr.en, "默认节点", "Default Node"); kind: "edit"; value: root.default-node-text; ctrl-w: 228px; clicked => { root.edit-requested("default_node"); } }
+        SetRow { x: 0; y: root.card-engine-y + 100px; width: root.card-w; label: Tr.pick(Tr.en, "内核版本", "Core Version"); kind: "static"; value: Tr.pick(Tr.en, "未探测", "Not probed"); ctrl-w: 176px; }
+        SetRow { x: 0; y: root.card-engine-y + 150px; width: root.card-w; label: Tr.pick(Tr.en, "检查内核更新", "Check Core Updates"); kind: "action"; value: Tr.pick(Tr.en, "检查", "Check"); ctrl-w: 228px; divider: false; }
+    }
+
+    // Scrollbar on the outer margin (4px bar, Go paintSetScrollbar).
+    if root.max-scroll-f > 0.0 : Rectangle {
+        x: root.width - 12px;
+        y: 99px;
+        width: 4px;
+        height: root.track-h-f * 1px;
+        border-radius: 2px;
+        background: Theme.line.with-alpha(0.5);
+    }
+    if root.max-scroll-f > 0.0 : Rectangle {
+        x: root.width - 12px;
+        y: root.thumb-y-f * 1px;
+        width: 4px;
+        height: root.thumb-h-f * 1px;
+        border-radius: 2px;
+        background: Theme.accent.with-alpha(0.32);
+    }
+
+    // Click outside any dropdown closes it (and any VpnPicker overlay).
+    if root.drop-open != "" : Rectangle {
+        x: 0; y: 0; width: root.width; height: root.height;
+        background: transparent;
+        TouchArea { mouse-cursor: default; clicked => { root.drop-open = ""; root.vpn-picker-dismiss(); } }
+    }
+    // ---- Dropdown popups (window-space placement via computed drop-* props)
+    if root.drop-open == "theme" : ChoicePopup {
+        x: root.drop-x-f * 1px; y: root.drop-y-f * 1px; width: 148px; height: root.drop-ph-f * 1px;
+        row-h: 33.0;
+        labels: [Tr.pick(Tr.en, "浅色", "Light"), Tr.pick(Tr.en, "浅色 2", "Light 2"), Tr.pick(Tr.en, "深色", "Dark"), Tr.pick(Tr.en, "跟随系统", "System")];
+        hints: [Tr.pick(Tr.en, "始终使用浅色界面", "Always use the light theme"), Tr.pick(Tr.en, "柔和蓝白渐变主题", "Soft blue-white gradient"), Tr.pick(Tr.en, "始终使用深色界面", "Always use the dark theme"), Tr.pick(Tr.en, "跟随系统主题", "Follow Windows theme")];
+        icons: ["sun", "sun", "moon", "monitor"];
+        selected: root.theme-index;
+        picked(idx) => { root.theme-index = idx; root.drop-open = ""; root.settings-changed(); }
+    }
+    if root.drop-open == "lang" : ChoicePopup {
+        x: root.drop-x-f * 1px; y: root.drop-y-f * 1px; width: 148px; height: root.drop-ph-f * 1px;
+        row-h: 33.0;
+        labels: [Tr.pick(Tr.en, "简体中文", "Chinese (Simplified)"), "English"];
+        hints: ["Chinese (Simplified)", Tr.pick(Tr.en, "英语", "English")];
+        selected: root.lang-index;
+        picked(idx) => { root.lang-index = idx; root.drop-open = ""; root.settings-changed(); }
+    }
+    if root.drop-open == "fontscale" : ChoicePopup {
+        x: root.drop-x-f * 1px; y: root.drop-y-f * 1px; width: 108px; height: root.drop-ph-f * 1px;
+        row-h: 40.0;
+        labels: [Tr.pick(Tr.en, "小", "Small"), Tr.pick(Tr.en, "中", "Medium"), Tr.pick(Tr.en, "大", "Large")];
+        selected: root.font-index;
+        use-check: true;
+        label-x: 8px;
+        picked(idx) => { root.font-index = idx; root.drop-open = ""; root.settings-changed(); }
+    }
+    if root.drop-open == "family" : ChoicePopup {
+        x: root.drop-x-f * 1px; y: root.drop-y-f * 1px; width: 176px; height: root.drop-ph-f * 1px;
+        row-h: 36.0;
+        labels: [Tr.pick(Tr.en, "仅 IPv4", "IPv4 Only"), Tr.pick(Tr.en, "仅 IPv6", "IPv6 Only"), Tr.pick(Tr.en, "IPv4 + IPv6（双栈）", "IPv4 + IPv6 (Dual Stack)")];
+        notes: ["", root.v6-ok ? "" : (root.t-psiphon || root.t-openvpn ? Tr.pick(Tr.en, "出口仅 IPv4", "Exit supports IPv4 only") : Tr.pick(Tr.en, "协议不支持", "Protocol not supported")), root.v6-ok ? "" : (root.t-psiphon || root.t-openvpn ? Tr.pick(Tr.en, "出口仅 IPv4", "Exit supports IPv4 only") : Tr.pick(Tr.en, "协议不支持", "Protocol not supported"))];
+        enabled: [true, root.v6-ok, root.v6-ok];
+        selected: root.family-index;
+        picked(idx) => { root.family-index = idx; root.drop-open = ""; root.settings-changed(); }
+    }
+    if root.drop-open == "preset" : ChoicePopup {
+        x: root.drop-x-f * 1px; y: root.drop-y-f * 1px; width: 148px; height: root.drop-ph-f * 1px;
+        row-h: 28.5;
+        labels: [Tr.pick(Tr.en, "绕过大陆", "Bypass China"), Tr.pick(Tr.en, "黑名单", "Blacklist"), Tr.pick(Tr.en, "全局", "Global"), Tr.pick(Tr.en, "直连", "Direct"), Tr.pick(Tr.en, "自定义", "Custom")];
+        notes: [root.geo-ready ? "" : Tr.pick(Tr.en, "缺少 Geo · 点击下载", "Geo missing · Click to download"), "", "", "", ""];
+        note-accent: true;
+        selected: root.preset-index;
+        picked(idx) => {
+            // Bypass China needs geosite.dat + geoip.metadb: instead of saving
+            // a preset the core cannot parse, clicking it downloads the rules
+            // (progress in the log page) and applies bypass once ready.
+            if (idx == 0 && !root.geo-ready) {
+                root.drop-open = "";
+                root.geo-download();
+            } else {
+                root.preset-index = idx;
+                root.drop-open = "";
+                root.settings-changed();
+            }
+        }
+    }
+    if root.drop-open == "rank" : ChoicePopup {
+        x: root.drop-x-f * 1px; y: root.drop-y-f * 1px; width: 176px; height: root.drop-ph-f * 1px;
+        row-h: 40.0;
+        labels: [Tr.pick(Tr.en, "按延迟选择", "By Latency"), Tr.pick(Tr.en, "按速度选择", "By Speed")];
+        hints: [Tr.pick(Tr.en, "扫描端点后直接用延迟最低的，连接最快", "Scan endpoints and use the lowest-latency one; fastest connect"), Tr.pick(Tr.en, "额外做一次测速，选实际吞吐最高的出口", "Run an extra speed test and pick the highest-throughput exit")];
+        selected: root.rank-index;
+        picked(idx) => { root.rank-index = idx; root.drop-open = ""; root.settings-changed(); }
+    }
+}

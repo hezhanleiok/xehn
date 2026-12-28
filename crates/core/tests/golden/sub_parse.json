@@ -1,0 +1,698 @@
+{
+  "corpus": [
+    {
+      "name": "clash_yaml",
+      "input": "port: 7890\nallow-lan: false\nproxies:\n  - name: \"🇺🇸 US-443-WS\"\n    type: \"VLESS\"\n    server: us.example.com\n    port: 443\n    uuid: 11111111-2222-3333-4444-555555555555\n    network: ws\n    tls: true\n    servername: cdn.example.com\n    ws-opts:\n      path: /ws\n      headers:\n        Host: cdn.example.com\n    dialer-proxy: \"WARP\"\n    interface-name: eth0\n    unknown-field: nope\n  - name: \"日本 东京 01\"\n    type: trojan\n    server: jp.example.com\n    port: \"443\"\n    password: secret\n    udp: \"true\"\n    alpn:\n      - h2\n      - http/1.1\n    skip-cert-verify: \"0\"\n  - name: \"direct\"\n    type: ss\n    server: reserved.example.com\n    port: 8388\n    cipher: aes-256-gcm\n    password: pw\n    plugin: obfs\n    plugin-opts:\n      mode: tls\n      host: obfs.example.com\n  - name: \"重复节点\"\n    type: socks5\n    server: dup1.example.com\n    port: 1080\n  - name: \"重复节点\"\n    type: socks5\n    server: dup2.example.com\n    port: 1080\n  - name: \"A very long node name that will definitely exceed the forty eight character limit for names and be truncated\"\n    type: http\n    server: long.example.com\n    port: 8080\n    tls: false\n  - name: \"\"\n    type: ss\n    server: noname.example.com\n    port: 443\n    cipher: aes-128-gcm\n    password: x\n",
+      "source": "yaml",
+      "proxies": [
+        {
+          "cc": "US",
+          "fields": {
+            "network": "ws",
+            "port": 443,
+            "server": "us.example.com",
+            "servername": "cdn.example.com",
+            "tls": true,
+            "uuid": "11111111-2222-3333-4444-555555555555",
+            "ws-opts": {
+              "headers": {
+                "Host": "cdn.example.com"
+              },
+              "path": "/ws"
+            }
+          },
+          "name": "US-443-WS",
+          "type": "vless"
+        },
+        {
+          "cc": "JP",
+          "fields": {
+            "alpn": [
+              "h2",
+              "http/1.1"
+            ],
+            "password": "secret",
+            "port": "443",
+            "server": "jp.example.com",
+            "skip-cert-verify": "0",
+            "udp": "true"
+          },
+          "name": "日本 东京 01",
+          "type": "trojan"
+        },
+        {
+          "cc": "",
+          "fields": {
+            "cipher": "aes-256-gcm",
+            "password": "pw",
+            "plugin": "obfs",
+            "plugin-opts": {
+              "host": "obfs.example.com",
+              "mode": "tls"
+            },
+            "port": 8388,
+            "server": "reserved.example.com"
+          },
+          "name": "direct-2",
+          "type": "ss"
+        },
+        {
+          "cc": "",
+          "fields": {
+            "port": 1080,
+            "server": "dup1.example.com"
+          },
+          "name": "重复节点",
+          "type": "socks5"
+        },
+        {
+          "cc": "",
+          "fields": {
+            "port": 1080,
+            "server": "dup2.example.com"
+          },
+          "name": "重复节点-2",
+          "type": "socks5"
+        },
+        {
+          "cc": "",
+          "fields": {
+            "port": 8080,
+            "server": "long.example.com",
+            "tls": false
+          },
+          "name": "A very long node name that will definitely e",
+          "type": "http"
+        },
+        {
+          "cc": "",
+          "fields": {
+            "cipher": "aes-128-gcm",
+            "password": "x",
+            "port": 443,
+            "server": "noname.example.com"
+          },
+          "name": "noname.example.com",
+          "type": "ss"
+        }
+      ]
+    },
+    {
+      "name": "base64_list",
+      "input": "c3M6Ly9ZV1Z6TFRFeU9DMW5ZMjA2YzJsd1VHRnpjdz09QDkuOS45Ljk6ODQ0MyMlRjAlOUYlODclQkElRjAlOUYlODclQjglMjBVUy1MQS1TUwpzczovL2Flcy0yNTYtZ2NtOnBsYWluJTQwcGFzc0AxMC4wLjAuMTo0NDM/cGx1Z2luPW9iZnMtbG9jYWwlM0JvYmZzJTNEaHR0cCUzQm9iZnMtaG9zdCUzRGV4YW1wbGUuY29tI1NTJTIwUGx1Z2luCnZtZXNzOi8vZXlKMklqb2lNaUlzSW5Ceklqb2k4SitIci9DZmg3VWdTbEF0VmsxbGMzTXRNREVpTENKaFpHUWlPaUpxY0M1bGVHRnRjR3hsTG1OdmJTSXNJbkJ2Y25RaU9pSTBORE1pTENKcFpDSTZJakV4TVRFeE1URXhMVEl5TWpJdE16TXpNeTAwTkRRMExUVTFOVFUxTlRVMU5UVTFOU0lzSW1GcFpDSTZJakFpTENKelkza2lPaUpoZFhSdklpd2libVYwSWpvaWQzTWlMQ0owZVhCbElqb2libTl1WlNJc0ltaHZjM1FpT2lKalpHNHVaWGhoYlhCc1pTNWpiMjBpTENKd1lYUm9Jam9pTDNkeklpd2lkR3h6SWpvaWRHeHpJaXdpYzI1cElqb2lZMlJ1TG1WNFlXMXdiR1V1WTI5dElpd2lZV3h3YmlJNkltZ3lMR2gwZEhBdk1TNHhJaXdpWm5BaU9pSmphSEp2YldVaWZRPT0Kdmxlc3M6Ly9iYmJiYmJiYi1jY2NjLWRkZGQtZWVlZS1mZmZmZmZmZmZmZmZAd3MuZXhhbXBsZS5jb206NDQzP3R5cGU9d3MmcGF0aD0lMkZ2bGVzc3dzJmhvc3Q9Y2RuMi5leGFtcGxlLmNvbSZzZWN1cml0eT10bHMmc25pPWNkbjIuZXhhbXBsZS5jb20mZnA9ZmlyZWZveCZoZWFkZXI9MCNISy1XZWJTb2NrZXQKdHJvamFuOi8vdHJvamFuUGFzc0B0cm9qYW4uZXhhbXBsZS5jb206NDQzP3NuaT10cm9qYW4uZXhhbXBsZS5jb20mdHlwZT13cyZwYXRoPSUyRnRqJmhvc3Q9dGpob3N0LmV4YW1wbGUuY29tJmFsbG93SW5zZWN1cmU9MSMlRTYlOTclQTUlRTYlOUMlQUMlMjBUcm9qYW4Kbm90LWEtdXJpCmh0dHA6Ly9wbGFpbnVzZXI6cGxhaW5wYXNzQGh0dHAyLmV4YW1wbGUuY29tOjgwODA/dGxzPTAjSFRUUCUyMFByb3h5Cg==",
+      "source": "base64",
+      "proxies": [
+        {
+          "cc": "US",
+          "fields": {
+            "cipher": "aes-128-gcm",
+            "password": "sipPass",
+            "port": 8443,
+            "server": "9.9.9.9"
+          },
+          "name": "US-LA-SS",
+          "type": "ss"
+        },
+        {
+          "cc": "",
+          "fields": {
+            "cipher": "aes-256-gcm",
+            "password": "plain@pass",
+            "plugin": "obfs-local",
+            "plugin-opts": {
+              "obfs": "http",
+              "obfs-host": "example.com"
+            },
+            "port": 443,
+            "server": "10.0.0.1"
+          },
+          "name": "SS Plugin",
+          "type": "ss"
+        },
+        {
+          "cc": "JP",
+          "fields": {
+            "alpn": [
+              "h2",
+              "http/1.1"
+            ],
+            "alterId": 0,
+            "cipher": "auto",
+            "client-fingerprint": "chrome",
+            "host": "cdn.example.com",
+            "network": "ws",
+            "path": "/ws",
+            "port": 443,
+            "server": "jp.example.com",
+            "servername": "cdn.example.com",
+            "tls": true,
+            "uuid": "11111111-2222-3333-4444-555555555555"
+          },
+          "name": "JP-VMess-01",
+          "type": "vmess"
+        },
+        {
+          "cc": "HK",
+          "fields": {
+            "client-fingerprint": "firefox",
+            "headers": "0",
+            "network": "ws",
+            "port": 443,
+            "server": "ws.example.com",
+            "servername": "cdn2.example.com",
+            "sni": "cdn2.example.com",
+            "tls": true,
+            "uuid": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+            "ws-opts": {
+              "headers": {
+                "Host": "cdn2.example.com"
+              },
+              "path": "/vlessws"
+            }
+          },
+          "name": "HK-WebSocket",
+          "type": "vless"
+        },
+        {
+          "cc": "JP",
+          "fields": {
+            "network": "ws",
+            "password": "trojanPass",
+            "port": 443,
+            "server": "trojan.example.com",
+            "servername": "trojan.example.com",
+            "skip-cert-verify": true,
+            "sni": "trojan.example.com",
+            "ws-opts": {
+              "headers": {
+                "Host": "tjhost.example.com"
+              },
+              "path": "/tj"
+            }
+          },
+          "name": "日本 Trojan",
+          "type": "trojan"
+        },
+        {
+          "cc": "",
+          "fields": {
+            "password": "plainpass",
+            "port": 8080,
+            "server": "http2.example.com",
+            "tls": false,
+            "username": "plainuser"
+          },
+          "name": "HTTP Proxy",
+          "type": "http"
+        }
+      ]
+    },
+    {
+      "name": "base64_with_bad_line",
+      "input": "dmxlc3M6Ly9AYmFkOjQ0MwpzczovL1lXVnpMVEV5T0MxblkyMDZjMmx3VUdGemN3PT1AOS45LjkuOTo4NDQzIyVGMCU5RiU4NyVCQSVGMCU5RiU4NyVCOCUyMFVTLUxBLVNTCg==",
+      "source": "base64",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "port": 443,
+            "server": "bad",
+            "uuid": ""
+          },
+          "name": "bad",
+          "type": "vless"
+        },
+        {
+          "cc": "US",
+          "fields": {
+            "cipher": "aes-128-gcm",
+            "password": "sipPass",
+            "port": 8443,
+            "server": "9.9.9.9"
+          },
+          "name": "US-LA-SS",
+          "type": "ss"
+        }
+      ]
+    },
+    {
+      "name": "plain_uri_list",
+      "input": "ss://YWVzLTEyOC1nY206c2lwUGFzcw==@9.9.9.9:8443#%F0%9F%87%BA%F0%9F%87%B8%20US-LA-SS\nvless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@vless.example.com:443?encryption=none\u0026security=reality\u0026sni=www.microsoft.com\u0026fp=chrome\u0026pbk=PUBKEY123\u0026sid=ab12\u0026spx=%2F\u0026flow=xtls-rprx-vision\u0026type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US-Reality\ntrojan://trojanPass@trojan.example.com:443?sni=trojan.example.com\u0026type=ws\u0026path=%2Ftj\u0026host=tjhost.example.com\u0026allowInsecure=1#%E6%97%A5%E6%9C%AC%20Trojan\nhysteria2://hy2pass@hy2.example.com:8443?sni=hy2.example.com\u0026obfs=salamander\u0026obfs-password=obfspw\u0026upmbps=50\u0026downmbps=200\u0026insecure=1#%E6%96%B0%E5%8A%A0%E5%9D%A1%20HY2\n",
+      "source": "uri",
+      "proxies": [
+        {
+          "cc": "US",
+          "fields": {
+            "cipher": "aes-128-gcm",
+            "password": "sipPass",
+            "port": 8443,
+            "server": "9.9.9.9"
+          },
+          "name": "US-LA-SS",
+          "type": "ss"
+        },
+        {
+          "cc": "US",
+          "fields": {
+            "client-fingerprint": "chrome",
+            "flow": "xtls-rprx-vision",
+            "network": "tcp",
+            "port": 443,
+            "public-key": "PUBKEY123",
+            "server": "vless.example.com",
+            "servername": "www.microsoft.com",
+            "short-id": "ab12",
+            "sni": "www.microsoft.com",
+            "spider-x": "/",
+            "tls": true,
+            "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+          },
+          "name": "US-Reality",
+          "type": "vless"
+        },
+        {
+          "cc": "JP",
+          "fields": {
+            "network": "ws",
+            "password": "trojanPass",
+            "port": 443,
+            "server": "trojan.example.com",
+            "servername": "trojan.example.com",
+            "skip-cert-verify": true,
+            "sni": "trojan.example.com",
+            "ws-opts": {
+              "headers": {
+                "Host": "tjhost.example.com"
+              },
+              "path": "/tj"
+            }
+          },
+          "name": "日本 Trojan",
+          "type": "trojan"
+        },
+        {
+          "cc": "SG",
+          "fields": {
+            "down": "200",
+            "obfs": "salamander",
+            "obfs-password": "obfspw",
+            "password": "hy2pass",
+            "port": 8443,
+            "server": "hy2.example.com",
+            "servername": "hy2.example.com",
+            "skip-cert-verify": true,
+            "sni": "hy2.example.com",
+            "up": "50"
+          },
+          "name": "新加坡 HY2",
+          "type": "hysteria2"
+        }
+      ]
+    },
+    {
+      "name": "single_ss_uri",
+      "input": "ss://YWVzLTEyOC1nY206c2lwUGFzcw==@9.9.9.9:8443#%F0%9F%87%BA%F0%9F%87%B8%20US-LA-SS",
+      "source": "uri",
+      "proxies": [
+        {
+          "cc": "US",
+          "fields": {
+            "cipher": "aes-128-gcm",
+            "password": "sipPass",
+            "port": 8443,
+            "server": "9.9.9.9"
+          },
+          "name": "US-LA-SS",
+          "type": "ss"
+        }
+      ]
+    },
+    {
+      "name": "empty",
+      "input": "",
+      "error": true
+    },
+    {
+      "name": "garbage",
+      "input": "this is not a subscription @@@ ###",
+      "error": true
+    },
+    {
+      "name": "blocked_fetch_url",
+      "input": "http://127.0.0.1:9/sub",
+      "error": true
+    },
+    {
+      "name": "node_a",
+      "node": true,
+      "input": "ss://YWVzLTEyOC1nY206c2lwUGFzcw==@9.9.9.9:8443#%F0%9F%87%BA%F0%9F%87%B8%20US-LA-SS",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "cipher": "aes-128-gcm",
+            "password": "sipPass",
+            "port": 8443,
+            "server": "9.9.9.9"
+          },
+          "name": "🇺🇸 US-LA-SS",
+          "type": "ss"
+        }
+      ]
+    },
+    {
+      "name": "node_b",
+      "node": true,
+      "input": "ss://aes-256-gcm:plain%40pass@10.0.0.1:443?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.com#SS%20Plugin",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "cipher": "aes-256-gcm",
+            "password": "plain@pass",
+            "plugin": "obfs-local",
+            "plugin-opts": {
+              "obfs": "http",
+              "obfs-host": "example.com"
+            },
+            "port": 443,
+            "server": "10.0.0.1"
+          },
+          "name": "SS Plugin",
+          "type": "ss"
+        }
+      ]
+    },
+    {
+      "name": "node_c",
+      "node": true,
+      "input": "ss://YWVzLTI1Ni1nY206bGVnYWN5UGFzc0A1LjYuNy44OjQ0Mw==#Legacy%20Node",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "cipher": "aes-256-gcm",
+            "password": "legacyPass",
+            "port": 443,
+            "server": "5.6.7.8"
+          },
+          "name": "Legacy Node",
+          "type": "ss"
+        }
+      ]
+    },
+    {
+      "name": "node_d",
+      "node": true,
+      "input": "vmess://eyJ2IjoiMiIsInBzIjoi8J+Hr/Cfh7UgSlAtVk1lc3MtMDEiLCJhZGQiOiJqcC5leGFtcGxlLmNvbSIsInBvcnQiOiI0NDMiLCJpZCI6IjExMTExMTExLTIyMjItMzMzMy00NDQ0LTU1NTU1NTU1NTU1NSIsImFpZCI6IjAiLCJzY3kiOiJhdXRvIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJjZG4uZXhhbXBsZS5jb20iLCJwYXRoIjoiL3dzIiwidGxzIjoidGxzIiwic25pIjoiY2RuLmV4YW1wbGUuY29tIiwiYWxwbiI6ImgyLGh0dHAvMS4xIiwiZnAiOiJjaHJvbWUifQ==",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "alpn": [
+              "h2",
+              "http/1.1"
+            ],
+            "alterId": 0,
+            "cipher": "auto",
+            "client-fingerprint": "chrome",
+            "host": "cdn.example.com",
+            "network": "ws",
+            "path": "/ws",
+            "port": 443,
+            "server": "jp.example.com",
+            "servername": "cdn.example.com",
+            "tls": true,
+            "uuid": "11111111-2222-3333-4444-555555555555"
+          },
+          "name": "🇯🇵 JP-VMess-01",
+          "type": "vmess"
+        }
+      ]
+    },
+    {
+      "name": "node_e",
+      "node": true,
+      "input": "vless://aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee@vless.example.com:443?encryption=none\u0026security=reality\u0026sni=www.microsoft.com\u0026fp=chrome\u0026pbk=PUBKEY123\u0026sid=ab12\u0026spx=%2F\u0026flow=xtls-rprx-vision\u0026type=tcp#%F0%9F%87%BA%F0%9F%87%B8%20US-Reality",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "client-fingerprint": "chrome",
+            "flow": "xtls-rprx-vision",
+            "network": "tcp",
+            "port": 443,
+            "public-key": "PUBKEY123",
+            "server": "vless.example.com",
+            "servername": "www.microsoft.com",
+            "short-id": "ab12",
+            "sni": "www.microsoft.com",
+            "spider-x": "/",
+            "tls": true,
+            "uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+          },
+          "name": "🇺🇸 US-Reality",
+          "type": "vless"
+        }
+      ]
+    },
+    {
+      "name": "node_f",
+      "node": true,
+      "input": "vless://bbbbbbbb-cccc-dddd-eeee-ffffffffffff@ws.example.com:443?type=ws\u0026path=%2Fvlessws\u0026host=cdn2.example.com\u0026security=tls\u0026sni=cdn2.example.com\u0026fp=firefox\u0026header=0#HK-WebSocket",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "client-fingerprint": "firefox",
+            "headers": "0",
+            "network": "ws",
+            "port": 443,
+            "server": "ws.example.com",
+            "servername": "cdn2.example.com",
+            "sni": "cdn2.example.com",
+            "tls": true,
+            "uuid": "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
+            "ws-opts": {
+              "headers": {
+                "Host": "cdn2.example.com"
+              },
+              "path": "/vlessws"
+            }
+          },
+          "name": "HK-WebSocket",
+          "type": "vless"
+        }
+      ]
+    },
+    {
+      "name": "node_g",
+      "node": true,
+      "input": "trojan://trojanPass@trojan.example.com:443?sni=trojan.example.com\u0026type=ws\u0026path=%2Ftj\u0026host=tjhost.example.com\u0026allowInsecure=1#%E6%97%A5%E6%9C%AC%20Trojan",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "network": "ws",
+            "password": "trojanPass",
+            "port": 443,
+            "server": "trojan.example.com",
+            "servername": "trojan.example.com",
+            "skip-cert-verify": true,
+            "sni": "trojan.example.com",
+            "ws-opts": {
+              "headers": {
+                "Host": "tjhost.example.com"
+              },
+              "path": "/tj"
+            }
+          },
+          "name": "日本 Trojan",
+          "type": "trojan"
+        }
+      ]
+    },
+    {
+      "name": "node_h",
+      "node": true,
+      "input": "hysteria2://hy2pass@hy2.example.com:8443?sni=hy2.example.com\u0026obfs=salamander\u0026obfs-password=obfspw\u0026upmbps=50\u0026downmbps=200\u0026insecure=1#%E6%96%B0%E5%8A%A0%E5%9D%A1%20HY2",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "down": "200",
+            "obfs": "salamander",
+            "obfs-password": "obfspw",
+            "password": "hy2pass",
+            "port": 8443,
+            "server": "hy2.example.com",
+            "servername": "hy2.example.com",
+            "skip-cert-verify": true,
+            "sni": "hy2.example.com",
+            "up": "50"
+          },
+          "name": "新加坡 HY2",
+          "type": "hysteria2"
+        }
+      ]
+    },
+    {
+      "name": "node_i",
+      "node": true,
+      "input": "hy2://hy2pass2@hy2b.example.com:443?peer=hy2b.example.com#HY2%20Alias",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "password": "hy2pass2",
+            "port": 443,
+            "server": "hy2b.example.com",
+            "servername": "hy2b.example.com",
+            "sni": "hy2b.example.com"
+          },
+          "name": "HY2 Alias",
+          "type": "hysteria2"
+        }
+      ]
+    },
+    {
+      "name": "node_j",
+      "node": true,
+      "input": "tuic://tuicuuid:tuicpass@tuic.example.com:443?congestion_control=bbr\u0026alpn=h3\u0026sni=tuic.example.com\u0026udp_relay_mode=native#%E9%9F%A9%E5%9B%BD%20TUIC",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "alpn": [
+              "h3"
+            ],
+            "password": "tuicpass",
+            "port": 443,
+            "server": "tuic.example.com",
+            "servername": "tuic.example.com",
+            "sni": "tuic.example.com",
+            "udp-relay-mode": "native",
+            "uuid": "tuicuuid"
+          },
+          "name": "韩国 TUIC",
+          "type": "tuic"
+        }
+      ]
+    },
+    {
+      "name": "node_k",
+      "node": true,
+      "input": "wireguard://WGPRIVATEKEY%3D@wg.example.com:51820?public-key=WGPUBKEY\u0026address=172.16.0.2%2F32\u0026mtu=1280\u0026reserved=1,2,3\u0026udp=1#WG%20Node",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "mtu": 1280,
+            "port": 51820,
+            "private-key": "WGPRIVATEKEY=",
+            "public-key": "WGPUBKEY",
+            "reserved": [
+              1,
+              2,
+              3
+            ],
+            "server": "wg.example.com",
+            "udp": true
+          },
+          "name": "WG Node",
+          "type": "wireguard"
+        }
+      ]
+    },
+    {
+      "name": "node_l",
+      "node": true,
+      "input": "socks5://sockuser:sockpass@socks.example.com:1080#Socks%20Node",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "password": "sockpass",
+            "port": 1080,
+            "server": "socks.example.com",
+            "username": "sockuser"
+          },
+          "name": "Socks Node",
+          "type": "socks5"
+        }
+      ]
+    },
+    {
+      "name": "node_m",
+      "node": true,
+      "input": "https://httpuser:httppass@http.example.com:443#HTTPS%20Proxy",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "password": "httppass",
+            "port": 443,
+            "server": "http.example.com",
+            "tls": true,
+            "username": "httpuser"
+          },
+          "name": "HTTPS Proxy",
+          "type": "http"
+        }
+      ]
+    },
+    {
+      "name": "node_n",
+      "node": true,
+      "input": "http://plainuser:plainpass@http2.example.com:8080?tls=0#HTTP%20Proxy",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "password": "plainpass",
+            "port": 8080,
+            "server": "http2.example.com",
+            "tls": false,
+            "username": "plainuser"
+          },
+          "name": "HTTP Proxy",
+          "type": "http"
+        }
+      ]
+    },
+    {
+      "name": "node_o",
+      "node": true,
+      "input": "ssr://MS4yLjMuNDo4Mzg4OmF1dGhfYWVzMTI4X21kNTphZXMtMjU2LWNmYjp0bHMxLjJfdGlja2V0X2F1dGg6Y0VCemN3PT0vP29iZnNwYXJhbT1iMkptY3k1bGVHRnRjR3hsTG1OdmJRPT0mcHJvdG9wYXJhbT1Nekk2WVdKaiZyZW1hcmtzPThKK0h1UENmaDZ3Z1UxTlNJT2FXc09XS29PV2RvUT09",
+      "proxies": [
+        {
+          "cc": "",
+          "fields": {
+            "cipher": "aes-256-cfb",
+            "obfs": "tls1.2_ticket_auth",
+            "obfs-param": "obfs.example.com",
+            "password": "p@ss",
+            "port": 8388,
+            "protocol": "auth_aes128_md5",
+            "protocol-param": "32:abc",
+            "server": "1.2.3.4"
+          },
+          "name": "8J HuPCfh6wgU1NSIOaWsOWKoOWdoQ==",
+          "type": "ssr"
+        }
+      ]
+    },
+    {
+      "name": "node_p",
+      "node": true,
+      "input": "ftp://unsupported.example.com:21#Bad",
+      "error": true
+    },
+    {
+      "name": "node_bad_ss",
+      "node": true,
+      "input": "ss://%%%bad",
+      "error": true
+    }
+  ]
+}

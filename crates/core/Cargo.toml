@@ -1,0 +1,25 @@
+[package]
+name = "xehnext-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+url.workspace = true
+base64 = "0.22"
+flate2 = "1"
+getrandom = "0.2"
+x25519-dalek = { version = "3", features = ["static_secrets", "getrandom"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "pem"] }
+ureq.workspace = true
+xehnext-ipc = { path = "../ipc" }
+xehnext-sys = { path = "../sys" }
+xcore = { path = "../../../xcore" }
+
+[lints]
+workspace = true

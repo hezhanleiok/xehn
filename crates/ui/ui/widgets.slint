@@ -1,0 +1,688 @@
+// Shared widgets for the XEHN Rust shell. Geometry and icon shapes follow the
+// Go client (`gui_draw_windows.go` natUI.icon, `gui_native_windows.go`
+// drawFlag, `gui_shell_windows.go` headButton / navRowBg).
+
+import { Theme } from "theme.slint";
+
+// Line icon drawn on a 24x24 view box so it scales to any slot (nav 22px,
+// pill 13.5px, map head 11.25px).
+export component Icon inherits Rectangle {
+    in property <string> kind;
+    in property <color> tint;
+    in property <length> sw: 1.6px;
+    background: transparent;
+
+    if root.kind == "nodes" : Rectangle {
+        background: transparent;
+        Rectangle {
+            x: 1.44px; y: 2.88px; width: 21.12px; height: 5.28px;
+            border-radius: 2px; border-width: 1.5px; border-color: root.tint; background: transparent;
+        }
+        Rectangle {
+            x: 1.44px; y: 10.08px; width: 21.12px; height: 5.28px;
+            border-radius: 2px; border-width: 1.5px; border-color: root.tint; background: transparent;
+        }
+        Rectangle {
+            x: 1.44px; y: 17.28px; width: 21.12px; height: 5.28px;
+            border-radius: 2px; border-width: 1.5px; border-color: root.tint; background: transparent;
+        }
+        Rectangle { x: 4.2px; y: 4.46px; width: 2.12px; height: 2.12px; border-radius: 1.06px; background: root.tint; }
+        Rectangle { x: 4.2px; y: 11.66px; width: 2.12px; height: 2.12px; border-radius: 1.06px; background: root.tint; }
+        Rectangle { x: 4.2px; y: 18.86px; width: 2.12px; height: 2.12px; border-radius: 1.06px; background: root.tint; }
+    }
+
+    // Filled icons
+    if root.kind == "bolt" : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        stroke: transparent;
+        commands: "M 13.2 2 L 4.2 13.8 L 10.8 13.8 L 9.8 22 L 19.8 9.2 L 13.2 9.2 Z";
+    }
+    if root.kind == "pin" : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 24; viewbox-height: 24;
+        fill: root.tint;
+        stroke: transparent;
+        // Straight-line polygon approximations: the Slint software renderer
+        // mis-draws the old arc-based pin as a stray dot + stem.
+        commands: "M 12.00 3.10 L 14.80 3.85 L 16.85 5.90 L 17.60 8.70 L 16.85 11.50 L 14.80 13.55 L 12.00 14.30 L 9.20 13.55 L 7.15 11.50 L 6.40 8.70 L 7.15 5.90 L 9.20 3.85 Z M 7.4 12.0 L 16.6 12.0 L 12 22.4 Z";
+    }
+    if root.kind == "pin" : Path {
+        width: 100%; height: 100%;
+        viewbox-width: 24; viewbox-height: 24;
+        fill: #FFFFFF;
+        stroke: transparent;
+        commands: "M 12.00 6.60 L 13.05 6.88 L 13.82 7.65 L 14.10 8.70 L 13.82 9.75 L 13.05 10.52 L 12.00 10.80 L 10.95 10.52 L 10.18 9.75 L 9.90 8.70 L 10.18 7.65 L 10.95 6.88 Z";
+    }
+
+    if root.kind != "nodes" && root.kind != "pin" && root.kind != "bolt" : Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        // Go's weighted pens resolve to ~1 design px at 200% DPI (the mock's
+        // hairline weight); the callers pass Go's own 1.4–2.2 numbers, so the
+        // glyph stroke is scaled here instead of editing every call site.
+        stroke-width: root.sw * 0.58;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+        fill: transparent;
+        commands: root.kind == "home"
+            ? "M 1 11 L 12 2.4 L 23 11 M 4.6 10 L 19.4 10 L 19.4 21.6 L 4.6 21.6 Z M 10.2 21.6 L 10.2 15.6 M 13.8 21.6 L 13.8 15.6"
+            : root.kind == "logs"
+            ? "M 6.8 4.3 L 22.4 4.3 M 6.8 12 L 22.4 12 M 6.8 19.7 L 22.4 19.7 M 2.6 4.3 L 3.2 4.3 M 2.6 12 L 3.2 12 M 2.6 19.7 L 3.2 19.7"
+            : root.kind == "settings"
+            ? "M 5.04 12 A 6.96 6.96 0 1 0 18.96 12 A 6.96 6.96 0 1 0 5.04 12 M 9.12 12 A 2.88 2.88 0 1 0 14.88 12 A 2.88 2.88 0 1 0 9.12 12 M 5.04 12 L 1.92 12 M 18.96 12 L 22.08 12 M 12 5.04 L 12 1.92 M 12 18.96 L 12 22.08 M 7.08 7.08 L 4.87 4.87 M 16.92 7.08 L 19.13 4.87 M 7.08 16.92 L 4.87 19.13 M 16.92 16.92 L 19.13 19.13"
+            : root.kind == "info"
+            ? "M 2.4 12 A 9.6 9.6 0 1 0 21.6 12 A 9.6 9.6 0 1 0 2.4 12 M 12 7.2 L 12 7.3 M 12 10.6 L 12 17.3"
+            : root.kind == "shield"
+            ? "M 3.36 6.24 L 12 2.4 L 20.64 6.24 L 19.44 14.4 L 12 21.6 L 4.56 14.4 Z"
+            : root.kind == "chevron"
+            ? "M 4.32 8.16 L 12 15.84 L 19.68 8.16"
+            : root.kind == "chevron-up"
+            ? "M 4.32 15.84 L 12 8.16 L 19.68 15.84"
+            : root.kind == "min"
+            ? "M 2 12 L 22 12"
+            : root.kind == "max"
+            ? "M 5 4 L 19 4 Q 20 4 20 5 L 20 19 Q 20 20 19 20 L 5 20 Q 4 20 4 19 L 4 5 Q 4 4 5 4 Z"
+            : root.kind == "close"
+            ? "M 4 4 L 20 20 M 20 4 L 4 20"
+            : root.kind == "search"
+            ? "M 10.5 3.5 A 7 7 0 1 0 10.5 17.5 A 7 7 0 1 0 10.5 3.5 M 15.8 15.8 L 21 21"
+            : root.kind == "refresh" || root.kind == "sync"
+            ? "M 3.84 12.48 A 8.16 8.16 0 1 0 20.16 12.48 A 8.16 8.16 0 1 0 3.84 12.48 M 14.88 2.4 L 20.64 4.8 M 14.88 2.4 L 13.92 8.16"
+            : root.kind == "list"
+            ? "M 8 6 L 21 6 M 8 12 L 21 12 M 8 18 L 21 18 M 3.6 6 L 4 6 M 3.6 12 L 4 12 M 3.6 18 L 4 18"
+            : root.kind == "globe"
+            ? "M 3 12 A 9 9 0 1 0 21 12 A 9 9 0 1 0 3 12 M 3 12 L 21 12 M 12 3 A 5 9 0 1 0 12 21 A 5 9 0 1 0 12 3"
+            : root.kind == "edit"
+            ? "M 4 20 L 5.2 15.2 L 16 4.4 L 19.6 8 L 8.8 18.8 Z M 13.8 6.6 L 17.4 10.2"
+            : root.kind == "copy"
+            ? "M 9 9 L 20 9 L 20 20 L 9 20 Z M 15 5.5 L 4 5.5 L 4 16.5 L 5.5 16.5"
+            : root.kind == "download"
+            ? "M 12 3.5 L 12 15 M 7 10.5 L 12 15.5 L 17 10.5 M 4 20 L 20 20"
+            : root.kind == "trash"
+            ? "M 4 7 L 20 7 M 9 7 L 9 4 L 15 4 L 15 7 M 6 7 L 7 20 L 17 20 L 18 7 M 10 11 L 10 16 M 14 11 L 14 16"
+            : root.kind == "add"
+            ? "M 12 5 L 12 19 M 5 12 L 19 12"
+            : root.kind == "check"
+            ? "M 4 12.5 L 9.5 18 L 20 6.5"
+            : root.kind == "chip"
+            ? "M 7 7 L 17 7 L 17 17 L 7 17 Z M 10 3 L 10 7 M 14 3 L 14 7 M 10 17 L 10 21 M 14 17 L 14 21 M 3 10 L 7 10 M 3 14 L 7 14 M 17 10 L 21 10 M 17 14 L 21 14"
+            : root.kind == "code"
+            ? "M 8 7 L 3 12 L 8 17 M 16 7 L 21 12 L 16 17 M 13.5 4 L 10.5 20"
+            : root.kind == "send"
+            ? "M 21 3 L 3 11 L 10 13.5 L 12.5 21 Z M 10 13.5 L 21 3"
+            : root.kind == "link"
+            ? "M 10 14 L 14 10 M 9 12 L 6 15 A 3 3 0 0 0 10 19 L 13 16 M 15 12 L 18 9 A 3 3 0 0 0 14 5 L 11 8"
+            : root.kind == "external"
+            ? "M 13 5 L 19 5 L 19 11 M 19 5 L 10 14 M 9 5 L 5 5 L 5 19 L 19 19 L 19 15"
+            : root.kind == "folder"
+            ? "M 3 7 L 3 19 L 21 19 L 21 7 L 11 7 L 9 4 L 3 4 Z"
+            : root.kind == "grid"
+            ? "M 4 4 L 10 4 L 10 10 L 4 10 Z M 14 4 L 20 4 L 20 10 L 14 10 Z M 4 14 L 10 14 L 10 20 L 4 20 Z M 14 14 L 20 14 L 20 20 L 14 20 Z"
+            : root.kind == "sun"
+            ? "M 12 8 A 4 4 0 1 0 12 16 A 4 4 0 1 0 12 8 M 12 2 L 12 4.5 M 12 19.5 L 12 22 M 2 12 L 4.5 12 M 19.5 12 L 22 12 M 4.9 4.9 L 6.7 6.7 M 17.3 17.3 L 19.1 19.1 M 4.9 19.1 L 6.7 17.3 M 17.3 6.7 L 19.1 4.9"
+            : root.kind == "moon"
+            ? "M 20 14 A 8 8 0 1 1 10 4 A 6.5 6.5 0 0 0 20 14 Z"
+            : root.kind == "monitor"
+            ? "M 3 5 L 21 5 L 21 16 L 3 16 Z M 8 20 L 16 20 M 12 16 L 12 20"
+            : "";
+    }
+}
+
+// Country flag chip: rounded input backing with a 2px inset flag, hairline
+// border on top. Shapes mirror the Go `drawFlag` cases; unknown codes fall
+// back to the chip colour with the ISO code.
+export component Flag inherits Rectangle {
+    in property <string> cc;
+    in property <length> radius: 3px;
+    background: transparent;
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.radius;
+        background: Theme.input;
+        clip: true;
+
+        Rectangle {
+            x: 2px;
+            y: 2px;
+            width: parent.width - 4px;
+            height: parent.height - 4px;
+            clip: true;
+            background: transparent;
+
+            if root.cc == "JP" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: parent.width * 0.28; y: parent.height * 0.22; width: 44%; height: 56%; border-radius: self.width / 2; background: #BC002D; }
+            }
+            if root.cc == "CN" : Rectangle {
+                width: 100%; height: 100%; background: #EE1C25;
+                Rectangle { x: parent.width * 0.11; y: parent.height * 0.14; width: 20%; height: 28%; border-radius: self.width / 2; background: #FFDE00; }
+                Rectangle { x: parent.width * 0.36; y: parent.height * 0.06; width: 9%; height: 13%; border-radius: self.width / 2; background: #FFDE00; }
+                Rectangle { x: parent.width * 0.44; y: parent.height * 0.22; width: 9%; height: 13%; border-radius: self.width / 2; background: #FFDE00; }
+                Rectangle { x: parent.width * 0.43; y: parent.height * 0.44; width: 9%; height: 13%; border-radius: self.width / 2; background: #FFDE00; }
+                Rectangle { x: parent.width * 0.34; y: parent.height * 0.62; width: 9%; height: 13%; border-radius: self.width / 2; background: #FFDE00; }
+            }
+            if root.cc == "US" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 14.3%; background: #B22234; }
+                Rectangle { x: 0; y: parent.height * 0.286; width: 100%; height: 14.3%; background: #B22234; }
+                Rectangle { x: 0; y: parent.height * 0.571; width: 100%; height: 14.3%; background: #B22234; }
+                Rectangle { x: 0; y: parent.height * 0.857; width: 100%; height: 14.3%; background: #B22234; }
+                Rectangle { x: 0; y: 0; width: 42%; height: 55%; background: #3C3B6E; }
+            }
+            if root.cc == "SG" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 50%; background: #EF3340; }
+                Rectangle { x: parent.width * 0.12; y: parent.height * 0.14; width: 18%; height: 26%; border-radius: self.width / 2; background: #FFFFFF; }
+            }
+            if root.cc == "KR" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: parent.width * 0.26; y: parent.height * 0.16; width: 30%; height: 42%; border-radius: self.width / 2; background: #CD2E3A; }
+                Rectangle { x: parent.width * 0.26; y: parent.height * 0.42; width: 30%; height: 42%; border-radius: self.width / 2; background: #0047A0; }
+            }
+            if root.cc == "HK" : Rectangle {
+                width: 100%; height: 100%; background: #DE2910;
+                Rectangle { x: parent.width * 0.35; y: parent.height * 0.28; width: 30%; height: 44%; border-radius: self.width / 2; background: #FFFFFF; }
+            }
+            if root.cc == "TW" : Rectangle {
+                width: 100%; height: 100%; background: #FE0000;
+                Rectangle { x: 0; y: 0; width: 50%; height: 50%; background: #000095; }
+                Rectangle { x: parent.width * 0.16; y: parent.height * 0.14; width: 18%; height: 26%; border-radius: self.width / 2; background: #FFFFFF; }
+            }
+            if root.cc == "GB" : Rectangle {
+                width: 100%; height: 100%; background: #012169;
+                Rectangle { x: 0; y: parent.height * 0.4; width: 100%; height: 20%; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.4; y: 0; width: 20%; height: 100%; background: #FFFFFF; }
+                Rectangle { x: 0; y: parent.height * 0.44; width: 100%; height: 12%; background: #C8102E; }
+                Rectangle { x: parent.width * 0.44; y: 0; width: 12%; height: 100%; background: #C8102E; }
+            }
+            if root.cc == "DE" : Rectangle {
+                width: 100%; height: 100%; background: #000000;
+                Rectangle { x: 0; y: parent.height * 0.333; width: 100%; height: 33.4%; background: #DD0000; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #FFCE00; }
+            }
+            if root.cc == "FR" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 33.3%; height: 100%; background: #002395; }
+                Rectangle { x: parent.width * 0.667; y: 0; width: 33.3%; height: 100%; background: #ED2939; }
+            }
+            if root.cc == "IT" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 33.3%; height: 100%; background: #009246; }
+                Rectangle { x: parent.width * 0.667; y: 0; width: 33.3%; height: 100%; background: #CE2B37; }
+            }
+            if root.cc == "NL" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 33.3%; background: #AE1C28; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #21468B; }
+            }
+            if root.cc == "RU" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: parent.height * 0.333; width: 100%; height: 33.4%; background: #0039A6; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #D52B1E; }
+            }
+            if root.cc == "IN" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 33.3%; background: #FF9933; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #138808; }
+                Rectangle { x: parent.width * 0.39; y: parent.height * 0.34; width: 22%; height: 32%; border-radius: self.width / 2; background: #000080; }
+            }
+            if root.cc == "BR" : Rectangle {
+                width: 100%; height: 100%; background: #009C3B;
+                Rectangle { x: parent.width * 0.18; y: parent.height * 0.14; width: 64%; height: 72%; border-radius: self.width / 2; background: #FFDF00; }
+                Rectangle { x: parent.width * 0.32; y: parent.height * 0.3; width: 36%; height: 40%; border-radius: self.width / 2; background: #002776; }
+            }
+            if root.cc == "CA" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 25%; height: 100%; background: #D80621; }
+                Rectangle { x: parent.width * 0.75; y: 0; width: 25%; height: 100%; background: #D80621; }
+                Rectangle { x: parent.width * 0.39; y: parent.height * 0.32; width: 22%; height: 36%; border-radius: self.width / 2; background: #D80621; }
+            }
+            if root.cc == "SE" : Rectangle {
+                width: 100%; height: 100%; background: #006AA7;
+                Rectangle { x: parent.width * 0.25; y: 0; width: 14%; height: 100%; background: #FECC02; }
+                Rectangle { x: 0; y: parent.height * 0.42; width: 100%; height: 16%; background: #FECC02; }
+            }
+            if root.cc == "CH" : Rectangle {
+                width: 100%; height: 100%; background: #DA291C;
+                Rectangle { x: parent.width * 0.42; y: parent.height * 0.15; width: 16%; height: 70%; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.15; y: parent.height * 0.42; width: 70%; height: 16%; background: #FFFFFF; }
+            }
+            if root.cc == "ES" : Rectangle {
+                width: 100%; height: 100%; background: #F1BF00;
+                Rectangle { x: 0; y: 0; width: 100%; height: 25%; background: #AA151B; }
+                Rectangle { x: 0; y: parent.height * 0.75; width: 100%; height: 25%; background: #AA151B; }
+            }
+            if root.cc == "MX" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 33.3%; height: 100%; background: #006847; }
+                Rectangle { x: parent.width * 0.667; y: 0; width: 33.3%; height: 100%; background: #CE1126; }
+            }
+            if root.cc == "VN" : Rectangle {
+                width: 100%; height: 100%; background: #DA251D;
+                Rectangle { x: parent.width * 0.36; y: parent.height * 0.3; width: 28%; height: 40%; border-radius: self.width / 2; background: #FFCD00; }
+            }
+            if root.cc == "TH" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 15%; background: #A51931; }
+                Rectangle { x: 0; y: parent.height * 0.3; width: 100%; height: 40%; background: #2D2A4A; }
+                Rectangle { x: 0; y: parent.height * 0.85; width: 100%; height: 15%; background: #A51931; }
+            }
+            if root.cc == "AE" : Rectangle {
+                width: 100%; height: 100%; background: #00813F;
+                Rectangle { x: parent.width * 0.25; y: parent.height * 0.333; width: 75%; height: 33.4%; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.25; y: parent.height * 0.667; width: 75%; height: 33.3%; background: #000000; }
+                Rectangle { x: 0; y: 0; width: 25%; height: 100%; background: #EF3340; }
+            }
+            if root.cc == "TR" : Rectangle {
+                width: 100%; height: 100%; background: #E30A17;
+                Rectangle { x: parent.width * 0.19; y: parent.height * 0.25; width: 32%; height: 50%; border-radius: self.width / 2; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.23; y: parent.height * 0.3; width: 26%; height: 40%; border-radius: self.width / 2; background: #E30A17; }
+            }
+            if root.cc == "AU" || root.cc == "NZ" : Rectangle {
+                width: 100%; height: 100%; background: #012169;
+                Rectangle { x: 0; y: parent.height * 0.18; width: 45%; height: 14%; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.16; y: 0; width: 14%; height: 55%; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.19; y: 0; width: 8%; height: 55%; background: #C8102E; }
+                Rectangle { x: 0; y: parent.height * 0.21; width: 45%; height: 8%; background: #C8102E; }
+                Rectangle {
+                    x: parent.width * 0.61; y: parent.height * 0.37; width: 18%; height: 26%; border-radius: self.width / 2;
+                    background: root.cc == "AU" ? #FFFFFF : #C8102E;
+                }
+            }
+            if root.cc == "ID" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 50%; background: #CE1126; }
+            }
+            if root.cc == "MY" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 14.3%; background: #FF0000; }
+                Rectangle { x: 0; y: parent.height * 0.286; width: 100%; height: 14.3%; background: #FF0000; }
+                Rectangle { x: 0; y: parent.height * 0.571; width: 100%; height: 14.3%; background: #FF0000; }
+                Rectangle { x: 0; y: parent.height * 0.857; width: 100%; height: 14.3%; background: #FF0000; }
+                Rectangle { x: 0; y: 0; width: 40%; height: 55%; background: #010066; }
+                Rectangle { x: parent.width * 0.1; y: parent.height * 0.18; width: 14%; height: 20%; border-radius: self.width / 2; background: #FFDE00; }
+            }
+            if root.cc == "PH" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 50%; background: #0038A8; }
+                Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 50%; background: #CE1126; }
+                Rectangle { x: parent.width * 0.05; y: parent.height * 0.28; width: 30%; height: 44%; border-radius: self.width / 2; background: #FFFFFF; }
+            }
+            // ---- Additional country flags (OpenVPN mirror pool + Psiphon regions) ----
+            if root.cc == "AT" : Rectangle {
+                width: 100%; height: 100%; background: #C8102E;
+                Rectangle { x: 0; y: parent.height * 0.333; width: 100%; height: 33.4%; background: #FFFFFF; }
+            }
+            if root.cc == "BE" : Rectangle {
+                width: 100%; height: 100%; background: #FAE042;
+                Rectangle { x: 0; y: 0; width: 33.3%; height: 100%; background: #000000; }
+                Rectangle { x: parent.width * 0.667; y: 0; width: 33.3%; height: 100%; background: #EF3340; }
+            }
+            if root.cc == "BG" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: parent.height * 0.333; width: 100%; height: 33.4%; background: #00966E; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #D62612; }
+            }
+            if root.cc == "CL" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 50%; background: #D52B1E; }
+                Rectangle { x: 0; y: 0; width: 34%; height: 50%; background: #0039A6; }
+                Rectangle { x: parent.width * 0.13; y: parent.height * 0.18; width: 8%; height: 14%; border-radius: self.width / 2; background: #FFFFFF; }
+            }
+            if root.cc == "CO" : Rectangle {
+                width: 100%; height: 100%; background: #FCD116;
+                Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 25%; background: #003893; }
+                Rectangle { x: 0; y: parent.height * 0.75; width: 100%; height: 25%; background: #CE1126; }
+            }
+            if root.cc == "CR" : Rectangle {
+                width: 100%; height: 100%; background: #002B7F;
+                Rectangle { x: 0; y: parent.height * 0.167; width: 100%; height: 16.6%; background: #FFFFFF; }
+                Rectangle { x: 0; y: parent.height * 0.333; width: 100%; height: 33.4%; background: #CE1126; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 16.6%; background: #FFFFFF; }
+            }
+            if root.cc == "CZ" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 50%; background: #D7141A; }
+                Path { width: 100%; height: 100%; viewbox-width: 100; viewbox-height: 100; fill: #11457E; stroke: transparent; commands: "M 0 0 L 46 50 L 0 100 Z"; }
+            }
+            if root.cc == "DK" : Rectangle {
+                width: 100%; height: 100%; background: #C8102E;
+                Rectangle { x: parent.width * 0.27; y: 0; width: 16%; height: 100%; background: #FFFFFF; }
+                Rectangle { x: 0; y: parent.height * 0.4; width: 100%; height: 20%; background: #FFFFFF; }
+            }
+            if root.cc == "GD" : Rectangle {
+                width: 100%; height: 100%; background: #CE1126;
+                Rectangle { x: parent.width * 0.17; y: parent.height * 0.16; width: 66%; height: 52%; background: #FCD116; }
+                Rectangle { x: parent.width * 0.3; y: parent.height * 0.26; width: 40%; height: 32%; background: #007A5E; }
+                Rectangle { x: parent.width * 0.44; y: parent.height * 0.38; width: 12%; height: 10%; border-radius: self.width / 2; background: #CE1126; }
+                Rectangle { x: parent.width * 0.46; y: parent.height * 0.79; width: 8%; height: 10%; border-radius: self.width / 2; background: #FCD116; }
+            }
+            if root.cc == "HR" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 33.3%; background: #FF0000; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #171796; }
+                Rectangle { x: parent.width * 0.4; y: parent.height * 0.34; width: 20%; height: 32%; background: #FF0000; }
+                Rectangle { x: parent.width * 0.43; y: parent.height * 0.38; width: 6%; height: 8%; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.51; y: parent.height * 0.51; width: 6%; height: 8%; background: #FFFFFF; }
+            }
+            if root.cc == "HU" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 33.3%; background: #CE2939; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #477050; }
+            }
+            if root.cc == "IE" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 33.3%; height: 100%; background: #169B62; }
+                Rectangle { x: parent.width * 0.667; y: 0; width: 33.3%; height: 100%; background: #FF883E; }
+            }
+            if root.cc == "LT" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 33.3%; background: #FDB913; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #C1272D; }
+            }
+            if root.cc == "LV" : Rectangle {
+                width: 100%; height: 100%; background: #9E3039;
+                Rectangle { x: 0; y: parent.height * 0.4; width: 100%; height: 20%; background: #FFFFFF; }
+            }
+            if root.cc == "NO" : Rectangle {
+                width: 100%; height: 100%; background: #BA0C2F;
+                Rectangle { x: parent.width * 0.24; y: 0; width: 22%; height: 100%; background: #FFFFFF; }
+                Rectangle { x: 0; y: parent.height * 0.38; width: 100%; height: 24%; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.3; y: 0; width: 10%; height: 100%; background: #00205B; }
+                Rectangle { x: 0; y: parent.height * 0.44; width: 100%; height: 12%; background: #00205B; }
+            }
+            if root.cc == "PA" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: parent.width * 0.5; y: 0; width: 50%; height: 50%; background: #DA121A; }
+                Rectangle { x: 0; y: parent.height * 0.5; width: 50%; height: 50%; background: #072357; }
+                Rectangle { x: parent.width * 0.2; y: parent.height * 0.18; width: 10%; height: 14%; border-radius: self.width / 2; background: #072357; }
+                Rectangle { x: parent.width * 0.7; y: parent.height * 0.68; width: 10%; height: 14%; border-radius: self.width / 2; background: #DA121A; }
+            }
+            if root.cc == "PL" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 50%; background: #DC143C; }
+            }
+            if root.cc == "PT" : Rectangle {
+                width: 100%; height: 100%; background: #DA291C;
+                Rectangle { x: 0; y: 0; width: 40%; height: 100%; background: #046A38; }
+                Rectangle { x: parent.width * 0.34; y: parent.height * 0.36; width: 12%; height: 28%; border-radius: self.width / 2; background: #FFE900; }
+                Rectangle { x: parent.width * 0.37; y: parent.height * 0.42; width: 6%; height: 16%; border-radius: self.width / 2; background: #DA291C; }
+            }
+            if root.cc == "RO" : Rectangle {
+                width: 100%; height: 100%; background: #FCD116;
+                Rectangle { x: 0; y: 0; width: 33.3%; height: 100%; background: #002B7F; }
+                Rectangle { x: parent.width * 0.667; y: 0; width: 33.3%; height: 100%; background: #CE1126; }
+            }
+            if root.cc == "RS" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 33.3%; background: #C6363C; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #0C4076; }
+                Rectangle { x: parent.width * 0.28; y: parent.height * 0.34; width: 16%; height: 32%; border-radius: self.width / 2; background: #FCD116; }
+            }
+            if root.cc == "SA" : Rectangle {
+                width: 100%; height: 100%; background: #006C35;
+                Rectangle { x: parent.width * 0.2; y: parent.height * 0.3; width: 60%; height: 12%; background: #FFFFFF; }
+                Rectangle { x: parent.width * 0.24; y: parent.height * 0.56; width: 52%; height: 7%; background: #FFFFFF; }
+            }
+            if root.cc == "UA" : Rectangle {
+                width: 100%; height: 100%; background: #0057B7;
+                Rectangle { x: 0; y: parent.height * 0.5; width: 100%; height: 50%; background: #FFD700; }
+            }
+            if root.cc == "VE" : Rectangle {
+                width: 100%; height: 100%; background: #FCD116;
+                Rectangle { x: 0; y: parent.height * 0.333; width: 100%; height: 33.4%; background: #00247D; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #CF142B; }
+                Rectangle { x: parent.width * 0.45; y: parent.height * 0.43; width: 10%; height: 14%; border-radius: self.width / 2; background: #FFFFFF; }
+            }
+            if root.cc == "" || root.cc == "ZZ" : Rectangle {
+                width: 100%; height: 100%; background: Theme.chip;
+                Text { width: 100%; height: 100%; text: root.cc; color: Theme.dim; font-size: 8px; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+    }
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: root.radius;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: transparent;
+    }
+}
+
+// Pill switch: 44x26 track, 20px knob (Go switchAt).
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 44px;
+    height: 26px;
+    background: transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.enabled) {
+                root.checked = !root.checked;
+                root.toggled(root.checked);
+            }
+        }
+    }
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        border-radius: 13px;
+        background: root.checked
+            ? (root.enabled ? Theme.accent : Theme.accent.with-alpha(0.45))
+            : (root.enabled ? Theme.toggle-off : Theme.toggle-off.with-alpha(0.55));
+    }
+    Rectangle {
+        x: root.checked ? 21px : 3px;
+        y: 3px;
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        background: #FFFFFF;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+}
+
+// Sidebar navigation row: 184x56, radius 10; the active row is a card with a
+// 3px accent bar on its left edge (Go: navRowBg).
+export component NavRow inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <bool> active;
+    callback clicked();
+
+    width: 184px;
+    height: 42px;
+    background: transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Rectangle {
+        x: 0; y: 0; width: 100%; height: 100%;
+        border-radius: Theme.radius-nav;
+        background: root.active ? Theme.card : (ta.has-hover ? Theme.card-hover : transparent);
+    }
+    if root.active : Rectangle {
+        x: 0; y: 7px; width: 3px; height: 28px;
+        border-radius: 1.5px;
+        background: Theme.accent;
+    }
+    Icon {
+        x: 15px; y: 11px; width: 20px; height: 20px;
+        kind: root.icon;
+        tint: root.active ? Theme.accent : Theme.dim;
+        sw: 1.9px;
+    }
+    Text {
+        x: 48px; y: 0; width: 128px; height: 42px;
+        text: root.label;
+        color: root.active ? Theme.text : (ta.has-hover ? Theme.text : Theme.dim);
+        font-size: Theme.f-nav;
+        vertical-alignment: center;
+        horizontal-alignment: left;
+    }
+}
+
+// Caption button: 46x34 hit area flush with the right edge, 10px glyph centred.
+export component CapButton inherits Rectangle {
+    in property <string> kind;
+    callback clicked();
+
+    width: 46px;
+    height: 34px;
+    background: transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Rectangle {
+        x: 3px; y: 3px; width: 40px; height: 28px;
+        border-radius: 8px;
+        background: ta.has-hover ? (root.kind == "close" ? Theme.bad : Theme.cap-hover) : transparent;
+
+        Icon {
+            x: 15px; y: 9px; width: 10px; height: 10px;
+            kind: root.kind;
+            sw: 1.4px;
+            tint: ta.has-hover ? (root.kind == "close" ? #FFFFFF : Theme.text) : Theme.dim;
+        }
+    }
+}
+
+// Page head: 20px title at (26, 38), 12px subtitle on the same baseline,
+// hairline at y=85 (Go: paintPageHead, shellHeadH = 52, capH = 34).
+export component PageTitle inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> show-subtitle: true;
+    background: transparent;
+
+    Text {
+        x: 26px; y: 38px; width: 200px; height: 20px;
+        text: root.title;
+        color: Theme.text;
+        font-size: Theme.f-title;
+        font-weight: 700;
+        vertical-alignment: center;
+    }
+    if root.show-subtitle : Text {
+        x: 84px; y: 40px; width: root.width - 84px - 16px; height: 16px;
+        text: root.subtitle;
+        color: Theme.faint;
+        font-size: Theme.f-label;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        x: 26px; y: 85px; width: root.width - 52px; height: 1px;
+        background: Theme.line;
+    }
+}
+
+// The one bordered action button used in every page head (Go headButton).
+export component HeadButton inherits Rectangle {
+    in property <string> label;
+    in property <string> icon: "";
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <length> btn-w: 54px;
+    in property <length> btn-h: 34px;
+    callback clicked();
+
+    width: root.btn-w;
+    height: root.btn-h;
+    background: transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { if (root.enabled) { root.clicked(); } }
+    }
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: 6px;
+        background: root.primary ? Theme.accent : ((ta.has-hover && root.enabled) ? Theme.card-hover : Theme.card);
+        border-width: 1px;
+        border-color: root.primary ? Theme.accent : Theme.line;
+    }
+    // The layout is collapsed to the glyph height and centred in the button:
+    // a Rectangle child of a layout keeps its own height and is anchored to
+    // the top, so a full-height layout left the icon stuck at the top edge.
+    if root.icon != "" : HorizontalLayout {
+        width: 100%;
+        y: (parent.height - 10.5px) / 2;
+        height: 10.5px;
+        alignment: center;
+        spacing: 5px;
+        Icon {
+            width: 10.5px; height: 10.5px;
+            kind: root.icon;
+            sw: 1.6px;
+            tint: root.primary ? Theme.accent-text : (root.enabled ? Theme.text : Theme.faint);
+        }
+        Text {
+            text: root.label;
+            color: root.primary ? Theme.accent-text : (root.enabled ? Theme.text : Theme.faint);
+            font-size: Theme.f-body;
+            vertical-alignment: center;
+        }
+    }
+    if root.icon == "" : Text {
+        width: 100%; height: 100%;
+        text: root.label;
+        color: root.primary ? Theme.accent-text : (root.enabled ? Theme.text : Theme.faint);
+        font-size: Theme.f-body;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Small rounded chip used by filter rows (Go paintNodeFilterRow / log pills).
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    in property <bool> ok-tone: false;
+    in property <length> chip-w: 54px;
+    in property <length> chip-h: 26px;
+    callback clicked();
+
+    width: root.chip-w;
+    height: root.chip-h;
+    background: transparent;
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Rectangle {
+        width: 100%; height: 100%;
+        border-radius: root.chip-h / 2;
+        background: root.active
+            ? (root.ok-tone ? Theme.ok-soft : Theme.accent-soft)
+            : ((ta.has-hover ? Theme.card-hover : Theme.card));
+        border-width: root.active ? 0px : 1px;
+        border-color: Theme.line;
+    }
+    Text {
+        width: 100%; height: 100%;
+        text: root.label;
+        color: root.active ? (root.ok-tone ? Theme.ok : Theme.accent) : (ta.has-hover ? Theme.text : Theme.dim);
+        font-size: Theme.f-label;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

@@ -1,0 +1,200 @@
+// About page: centred brand hero card, then 更新 and 更多 groups of icon rows,
+// then the licence footer. Matches `gui_page_about_windows.go`.
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { Icon, HeadButton } from "widgets.slint";
+
+component AboutRow inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <string> sub;
+    in property <string> right: "none"; // button | ext | none
+    in property <string> btn-label: "";
+    in property <bool> primary: false;
+    in property <bool> divider: true;
+    in property <bool> clickable: false;
+    callback clicked();
+
+    width: 100%;
+    height: 60px;
+    background: transparent;
+
+    if root.divider : Rectangle { x: 18px; y: 59px; width: root.width - 36px; height: 1px; background: Theme.line; }
+    Rectangle {
+        x: 18px; y: 13px; width: 34px; height: 34px;
+        border-radius: 10px;
+        background: Theme.inset;
+    }
+    Icon {
+        x: 26.5px; y: 21.5px; width: 17px; height: 17px;
+        kind: root.icon;
+        tint: Theme.dim;
+        sw: 1.7px;
+    }
+    Text {
+        x: 65px; y: 9px;
+        width: root.width - 65px - 130px;
+        height: 20px;
+        text: root.label;
+        color: Theme.text;
+        font-size: Theme.f-body;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Text {
+        x: 65px; y: 27px;
+        width: root.width - 65px - 130px;
+        height: 16px;
+        text: root.sub;
+        color: Theme.faint;
+        font-size: Theme.f-caption;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    if root.clickable : TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    if root.right == "button" : HeadButton {
+        x: root.width - 18px - 92px;
+        y: 15px;
+        btn-w: 92px;
+        btn-h: 30px;
+        label: root.btn-label;
+        primary: root.primary;
+        clicked => { root.clicked(); }
+    }
+    if root.right == "ext" : Icon {
+        x: root.width - 18px - 16px;
+        y: 22px;
+        width: 16px; height: 16px;
+        kind: "external";
+        tint: Theme.faint;
+        sw: 1.7px;
+    }
+}
+
+export component AboutPage inherits Rectangle {
+    in property <string> app-version: "";
+    in property <string> core-sub: "";
+    in property <string> update-sub: "";
+    callback check-update();
+    callback upgrade-core();
+    callback open-link(url: string);
+    callback copy-diagnostics();
+
+    background: transparent;
+
+    property <length> card-w: root.width - 52px;
+    property <float> body-h-f: max((root.height / 1px) - 117.0, 160.0);
+    property <float> max-scroll-f: max(824.0 - root.body-h-f, 0.0);
+    property <float> track-h-f: root.body-h-f - 4.0;
+    property <float> thumb-h-f: max(root.track-h-f * root.body-h-f / 824.0, 42.0);
+    property <float> thumb-y-f: 99.0 + (root.max-scroll-f > 0.0
+        ? (min(-flick.content-y / 1px, root.max-scroll-f) / root.max-scroll-f) * (root.track-h-f - root.thumb-h-f)
+        : 0.0);
+
+    // ---- Page head -------------------------------------------------------
+    Text { x: 26px; y: 38px; width: 44px; height: 20px; text: Tr.pick(Tr.en, "关于", "About"); color: Theme.text; font-size: Theme.f-title; font-weight: 700; vertical-alignment: center; }
+    Text { x: 84px; y: 40px; width: root.width - 120px; height: 16px; text: Tr.pick(Tr.en, "本程序 · 开源许可 · 客户端更新 · 内核", "App · Licenses · Client Update · Core"); color: Theme.faint; font-size: Theme.f-label; vertical-alignment: center; }
+    Rectangle { x: 26px; y: 85px; width: root.width - 52px; height: 1px; background: Theme.line; }
+
+    flick := Flickable {
+        x: 26px;
+        y: 97px;
+        width: root.width - 52px;
+        height: root.height - 105px;
+        content-width: self.width;
+        content-height: 824px;
+
+        // Hero card
+        Rectangle {
+            x: 0; y: 0; width: root.card-w; height: 306px;
+            border-radius: Theme.radius-card;
+            background: Theme.card;
+            border-width: 1px; border-color: Theme.line2;
+            drop-shadow-blur: 12px;
+            drop-shadow-offset-y: 3px;
+            drop-shadow-color: Theme.shadow;
+        }
+        Image {
+            x: (root.card-w - 92px) / 2; y: 20px;
+            width: 92px; height: 92px;
+            source: @image-url("../../../assets/xehn-256.png");
+        }
+        Text {
+            x: 0; y: 122px; width: root.card-w; height: 24px;
+            text: "XEHN";
+            color: Theme.text;
+            font-size: Theme.f-product;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        HorizontalLayout {
+            x: 0; y: 148px; width: root.card-w; height: 20px;
+            alignment: center;
+            spacing: 8px;
+            Rectangle {
+                width: 46px; height: 20px; border-radius: 10px;
+                background: Theme.accent;
+                Text { width: 100%; height: 100%; text: root.app-version; color: Theme.accent-text; font-size: Theme.f-caption; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            Rectangle {
+                width: 56px; height: 20px; border-radius: 10px;
+                background: transparent;
+                border-width: 1px; border-color: Theme.line;
+                Text { width: 100%; height: 100%; text: "GPL-3.0"; color: Theme.faint; font-size: Theme.f-caption; horizontal-alignment: center; vertical-alignment: center; }
+            }
+        }
+        Text {
+            x: 30px; y: 176px; width: root.card-w - 60px; height: 20px;
+            text: Tr.pick(Tr.en, "Windows 桌面客户端 · 基于 WARP / MASQUE 的隧道代理，简单易用，开源无广告。", "Windows desktop client · WARP / MASQUE tunnel proxy, simple and open source, ad-free.");
+            color: Theme.dim;
+            font-size: Theme.f-label;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        HeadButton {
+            x: (root.card-w - 118px) / 2; y: 202px;
+            btn-w: 118px; btn-h: 32px;
+            label: Tr.pick(Tr.en, "检查更新", "Check for Updates");
+            icon: "sync";
+            clicked => { root.check-update(); }
+        }
+
+        // 更新
+        Text { x: 2px; y: 316px; width: root.card-w - 4px; height: 16px; text: Tr.pick(Tr.en, "更新", "Update"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
+        Rectangle { x: 0; y: 338px; width: root.card-w; height: 120px; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
+        AboutRow { x: 0; y: 338px; width: root.card-w; icon: "sync"; label: Tr.pick(Tr.en, "客户端更新", "Client Update"); sub: root.update-sub != "" ? root.update-sub : Tr.pick(Tr.en, "启动时检查新版本，发现后可直接安装", "Check for updates on launch and install directly"); right: "button"; btn-label: Tr.pick(Tr.en, "检查更新", "Check for Updates"); primary: true; clicked => { root.check-update(); } }
+        AboutRow { x: 0; y: 398px; width: root.card-w; icon: "chip"; label: Tr.pick(Tr.en, "内核", "Core"); sub: root.core-sub != "" ? root.core-sub : Tr.pick(Tr.en, "未探测", "Not probed"); right: "button"; btn-label: Tr.pick(Tr.en, "升级内核", "Upgrade Core"); divider: false; clicked => { root.upgrade-core(); } }
+
+        // 更多
+        Text { x: 2px; y: 468px; width: root.card-w - 4px; height: 16px; text: Tr.pick(Tr.en, "更多", "More"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
+        Rectangle { x: 0; y: 490px; width: root.card-w; height: 300px; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
+        AboutRow { x: 0; y: 490px; width: root.card-w; icon: "code"; label: Tr.pick(Tr.en, "项目", "Project"); sub: "github.com/hezhanleiok/xehn"; right: "ext"; clickable: true; clicked => { root.open-link("https://github.com/hezhanleiok/xehn"); } }
+        AboutRow { x: 0; y: 550px; width: root.card-w; icon: "send"; label: Tr.pick(Tr.en, "问题反馈", "Feedback"); sub: "github.com/hezhanleiok/xehn/issues"; right: "ext"; clickable: true; clicked => { root.open-link("https://github.com/hezhanleiok/xehn/issues"); } }
+        AboutRow { x: 0; y: 610px; width: root.card-w; icon: "link"; label: Tr.pick(Tr.en, "第三方声明", "Third-Party Notices"); sub: "github.com/hezhanleiok/xehn/blob/main/THIRD_PARTY_NOTICES.md"; right: "ext"; clickable: true; clicked => { root.open-link("https://github.com/hezhanleiok/xehn/blob/main/THIRD_PARTY_NOTICES.md"); } }
+        AboutRow { x: 0; y: 670px; width: root.card-w; icon: "info"; label: Tr.pick(Tr.en, "开源许可", "Open Source Licenses"); sub: "github.com/hezhanleiok/xehn/blob/main/third_party/GPL-3.0.txt"; right: "ext"; clickable: true; clicked => { root.open-link("https://github.com/hezhanleiok/xehn/blob/main/third_party/GPL-3.0.txt"); } }
+        AboutRow { x: 0; y: 730px; width: root.card-w; icon: "copy"; label: Tr.pick(Tr.en, "复制诊断信息", "Copy Diagnostics"); sub: Tr.pick(Tr.en, "把版本、内核与连接状态复制到剪贴板", "Copy version, core and connection status to the clipboard"); right: "none"; divider: false; clickable: true; clicked => { root.copy-diagnostics(); } }
+
+        Text {
+            x: 2px; y: 804px; width: root.card-w - 4px; height: 18px;
+            text: Tr.pick(Tr.en, "本软件开源免费，仅供学习交流使用，禁止售卖！", "Free and open source for learning and exchange only. Not for sale.");
+            color: Theme.faint;
+            font-size: Theme.f-label;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.max-scroll-f > 0.0 : Rectangle {
+        x: root.width - 12px; y: 99px; width: 4px; height: root.track-h-f * 1px;
+        border-radius: 2px; background: Theme.line.with-alpha(0.5);
+    }
+    if root.max-scroll-f > 0.0 : Rectangle {
+        x: root.width - 12px; y: root.thumb-y-f * 1px; width: 4px; height: root.thumb-h-f * 1px;
+        border-radius: 2px; background: Theme.accent.with-alpha(0.32);
+    }
+}

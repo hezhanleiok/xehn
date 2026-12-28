@@ -1,0 +1,1056 @@
+// Home page: hero card (state word, session line, ring key, protocol pill),
+// three-cell info bar and the node map card. Geometry is a direct port of the
+// Go `homeLayout()` so proportions match at every window size; the map body is
+// rendered by Rust (`map.rs`, ported from `rebuildMap`).
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { Icon, Flag } from "widgets.slint";
+
+// One row of the home subscription node picker (Go paintHomeNodePopup):
+// 36px row with a 24x16 flag chip, name, right-aligned latency and a tick on
+// the active row. Local coordinates; the instance carries x/y.
+component HomeNodeRow inherits Rectangle {
+    in property <string> cc;
+    in property <string> name;
+    in property <int> ms;
+    in property <bool> err;
+    in property <bool> active;
+    callback clicked();
+
+    width: 320px;
+    height: 36px;
+    background: transparent;
+
+    Rectangle {
+        x: 8px; y: 2px; width: parent.width - 16px; height: 32px;
+        border-radius: 7px;
+        background: root.active ? Theme.accent2.with-alpha(0.10) : (r-ta.has-hover ? Theme.card-hover : transparent);
+    }
+    Flag { x: 16px; y: 10px; width: 24px; height: 16px; cc: root.cc; radius: 3px; }
+    Text {
+        x: 50px; y: 0; width: parent.width - 154px; height: 36px;
+        text: root.name; color: Theme.text; font-size: Theme.f-body;
+        vertical-alignment: center; overflow: elide;
+    }
+    Text {
+        x: parent.width - 94px; y: 0; width: 64px; height: 36px;
+        text: root.err ? Tr.pick(Tr.en, "超时", "Timeout") : (root.ms > 0 ? "\{root.ms}ms" : "—");
+        color: root.err ? Theme.bad : (root.ms <= 0 ? Theme.faint : (root.ms < 250 ? Theme.ok2 : (root.ms < 600 ? Theme.warn : Theme.bad)));
+        font-size: Theme.f-label; horizontal-alignment: right; vertical-alignment: center;
+    }
+    if root.active : Icon {
+        x: parent.width - 24px; y: 12px; width: 12px; height: 12px;
+        kind: "check"; tint: Theme.accent2; sw: 2.0px;
+    }
+    r-ta := TouchArea {
+        x: 8px; y: 2px; width: parent.width - 16px; height: 32px;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component HomePage inherits Rectangle {
+    in property <int> session-state: 0; // 0 idle, 1 connecting, 2 connected
+    in property <string> proto-name: "WireGuard";
+    in property <string> exit-ip: "";
+    in property <string> geo-cc: "";
+    in property <string> geo-label: "";
+    in property <string> geo-sub: "";
+    in property <int> latency-ms: 0;
+    in property <string> uptime-text: "00:00:00";
+    in property <int> node-count: 0;
+    in property <image> map-image;
+    in property <length> marker-x: 0px;
+    in property <length> marker-y: 0px;
+    in property <bool> marker-visible: false;
+    in property <string> marker-label: "";
+    in property <string> marker-city: "";
+    in property <string> marker-cc: "";
+    in property <string> spin-arc: "";
+    in property <bool> map-world: false;
+    in property <bool> map-list: false;
+    in-out property <bool> proto-open: false;
+    // Subscription mode (Go ConnMode): the pill shows the active front node and
+    // opens the node picker instead of the protocol picker.
+    in-out property <string> conn-mode: "warp";
+    in-out property <bool> home-node-open: false;
+    in-out property <bool> home-auto-select: false;
+    in-out property <string> home-node-name: Tr.pick(Tr.en, "JP家宽01", "JP Home 01");
+    in-out property <string> home-node-cc: "JP";
+    in-out property <int> home-node-ms: 41;
+    in-out property <bool> home-node-err: false;
+    // Real subscription rows for the home node picker (Phase 6c): when
+    // `hn-real-mode` is true the five demo rows are replaced by these arrays.
+    in property <bool> hn-real-mode: false;
+    in property <int> hn-count: 5;
+    in property <[string]> hn-names;
+    in property <[string]> hn-ccs;
+    in property <[int]> hn-ms;
+    in property <[bool]> hn-errs;
+
+    callback connect-clicked();
+    callback proto-clicked();
+    callback proto-picked(name: string);
+    callback mode-page-requested();
+    callback hn-node-picked(name: string);
+    callback map-action(action: string);
+
+    property <bool> sub-mode: root.conn-mode == "subscription";
+    property <string> home-pill-label: root.home-auto-select ? Tr.pick(Tr.en, "自动 · \{root.home-node-name}", "Auto · \{root.home-node-name}") : root.home-node-name;
+    // Home node picker geometry (Go paintHomeNodePopup): 320 wide, head 30,
+    // auto 44, 5 rows of 36, footer 32, pad 8.
+    property <float> hn-ph-f: 16.0 + 30.0 + 44.0 + (root.hn-count * 1.0) * 36.0 + 32.0;
+    property <float> hn-px-f: max(min((root.dd-x / 1px) + 208.0, root.dw-f - 8.0 - 320.0), 8.0) - 208.0;
+    property <float> hn-below-f: (root.dd-y / 1px) + 46.0 + 8.0;
+    property <float> hn-above-f: (root.dd-y / 1px) - 8.0 - root.hn-ph-f;
+    property <float> hn-py-f: root.hn-below-f + root.hn-ph-f <= root.dh-f - 8.0
+        ? root.hn-below-f
+        : (root.hn-above-f >= 4.0
+            ? root.hn-above-f
+            : max(root.dh-f - 8.0 - root.hn-ph-f, 4.0));
+
+
+    // ---- Info bar: exit IP / country / latency ---------------------------
+    Rectangle {
+        x: root.gx;
+        y: root.info-y;
+        width: root.gw;
+        height: root.info-h;
+        border-radius: Theme.radius-card;
+        background: Theme.theme2
+            ? @linear-gradient(135deg, #FFFFFF 0%, #F4FAFF 60%, #E9F6FF 100%)
+            : Theme.card;
+        border-width: 1px;
+        border-color: Theme.line2;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: Theme.shadow;
+    }
+    Rectangle {
+        x: root.gx + root.gw / 3;
+        y: root.info-y + (root.info-h - 30px) / 2;
+        width: 1px;
+        height: 30px;
+        background: Theme.line;
+    }
+    Rectangle {
+        x: root.gx + root.gw * 2 / 3;
+        y: root.info-y + (root.info-h - 30px) / 2;
+        width: 1px;
+        height: 30px;
+        background: Theme.line;
+    }
+    // Cell 1 — local / exit IP
+    Text {
+        x: root.gx;
+        y: root.info-y + root.info-h / 2 - 20px;
+        width: root.gw / 3;
+        height: 14px;
+        text: root.ip-label;
+        color: Theme.dim;
+        font-size: Theme.f-caption;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Text {
+        x: root.gx;
+        y: root.info-y + root.info-h / 2 - 4px;
+        width: root.gw / 3;
+        height: 24px;
+        text: root.exit-ip == "" ? "—" : root.exit-ip;
+        color: root.exit-ip == "" ? Theme.faint : Theme.text;
+        font-family: Theme.font-mono;
+        font-size: Theme.f-mono-value;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    // Cell 2 — country / region
+    Text {
+        x: root.gx + root.gw / 3;
+        y: root.info-y + root.info-h / 2 - 20px;
+        width: root.gw / 3;
+        height: 14px;
+        text: Tr.pick(Tr.en, "国家 / 地区", "Country / Region");
+        color: Theme.dim;
+        font-size: Theme.f-caption;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.geo-cc == "" : Text {
+        x: root.gx + root.gw / 3;
+        y: root.info-y + root.info-h / 2 - 4px;
+        width: root.gw / 3;
+        height: 24px;
+        text: "—";
+        color: Theme.faint;
+        font-size: Theme.f-nav;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    if root.geo-cc != "" : HorizontalLayout {
+        x: root.gx + root.gw / 3;
+        y: root.info-y + root.info-h / 2 + 6px;
+        width: root.gw / 3;
+        height: 12px;
+        alignment: center;
+        spacing: 5px;
+        Flag {
+            width: 16.5px;
+            height: 11px;
+            cc: root.geo-cc;
+            radius: 2px;
+        }
+        Text {
+            text: root.geo-label;
+            color: Theme.text;
+            font-size: Theme.f-row;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.geo-sub;
+            color: Theme.faint;
+            font-size: Theme.f-caption;
+            vertical-alignment: center;
+        }
+    }
+    // Cell 3 — latency
+    Text {
+        x: root.gx + root.gw * 2 / 3;
+        y: root.info-y + root.info-h / 2 - 20px;
+        width: root.gw / 3;
+        height: 14px;
+        text: Tr.pick(Tr.en, "延迟", "Latency");
+        color: Theme.dim;
+        font-size: Theme.f-caption;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Text {
+        x: root.gx + root.gw * 2 / 3;
+        y: root.info-y + root.info-h / 2 - 4px;
+        width: root.gw / 3;
+        height: 24px;
+        text: root.lat-text;
+        color: root.lat-color;
+        font-family: Theme.font-mono;
+        font-size: Theme.f-mono-value;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // ---- Map card: head row (pin, title, count, tools) + body ------------
+    Rectangle {
+        x: root.gx;
+        y: root.map-y;
+        width: root.gw;
+        height: root.map-h;
+        border-radius: Theme.radius-card;
+        background: Theme.theme2
+            ? @linear-gradient(160deg, #FFFFFF 0%, #F5FAFF 50%, #EAF5FF 100%)
+            : Theme.card;
+        border-width: 1px;
+        border-color: Theme.line2;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: Theme.shadow;
+    }
+    Icon {
+        x: root.gx + 13.5px;
+        y: root.map-y + 23px - 5.6px;
+        width: 11.25px;
+        height: 11.25px;
+        kind: "pin";
+        tint: Theme.accent;
+    }
+    Text {
+        x: root.gx + 13.5px + 11.25px + 6px;
+        y: root.map-y;
+        width: 60px;
+        height: 46px;
+        text: Tr.pick(Tr.en, "节点地图", "Node Map");
+        color: Theme.text;
+        font-size: Theme.f-body;
+        vertical-alignment: center;
+    }
+    Text {
+        x: root.gx + 13.5px + 11.25px + 6px + 60px;
+        y: root.map-y;
+        width: 130px;
+        height: 46px;
+        text: Tr.total-nodes(root.node-count, Tr.en);
+        color: Theme.faint;
+        font-size: Theme.f-caption;
+        vertical-alignment: center;
+    }
+
+    // Head tools, right to left: 定位, zoom pair, 地图/列表 switch.
+    Rectangle {
+        x: root.loc-x;
+        y: root.tools-y;
+        width: 58px;
+        height: 18px;
+        border-radius: 9px;
+        background: Theme.inset;
+        border-width: 1px;
+        border-color: Theme.line;
+        Icon {
+            x: 6px; y: 4px; width: 10px; height: 10px;
+            kind: "pin";
+            tint: Theme.dim;
+        }
+        Text {
+            x: 18px; y: 0; width: 38px; height: 18px;
+            text: Tr.pick(Tr.en, "定位", "Locate");
+            color: Theme.dim;
+            font-size: Theme.f-caption;
+            vertical-alignment: center;
+        }
+        loc-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.map-action("locate"); }
+        }
+    }
+    Rectangle {
+        x: root.plus-x;
+        y: root.tools-y;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: Theme.inset;
+        border-width: 1px;
+        border-color: Theme.line;
+        Rectangle { x: 5px; y: 8.4px; width: 8px; height: 1.2px; background: Theme.dim; }
+        Rectangle { x: 8.4px; y: 5px; width: 1.2px; height: 8px; background: Theme.dim; }
+        plus-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.map-action("zoom-in"); }
+        }
+    }
+    Rectangle {
+        x: root.minus-x;
+        y: root.tools-y;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: Theme.inset;
+        border-width: 1px;
+        border-color: Theme.line;
+        Rectangle { x: 5px; y: 8.4px; width: 8px; height: 1.2px; background: Theme.dim; }
+        minus-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.map-action("zoom-out"); }
+        }
+    }
+    Rectangle {
+        x: root.seg-x;
+        y: root.tools-y - 2px;
+        width: 84px;
+        height: 22px;
+        border-radius: 7px;
+        background: Theme.inset;
+        border-width: 1px;
+        border-color: Theme.line;
+        Rectangle {
+            x: 2px; y: 2px; width: 40px; height: 18px;
+            border-radius: 5px;
+            background: !root.map-list ? Theme.overlay : transparent;
+        }
+        Rectangle {
+            x: 42px; y: 2px; width: 40px; height: 18px;
+            border-radius: 5px;
+            background: root.map-list ? Theme.overlay : transparent;
+        }
+        Text {
+            x: 2px; y: 2px; width: 40px; height: 18px;
+            text: Tr.pick(Tr.en, "地图", "Map");
+            color: !root.map-list ? Theme.text : Theme.dim;
+            font-size: Theme.f-caption;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Text {
+            x: 42px; y: 2px; width: 40px; height: 18px;
+            text: Tr.pick(Tr.en, "列表", "List");
+            color: root.map-list ? Theme.text : Theme.dim;
+            font-size: Theme.f-caption;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        map-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.map-action("view-map"); }
+        }
+        list-ta := TouchArea {
+            x: 42px;
+            width: 40px;
+            mouse-cursor: pointer;
+            clicked => { root.map-action("view-list"); }
+        }
+    }
+
+    Rectangle {
+        x: root.gx + 1px;
+        y: root.map-y + 46px;
+        width: root.gw - 2px;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    // Map body: Rust-rendered dot matrix plus the live marker overlay.
+    if root.map-body-h > 8px : Rectangle {
+        x: root.gx + 1px;
+        y: root.map-y + 46px;
+        width: root.map-body-w;
+        height: root.map-body-h;
+        background: root.map-list ? Theme.inset : transparent;
+
+        if root.map-list : Rectangle {
+            width: 100%; height: 100%;
+            background: Theme.inset;
+            Rectangle {
+                x: 0; y: 3px; width: 100%; height: 26px;
+                background: Theme.inset;
+                Flag { x: 13.5px; y: 7.5px; width: 16.5px; height: 11px; cc: root.geo-cc == "" ? "JP" : root.geo-cc; radius: 2px; }
+                Text { x: 35.5px; y: 3px; width: 140px; height: 26px; text: root.geo-label == "" ? Tr.pick(Tr.en, "日本 · JP", "Japan · JP") : root.geo-label; color: Theme.text; font-size: Theme.f-label; vertical-alignment: center; }
+                Text { x: parent.width - 93.5px; y: 3px; width: 80px; height: 26px; text: "\{root.node-count}"; color: Theme.dim; font-family: Theme.font-mono; font-size: Theme.f-mono; horizontal-alignment: right; vertical-alignment: center; }
+            }
+        }
+        if !root.map-list : Image {
+            width: 100%;
+            height: 100%;
+            source: root.map-image;
+        }
+        if !root.map-list && root.marker-visible : Rectangle {
+            // Active marker: double ring, gradient-style dot, white core.
+            x: root.marker-x - 12px;
+            y: root.marker-y - 12px;
+            width: 24px;
+            height: 24px;
+            border-radius: 12px;
+            border-width: 1px;
+            border-color: Theme.ok.with-alpha(0.55);
+            background: transparent;
+        }
+        if !root.map-list && root.marker-visible : Rectangle {
+            x: root.marker-x - 8.6px;
+            y: root.marker-y - 8.6px;
+            width: 17.2px;
+            height: 17.2px;
+            border-radius: 8.6px;
+            border-width: 1px;
+            border-color: Theme.ok.with-alpha(0.6);
+            background: transparent;
+        }
+        if !root.map-list && root.marker-visible : Rectangle {
+            x: root.marker-x - 5.6px;
+            y: root.marker-y - 5.6px;
+            width: 11.2px;
+            height: 11.2px;
+            border-radius: 5.6px;
+            background: Theme.ok;
+        }
+        if !root.map-list && root.marker-visible : Rectangle {
+            x: root.marker-x - 1.6px;
+            y: root.marker-y - 1.6px;
+            width: 3.2px;
+            height: 3.2px;
+            border-radius: 1.6px;
+            background: #FFFFFF;
+        }
+        if !root.map-list && root.marker-visible : Rectangle {
+            x: root.marker-pill-x;
+            y: root.marker-y - 9px;
+            height: 18px;
+            width: root.pill-w;
+            border-radius: 9px;
+            background: Theme.card;
+            border-width: 1px;
+            border-color: Theme.line;
+
+            Flag {
+                x: 5px; y: 4.5px;
+                width: 13.5px; height: 9px;
+                cc: root.marker-cc;
+                radius: 1.5px;
+            }
+            Text {
+                x: 22px; y: 0; width: 54px; height: 18px;
+                text: root.marker-label;
+                color: Theme.text;
+                font-size: Theme.f-label;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            Text {
+                x: 76px; y: 0; width: root.pill-w - 82px; height: 18px;
+                text: root.marker-city;
+                color: Theme.faint;
+                font-size: Theme.f-caption;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+    // Protocol picker popup geometry (Go paintProtoPopup): 6 rows of 30px,
+    // pad 6, width = pill width, placed below the pill or flipped above it.
+    property <float> proto-row-h: 30.0;
+    property <float> proto-ph-f: 12.0 + 6.0 * 30.0;
+    property <float> dw-f: (root.width / 1px) + 208.0;
+    property <float> dh-f: root.height / 1px;
+    property <float> proto-px-f: max(min((root.dd-x / 1px) + 208.0, root.dw-f - 8.0 - (root.dd-w / 1px)), 8.0) - 208.0;
+    property <float> proto-below-f: (root.dd-y / 1px) + 46.0 + 6.0;
+    property <float> proto-above-f: (root.dd-y / 1px) - 6.0 - root.proto-ph-f;
+    property <float> proto-py-f: root.proto-below-f + root.proto-ph-f <= root.dh-f - 8.0
+        ? root.proto-below-f
+        : (root.proto-above-f >= 4.0
+            ? root.proto-above-f
+            : (((root.dh-f - 8.0) - root.proto-below-f) >= ((root.dd-y / 1px) - 6.0 - 4.0)
+                ? max(root.dh-f - 8.0 - root.proto-ph-f, 4.0)
+                : 4.0));
+    property <string> proto-state: root.proto-probed ? Tr.pick(Tr.en, "可用", "Available") : Tr.pick(Tr.en, "未探测", "Not probed");
+    in property <bool> proto-probed: false;
+    in property <string> error-text: "";
+    in property <string> notice-text: "";
+
+    background: transparent;
+
+    property <bool> connected: root.session-state == 2;
+    property <bool> connecting: root.session-state == 1;
+    property <bool> failed: root.session-state == 3;
+    property <string> state-word: root.connected ? Tr.pick(Tr.en, "● 已连接", "● Connected") : (root.connecting ? Tr.pick(Tr.en, "正在连接", "Connecting") : (root.failed ? Tr.pick(Tr.en, "连接失败", "Connection Failed") : Tr.pick(Tr.en, "未连接", "Disconnected")));
+    property <color> state-color: root.connected ? Theme.ok : (root.connecting ? Theme.text : (root.failed ? Theme.bad : Theme.dim));
+    property <string> state-sub: root.connected ? (root.notice-text != "" ? root.notice-text : root.uptime-text) : (root.connecting ? Tr.pick(Tr.en, "正在建立隧道…", "Establishing tunnel…") : (root.failed ? (root.error-text != "" ? root.error-text : Tr.pick(Tr.en, "连接失败", "Connection failed")) : Tr.pick(Tr.en, "点击圆形按键开始连接", "Click the circle button to connect")));
+    property <string> ip-label: root.connected ? Tr.pick(Tr.en, "出口 IP", "Exit IP") : Tr.pick(Tr.en, "本机 IP", "Local IP");
+    property <string> lat-text: root.latency-ms > 0 ? "\{root.latency-ms} ms" : "—";
+    property <color> lat-color: root.latency-ms <= 0 ? Theme.faint : (root.latency-ms < 250 ? Theme.ok2 : (root.latency-ms < 600 ? Theme.warn : Theme.bad));
+
+    property <length> dh: root.height - 34px;
+    property <length> gx: 26px;
+    property <length> gw: root.width - 52px;
+    property <length> cx: root.gx + root.gw / 2;
+    property <length> avail: root.dh - 36px;
+    property <length> info-h: min(max(root.avail * 0.10, 62px), 76px);
+    property <length> ring-calc: min(max(min(116px, root.gw * 0.127), 96px), 116px);
+    // Connected key reference (theme 2 art): 96px outer ring, ~76px green disc
+    // with a white link glyph. The whole stack sits near the card top.
+    property <length> word-h: 22px;
+    property <length> sub-h: 16px;
+    property <length> dd-h: 46px;
+    property <length> ring-gap: 8px;
+    property <length> word-gap: 2px;
+    property <length> dd-gap: 10px;
+    property <length> retry-gap: 8px;
+    property <length> retry-h: 34px;
+    property <length> ring-size: root.ring-calc;
+    // Stack top-to-bottom: ring key, status word, uptime/state line, pill.
+    property <length> stack-h: root.ring-size + root.ring-gap + root.word-h + root.word-gap
+        + root.sub-h + root.dd-gap + root.dd-h
+        + (root.failed ? root.retry-gap + root.retry-h : 0px);
+    property <length> hero-y: 38px;
+    property <length> card-gap: 8px;
+    // User rule: the hero (connect button) card and the map card are the same
+    // height, with tight 8px gaps between hero / info bar / map.
+    property <length> cards-h: max(
+        (root.height - 6px - root.hero-y - root.info-h - root.card-gap * 2) / 2,
+        root.stack-h + 12px
+    );
+    property <length> hero-h: root.cards-h;
+    property <length> top: root.hero-y + max((root.hero-h - root.stack-h) / 2, 6px);
+    property <length> word-y: root.top + root.ring-size + root.ring-gap;
+    property <length> uptime-y: root.word-y + root.word-h + root.word-gap;
+    property <length> disc-cy: root.top + root.ring-size / 2;
+    property <length> dd-y: root.uptime-y + root.sub-h + root.dd-gap;
+    property <length> retry-y: root.dd-y + root.dd-h + root.retry-gap;
+    // Content-measured pill width (Go homeDropdownWidth): icon + label +
+    // caption + padding, floored at 240 and capped at min(400, card-30).
+    property <length> dd-w: min(
+        root.proto-name == "MASQUE in MASQUE" ? 280px : 240px,
+        min(400px, root.gw - 30px)
+    );
+    property <length> dd-x: root.cx - root.dd-w / 2;
+    property <length> info-y: root.hero-y + root.hero-h + root.card-gap;
+    property <length> map-y: root.info-y + root.info-h + root.card-gap;
+    // Map card runs down to a 6px bottom margin on every theme.
+    property <length> map-h: max(root.height - 6px - root.map-y, 96px);
+    property <length> ring-w: max(4px, root.ring-size * 0.036);
+    property <length> inner-d: root.ring-size * 0.79;
+    // Power glyph proportions measured from the art (mock 1440x900: 46px
+    // outer diameter, 4px ring stroke, 7.5px stem, on a 121px inner disc).
+    // The stem is a filled bar in the art, hence wider than the ring stroke.
+    property <length> glyph-box: root.inner-d * 0.3802;
+    property <length> glyph-w: max(3px, root.inner-d * 0.033);
+    property <length> glyph-stem-w: root.inner-d * 0.0626;
+    property <length> glyph-r: root.inner-d * 0.1736;
+    property <length> link-size: root.inner-d * 0.46;
+    property <length> map-body-w: root.gw - 2px;
+    property <length> map-body-h: max(root.map-h - 46px, 8px);
+    property <length> map-right: root.gx + root.gw - 13.5px;
+    property <length> tools-y: root.map-y + 14px;
+    property <length> loc-x: root.map-right - 58px;
+    property <length> plus-x: root.loc-x - 6px - 18px;
+    property <length> minus-x: root.plus-x - 3px - 18px;
+    property <length> seg-x: root.minus-x - 6px - 84px;
+    property <length> pill-w: 13.5px + 6px + 50px + 6px + 20px + 18px;
+    property <length> marker-pill-x: (root.marker-x + 14px + root.pill-w > root.map-body-w - 8px)
+        ? root.marker-x - 14px - root.pill-w
+        : root.marker-x + 14px;
+
+    // ---- Hero card -------------------------------------------------------
+    Rectangle {
+        x: root.gx;
+        y: root.hero-y;
+        width: root.gw;
+        height: root.hero-h;
+        border-radius: Theme.radius-card;
+        background: Theme.theme2
+            ? @linear-gradient(125deg, #FFFFFF 0%, #F6FBFF 34%, #E6F5FF 68%, #D9F2FF 100%)
+            : Theme.card;
+        border-width: 1px;
+        border-color: Theme.theme2 ? #D3E5FA : Theme.line2;
+        drop-shadow-blur: 12px;
+        drop-shadow-offset-y: 3px;
+        drop-shadow-color: Theme.shadow;
+        clip: true;
+        // Theme 2 soft aqua waves inside the hero card (wide, shallow ellipses
+        // clipped by the card so their edges read as gentle curves).
+        if Theme.theme2 : Rectangle {
+            x: -180px; y: parent.height - 150px;
+            width: parent.width + 280px; height: 270px;
+            border-radius: 135px;
+            background: #C6E6FF.with-alpha(0.32);
+        }
+        if Theme.theme2 : Rectangle {
+            x: parent.width * 0.28; y: parent.height - 118px;
+            width: parent.width * 0.95; height: 220px;
+            border-radius: 110px;
+            background: #BDEFFF.with-alpha(0.32);
+        }
+    }
+
+    Text {
+        x: root.gx;
+        y: root.word-y;
+        width: root.gw;
+        height: root.word-h;
+        text: root.state-word;
+        color: root.state-color;
+        font-size: Theme.f-state;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Text {
+        x: root.gx + 16px;
+        y: root.uptime-y;
+        width: root.gw - 32px;
+        height: root.sub-h;
+        text: root.state-sub;
+        color: root.connected && root.notice-text != "" ? Theme.warn : Theme.faint;
+        font-family: root.connected && root.notice-text == "" ? Theme.font-mono : Theme.font-family;
+        font-size: Theme.f-mono;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Halo: a soft breath behind the key while connecting or up (Go glowAlpha;
+    // three stacked translucent discs approximate the radial falloff).
+    if root.connected || root.connecting : Rectangle {
+        x: root.cx - root.ring-size / 2 - 16px;
+        y: root.disc-cy - root.ring-size / 2 - 16px;
+        width: root.ring-size + 32px; height: root.ring-size + 32px;
+        border-radius: (root.ring-size + 32px) / 2;
+        background: (root.connected ? #22C55E : Theme.accent).with-alpha(0.04);
+    }
+    if root.connected || root.connecting : Rectangle {
+        x: root.cx - root.ring-size / 2 - 10px;
+        y: root.disc-cy - root.ring-size / 2 - 10px;
+        width: root.ring-size + 20px; height: root.ring-size + 20px;
+        border-radius: (root.ring-size + 20px) / 2;
+        background: (root.connected ? #22C55E : Theme.accent).with-alpha(0.05);
+    }
+    if root.connected || root.connecting : Rectangle {
+        x: root.cx - root.ring-size / 2 - 4px;
+        y: root.disc-cy - root.ring-size / 2 - 4px;
+        width: root.ring-size + 8px; height: root.ring-size + 8px;
+        border-radius: (root.ring-size + 8px) / 2;
+        background: (root.connected ? #22C55E : Theme.accent).with-alpha(0.05);
+    }
+
+    // Ring key: connected = thin mint outer ring + filled green disc; idle /
+    // connecting = track groove + state arc.
+    Rectangle {
+        x: root.cx - root.ring-size / 2;
+        y: root.disc-cy - root.ring-size / 2;
+        width: root.ring-size;
+        height: root.ring-size;
+        border-radius: root.ring-size / 2;
+        background: transparent;
+        border-width: root.connected ? 1.5px : root.ring-w;
+        border-color: root.connected ? Theme.ok2.with-alpha(0.42) : Theme.track;
+    }
+    // Connecting arc: a 30% sweep travelling at 220°/s (Go ringFraction).
+    // The software renderer does not paint stroked Path arcs, so the app crate
+    // feeds a filled annular-sector polygon (viewbox 100) on every tick.
+    if root.connecting && root.spin-arc != "" : Path {
+        x: root.cx - root.ring-size / 2;
+        y: root.disc-cy - root.ring-size / 2;
+        width: root.ring-size;
+        height: root.ring-size;
+        viewbox-width: 100;
+        viewbox-height: 100;
+        fill: Theme.accent;
+        stroke: transparent;
+        commands: root.spin-arc;
+    }
+    Rectangle {
+        x: root.cx - root.inner-d / 2;
+        y: root.disc-cy - root.inner-d / 2;
+        width: root.inner-d;
+        height: root.inner-d;
+        border-radius: root.inner-d / 2;
+        background: root.connected
+            ? @linear-gradient(160deg, #5CFFA8 0%, #2BE884 52%, #0AD86C 100%)
+            : Theme.inset;
+        border-width: root.connected ? 1px : 0px;
+        border-color: #0FA566;
+
+        // Connected: white chain-link glyph (theme reference art), used for
+        // every theme instead of the old check mark.
+        if root.connected : Icon {
+            x: (parent.width - root.link-size) / 2;
+            y: (parent.height - root.link-size) / 2;
+            width: root.link-size;
+            height: root.link-size;
+            kind: "link";
+            tint: #FFFFFF;
+            sw: 4.0px;
+        }
+        // Power glyph: ring open at the top (304° arc), plus a stem through the
+        // gap. Built from rectangles because the software renderer does not
+        // paint stroked Path arcs.
+        if !root.connected : Rectangle {
+            x: (parent.width - root.glyph-box) / 2;
+            y: (parent.height - root.glyph-box) / 2;
+            width: root.glyph-box;
+            height: root.glyph-box;
+            border-radius: self.width / 2;
+            border-width: root.glyph-w;
+            border-color: root.failed ? Theme.bad : Theme.text;
+            background: transparent;
+        }
+        if !root.connected : Rectangle {
+            x: (parent.width - root.glyph-r * 0.939) / 2;
+            y: parent.height / 2 - root.glyph-r - root.glyph-w / 2 - 0.5px;
+            width: root.glyph-r * 0.939;
+            height: root.glyph-r * (1.0 - 0.8829) + root.glyph-w / 2 + 0.5px;
+            background: Theme.inset;
+        }
+        if !root.connected : Rectangle {
+            x: (parent.width - root.glyph-stem-w) / 2;
+            y: parent.height / 2 - root.glyph-r - 0.5px;
+            width: root.glyph-stem-w;
+            height: root.glyph-r * 0.95;
+            border-radius: root.glyph-stem-w / 2;
+            background: root.failed ? Theme.bad : Theme.text;
+        }
+    }
+    TouchArea {
+        x: root.cx - root.ring-size / 2 - 8px;
+        y: root.disc-cy - root.ring-size / 2 - 8px;
+        width: root.ring-size + 16px;
+        height: root.ring-size + 16px;
+        mouse-cursor: pointer;
+        clicked => { root.connect-clicked(); }
+    }
+
+    // Protocol pill: recessed inset with hairline, shield + name + caption + chevron.
+    Rectangle {
+        x: root.dd-x;
+        y: root.dd-y;
+        width: root.dd-w;
+        height: 46px;
+        border-radius: 23px;
+        background: Theme.inset;
+        border-width: 1px;
+        border-color: Theme.line;
+
+        // Collapsed to the glyph height and centred: layout children that are
+        // rectangles keep their own height and are anchored to the top.
+        if !root.sub-mode : HorizontalLayout {
+            x: 0;
+            y: (parent.height - 17px) / 2;
+            width: parent.width;
+            height: 17px;
+            alignment: center;
+            spacing: 7px;
+
+            Icon {
+                width: 15px;
+                height: 15px;
+                kind: "shield";
+                tint: Theme.dim;
+                sw: 1.7px;
+            }
+            Text {
+                text: root.proto-name;
+                color: Theme.text;
+                font-size: Theme.f-row;
+                vertical-alignment: center;
+            }
+            Text {
+                text: Tr.pick(Tr.en, "协议", "Protocol");
+                color: Theme.faint;
+                font-size: Theme.f-caption;
+                vertical-alignment: center;
+            }
+        }
+        // Subscription mode: optional bolt tile / flag / globe, node name and
+        // its measured latency (Go paintHomeDropdown sub branch).
+        if root.sub-mode && root.home-auto-select : Rectangle {
+            x: 34.5px; y: 6.75px; width: 32.5px; height: 32.5px;
+            border-radius: 6px;
+            background: Theme.accent2.with-alpha(0.18);
+            Icon { x: 8.45px; y: 8.45px; width: 15.6px; height: 15.6px; kind: "bolt"; tint: Theme.accent2; }
+        }
+        if root.sub-mode && !root.home-auto-select && root.home-node-cc != "" : Flag {
+            x: 34.5px; y: 17px; width: 18px; height: 12px;
+            cc: root.home-node-cc; radius: 2px;
+        }
+        if root.sub-mode && !root.home-auto-select && root.home-node-cc == "" : Icon {
+            x: 34.5px; y: 16.25px; width: 13.5px; height: 13.5px;
+            kind: "globe"; tint: Theme.accent; sw: 1.7px;
+        }
+        if root.sub-mode : Text {
+            x: root.home-auto-select ? 73.75px : 59.25px;
+            y: 0;
+            width: parent.width - (root.home-auto-select ? 73.75px : 59.25px) - (root.home-node-ms > 0 ? 62px : 26px);
+            height: 46px;
+            text: root.home-pill-label;
+            color: Theme.text;
+            font-size: Theme.f-row;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.sub-mode && root.home-node-ms > 0 : Text {
+            x: parent.width - 60px; y: 0; width: 36px; height: 46px;
+            text: "\{root.home-node-ms}ms";
+            color: root.home-node-ms < 250 ? Theme.ok2 : (root.home-node-ms < 600 ? Theme.warn : Theme.bad);
+            font-size: Theme.f-body;
+            font-weight: 700;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Icon {
+            x: parent.width - 19px;
+            y: 18px;
+            width: 10px;
+            height: 10px;
+            kind: "chevron";
+            tint: root.sub-mode ? Theme.faint : Theme.dim;
+            sw: 1.8px;
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                if (root.sub-mode) {
+                    root.home-node-open = !root.home-node-open;
+                } else {
+                    root.proto-open = !root.proto-open;
+                }
+                root.proto-clicked();
+            }
+        }
+    }
+
+    // Failed state: the accent retry pill under the protocol pill.
+    if root.failed : Rectangle {
+        x: root.cx - 45px;
+        y: root.retry-y;
+        width: 90px; height: 46px;
+        border-radius: 23px;
+        background: retry-ta.has-hover ? Theme.accent.with-alpha(0.9) : Theme.accent;
+        Text {
+            width: 100%; height: 100%;
+            text: Tr.pick(Tr.en, "重试", "Retry");
+            color: Theme.accent-text;
+            font-size: Theme.f-row;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        retry-ta := TouchArea { mouse-cursor: pointer; clicked => { root.connect-clicked(); } }
+    }
+
+    // Click anywhere outside the protocol popup closes it (Go dismisses the
+    // open dropdown on any outside press).
+    if root.proto-open : Rectangle {
+        x: 0; y: 0; width: root.width; height: root.height;
+        background: transparent;
+        TouchArea { mouse-cursor: default; clicked => { root.proto-open = false; } }
+    }
+    // ---- Protocol picker popup (Go paintProtoPopup) ----------------------
+    // One row per protocol: display name + capability dot/state. Rows close
+    // the popup and report the pick; Phase 3 forwards it to the engine.
+    if root.proto-open : Rectangle {
+        x: root.proto-px-f * 1px;
+        y: root.proto-py-f * 1px;
+        width: root.dd-w;
+        height: root.proto-ph-f * 1px;
+        border-radius: Theme.radius-panel;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.line2;
+        drop-shadow-blur: 16px;
+        drop-shadow-offset-y: 5px;
+        drop-shadow-color: Theme.shadow;
+        // Consume clicks on the popup chrome so they do not fall through to
+        // the dismiss backdrop underneath.
+        TouchArea { x: 0; y: 0; width: parent.width; height: parent.height; }
+
+        Rectangle {
+            x: 6px; y: 6px; width: parent.width - 12px; height: 30px; border-radius: Theme.radius-ctrl;
+            background: p0-ta.has-hover ? Theme.card-hover : transparent;
+            Text { x: 10px; y: 0; width: parent.width - 118px; height: 30px; text: "WireGuard"; color: root.proto-name == "WireGuard" ? Theme.accent : Theme.text; font-size: Theme.f-body; vertical-alignment: center; }
+            Rectangle { x: parent.width - 71px; y: 12px; width: 6px; height: 6px; border-radius: 3px; background: root.proto-probed ? Theme.ok : Theme.faint; }
+            Text { x: parent.width - 58px; y: 0; width: 50px; height: 30px; text: root.proto-state; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; }
+            p0-ta := TouchArea { mouse-cursor: pointer; clicked => { root.proto-open = false; root.proto-picked("WireGuard"); } }
+        }
+        Rectangle {
+            x: 6px; y: 36px; width: parent.width - 12px; height: 30px; border-radius: Theme.radius-ctrl;
+            background: p1-ta.has-hover ? Theme.card-hover : transparent;
+            Text { x: 10px; y: 0; width: parent.width - 118px; height: 30px; text: "AWG"; color: root.proto-name == "AWG" ? Theme.accent : Theme.text; font-size: Theme.f-body; vertical-alignment: center; }
+            Rectangle { x: parent.width - 71px; y: 12px; width: 6px; height: 6px; border-radius: 3px; background: root.proto-probed ? Theme.ok : Theme.faint; }
+            Text { x: parent.width - 58px; y: 0; width: 50px; height: 30px; text: root.proto-state; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; }
+            p1-ta := TouchArea { mouse-cursor: pointer; clicked => { root.proto-open = false; root.proto-picked("AWG"); } }
+        }
+        Rectangle {
+            x: 6px; y: 66px; width: parent.width - 12px; height: 30px; border-radius: Theme.radius-ctrl;
+            background: p2-ta.has-hover ? Theme.card-hover : transparent;
+            Text { x: 10px; y: 0; width: parent.width - 118px; height: 30px; text: "GOOL"; color: root.proto-name == "GOOL" ? Theme.accent : Theme.text; font-size: Theme.f-body; vertical-alignment: center; }
+            Rectangle { x: parent.width - 71px; y: 12px; width: 6px; height: 6px; border-radius: 3px; background: root.proto-probed ? Theme.ok : Theme.faint; }
+            Text { x: parent.width - 58px; y: 0; width: 50px; height: 30px; text: root.proto-state; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; }
+            p2-ta := TouchArea { mouse-cursor: pointer; clicked => { root.proto-open = false; root.proto-picked("GOOL"); } }
+        }
+        Rectangle {
+            x: 6px; y: 96px; width: parent.width - 12px; height: 30px; border-radius: Theme.radius-ctrl;
+            background: p3-ta.has-hover ? Theme.card-hover : transparent;
+            Text { x: 10px; y: 0; width: parent.width - 118px; height: 30px; text: "MASQUE H3"; color: root.proto-name == "MASQUE H3" ? Theme.accent : Theme.text; font-size: Theme.f-body; vertical-alignment: center; }
+            Rectangle { x: parent.width - 71px; y: 12px; width: 6px; height: 6px; border-radius: 3px; background: root.proto-probed ? Theme.ok : Theme.faint; }
+            Text { x: parent.width - 58px; y: 0; width: 50px; height: 30px; text: root.proto-state; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; }
+            p3-ta := TouchArea { mouse-cursor: pointer; clicked => { root.proto-open = false; root.proto-picked("MASQUE H3"); } }
+        }
+        Rectangle {
+            x: 6px; y: 126px; width: parent.width - 12px; height: 30px; border-radius: Theme.radius-ctrl;
+            background: p4-ta.has-hover ? Theme.card-hover : transparent;
+            Text { x: 10px; y: 0; width: parent.width - 118px; height: 30px; text: "MASQUE H2"; color: root.proto-name == "MASQUE H2" ? Theme.accent : Theme.text; font-size: Theme.f-body; vertical-alignment: center; }
+            Rectangle { x: parent.width - 71px; y: 12px; width: 6px; height: 6px; border-radius: 3px; background: root.proto-probed ? Theme.ok : Theme.faint; }
+            Text { x: parent.width - 58px; y: 0; width: 50px; height: 30px; text: root.proto-state; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; }
+            p4-ta := TouchArea { mouse-cursor: pointer; clicked => { root.proto-open = false; root.proto-picked("MASQUE H2"); } }
+        }
+        Rectangle {
+            x: 6px; y: 156px; width: parent.width - 12px; height: 30px; border-radius: Theme.radius-ctrl;
+            background: p5-ta.has-hover ? Theme.card-hover : transparent;
+            Text { x: 10px; y: 0; width: parent.width - 118px; height: 30px; text: "MASQUE in MASQUE"; color: root.proto-name == "MASQUE in MASQUE" ? Theme.accent : Theme.text; font-size: Theme.f-body; vertical-alignment: center; }
+            Rectangle { x: parent.width - 71px; y: 12px; width: 6px; height: 6px; border-radius: 3px; background: root.proto-probed ? Theme.ok : Theme.faint; }
+            Text { x: parent.width - 58px; y: 0; width: 50px; height: 30px; text: root.proto-state; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; }
+            p5-ta := TouchArea { mouse-cursor: pointer; clicked => { root.proto-open = false; root.proto-picked("MASQUE in MASQUE"); } }
+        }
+    }
+
+    // ---- Home subscription node picker (Go paintHomeNodePopup) ------------
+    if root.home-node-open && root.sub-mode : Rectangle {
+        x: 0; y: 0; width: root.width; height: root.height;
+        background: transparent;
+        TouchArea { mouse-cursor: default; clicked => { root.home-node-open = false; } }
+    }
+    if root.home-node-open && root.sub-mode : Rectangle {
+        x: root.hn-px-f * 1px;
+        y: root.hn-py-f * 1px;
+        width: 320px;
+        height: root.hn-ph-f * 1px;
+        border-radius: Theme.radius-panel;
+        background: Theme.overlay;
+        border-width: 1px;
+        border-color: Theme.line;
+        drop-shadow-blur: 18px;
+        drop-shadow-offset-y: 6px;
+        drop-shadow-color: Theme.shadow;
+        TouchArea { x: 0; y: 0; width: parent.width; height: parent.height; }
+
+        Text { x: 16px; y: 8px; width: 180px; height: 30px; text: Tr.pick(Tr.en, "选择节点 · 按延迟排序", "Select Node · Sorted by latency"); color: Theme.faint; font-size: Theme.f-label; vertical-alignment: center; }
+        Text { x: 202px; y: 8px; width: 102px; height: 30px; text: Tr.n-nodes(root.hn-count, Tr.en); color: Theme.faint; font-size: Theme.f-caption; horizontal-alignment: right; vertical-alignment: center; }
+        Rectangle { x: 12px; y: 38px; width: 296px; height: 1px; background: Theme.line2; }
+
+        Rectangle {
+            x: 8px; y: 42px; width: 304px; height: 36px;
+            border-radius: 7px;
+            background: auto-ta.has-hover ? Theme.card-hover : transparent;
+            Rectangle { x: 8px; y: 3px; width: 30px; height: 30px; border-radius: 9px; background: Theme.accent2.with-alpha(0.18); }
+            Icon { x: 16px; y: 11px; width: 15.6px; height: 15.6px; kind: "bolt"; tint: Theme.accent2; }
+            Text { x: 50px; y: 4px; width: 200px; height: 18px; text: Tr.pick(Tr.en, "自动选择", "Auto Select"); color: Theme.text; font-size: Theme.f-body; font-weight: 700; vertical-alignment: center; }
+            Text { x: 50px; y: 22px; width: 230px; height: 14px; text: Tr.pick(Tr.en, "当前最低延迟 · \{root.home-node-name}", "Lowest latency · \{root.home-node-name}"); color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; }
+            if root.home-auto-select : Icon { x: 284px; y: 16px; width: 12px; height: 12px; kind: "check"; tint: Theme.accent2; sw: 2.0px; }
+            auto-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.home-auto-select = true; root.home-node-open = false; }
+            }
+        }
+
+        HomeNodeRow {
+            visible: !root.hn-real-mode;
+            x: 0; y: 82px;
+            cc: "JP"; name: Tr.pick(Tr.en, "JP家宽01", "JP Home 01"); ms: 41; err: false;
+            active: !root.home-auto-select && root.home-node-name == Tr.pick(Tr.en, "JP家宽01", "JP Home 01");
+            clicked => { root.home-auto-select = false; root.home-node-name = Tr.pick(Tr.en, "JP家宽01", "JP Home 01"); root.home-node-cc = "JP"; root.home-node-ms = 41; root.home-node-err = false; root.home-node-open = false; }
+        }
+        HomeNodeRow {
+            visible: !root.hn-real-mode;
+            x: 0; y: 118px;
+            cc: "JP"; name: Tr.pick(Tr.en, "JP家宽02", "JP Home 02"); ms: 62; err: false;
+            active: !root.home-auto-select && root.home-node-name == Tr.pick(Tr.en, "JP家宽02", "JP Home 02");
+            clicked => { root.home-auto-select = false; root.home-node-name = Tr.pick(Tr.en, "JP家宽02", "JP Home 02"); root.home-node-cc = "JP"; root.home-node-ms = 62; root.home-node-err = false; root.home-node-open = false; }
+        }
+        HomeNodeRow {
+            visible: !root.hn-real-mode;
+            x: 0; y: 154px;
+            cc: "JP"; name: Tr.pick(Tr.en, "JP家宽03", "JP Home 03"); ms: 96; err: false;
+            active: !root.home-auto-select && root.home-node-name == Tr.pick(Tr.en, "JP家宽03", "JP Home 03");
+            clicked => { root.home-auto-select = false; root.home-node-name = Tr.pick(Tr.en, "JP家宽03", "JP Home 03"); root.home-node-cc = "JP"; root.home-node-ms = 96; root.home-node-err = false; root.home-node-open = false; }
+        }
+        HomeNodeRow {
+            visible: !root.hn-real-mode;
+            x: 0; y: 190px;
+            cc: "SG"; name: Tr.pick(Tr.en, "新加坡01", "Singapore 01"); ms: 132; err: false;
+            active: !root.home-auto-select && root.home-node-name == Tr.pick(Tr.en, "新加坡01", "Singapore 01");
+            clicked => { root.home-auto-select = false; root.home-node-name = Tr.pick(Tr.en, "新加坡01", "Singapore 01"); root.home-node-cc = "SG"; root.home-node-ms = 132; root.home-node-err = false; root.home-node-open = false; }
+        }
+        HomeNodeRow {
+            visible: !root.hn-real-mode;
+            x: 0; y: 226px;
+            cc: "US"; name: Tr.pick(Tr.en, "美国01", "US 01"); ms: 0; err: true;
+            active: !root.home-auto-select && root.home-node-name == Tr.pick(Tr.en, "美国01", "US 01");
+            clicked => { root.home-auto-select = false; root.home-node-name = Tr.pick(Tr.en, "美国01", "US 01"); root.home-node-cc = "US"; root.home-node-ms = 0; root.home-node-err = true; root.home-node-open = false; }
+        }
+
+        for nm[i] in root.hn-names : HomeNodeRow {
+            x: 0; y: 82px + i * 36px;
+            cc: root.hn-ccs[i];
+            name: nm;
+            ms: root.hn-ms[i];
+            err: root.hn-errs[i];
+            active: !root.home-auto-select && root.home-node-name == nm;
+            clicked => { root.hn-node-picked(nm); }
+        }
+
+        Rectangle { x: 12px; y: 82px + root.hn-count * 36px; width: 296px; height: 1px; background: Theme.line2; }
+        Rectangle {
+            x: 8px; y: 82px + root.hn-count * 36px + 2px; width: 304px; height: 30px;
+            border-radius: 7px;
+            background: foot-ta.has-hover ? Theme.card-hover : transparent;
+            Text { x: 8px; y: 0; width: 288px; height: 30px; text: Tr.pick(Tr.en, "管理节点与分组 → 模式页", "Manage nodes & groups → Nodes page"); color: Theme.accent2; font-size: Theme.f-label; vertical-alignment: center; }
+            foot-ta := TouchArea { mouse-cursor: pointer; clicked => { root.home-node-open = false; root.mode-page-requested(); } }
+        }
+    }
+}

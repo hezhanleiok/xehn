@@ -1,0 +1,92 @@
+// Design tokens copied 1:1 from the Go client (`warp-client/gui_theme_windows.go`
+// paletteLight / paletteDark, `gui_shell_windows.go`, `gui_native_windows.go`
+// defaultFontSpecs). Do not invent colours, radii or sizes here — add them to
+// the Go palette first so the two clients cannot drift apart.
+
+export global Theme {
+    // 界面字号 multiplier (1.0 = medium; small 0.9 / large 1.12), set from Rust
+    // by `apply_font_scale`; every f-* token scales with it.
+    in-out property <float> font-scale: 1.0;
+    // Theme 2 (second light theme, 'light2'): soft azure gradient backdrop.
+    // All layout tokens are shared; only palette / background decorations differ.
+    in-out property <bool> theme2: false;
+
+    // Surfaces
+    in-out property <color> window: #EEF3F9;
+    in-out property <color> sidebar: #E3EAF3;
+    in-out property <color> card: #FFFFFF;
+    in-out property <color> card-hover: #F5F8FD;
+    in-out property <color> line: #D8E2EF;
+    in-out property <color> line2: #CDD9E8;
+    in-out property <color> input: #F4F7FC;
+    in-out property <color> inset: #F4F7FC;
+    in-out property <color> overlay: #F5F8FD;
+    // Text
+    in-out property <color> text: #0F172A;
+    in-out property <color> dim: #5A6B82;
+    in-out property <color> faint: #8496AC;
+    // Accent and status
+    in-out property <color> accent: #2563EB;
+    in-out property <color> accent-text: #FFFFFF;
+    in-out property <color> accent-soft: #E8EFFE;
+    in-out property <color> accent-line: #BFD6FE;
+    in-out property <color> accent2: #2563EB;
+    in-out property <color> ok: #15803D;
+    in-out property <color> ok2: #22C55E;
+    in-out property <color> ok-soft: #DCFCE7;
+    in-out property <color> warn: #B45309;
+    in-out property <color> warn-soft: #FEF3C7;
+    in-out property <color> bad: #DC2626;
+    in-out property <color> bad-soft: #FEE2E2;
+    in-out property <color> up: #2563EB;
+    in-out property <color> mag: #DB2777;
+    in-out property <color> vio: #7C3AED;
+    // Controls
+    in-out property <color> chip: #F4F7FC;
+    in-out property <color> chip-text: #5A6B82;
+    in-out property <color> toggle-off: #CBD5E1;
+    in-out property <color> connect-from: #22C55E;
+    in-out property <color> connect-to: #15803D;
+    in-out property <color> hex-from: #2563EB;
+    in-out property <color> hex-to: #1D4ED8;
+    in-out property <color> track: #DDE6F1;
+    in-out property <color> land: #C3D0E0;
+    // VPN Gate relay class colours (Go vpnClassColor: phone client's own
+    // #1B7F3B residential green / #8A6D3B datacenter gold).
+    in-out property <color> vpn-res: #1B7F3B;
+    in-out property <color> vpn-dc: #8A6D3B;
+    // Derived: caption hover and card shadow tint (Go: mix(window, card, 0.55),
+    // shadowTint()).
+    in-out property <color> cap-hover: #F7FAFC;
+    in-out property <color> shadow: #C0CBD866;
+
+    // Shape constants (Go: cardRadius / panelRadius / ctrlRadius / navRadius).
+    out property <length> radius-card: 10.5px;
+    out property <length> radius-panel: 15px;
+    out property <length> radius-ctrl: 7px;
+    out property <length> radius-nav: 10px;
+
+    // Type scale (Go: defaultFontSpecs; pt = round(mockPx * 0.72), px = pt * 4/3).
+    // The mock-up art (D://work//.shots) renders text at 0.5625 of the Go
+    // client's point ladder (0.75^2: mock px -> 1080 grid -> points). Every
+    // fixed box in the Go layout was drawn for that scale, so matching the
+    // art means using these px values.
+    out property <string> font-family: "Microsoft YaHei UI";
+    out property <string> font-mono: "Consolas";
+    // The old 0.5625-of-point ramp left body text at 7.5px and nav labels at
+    // 9px: unreadable at 100% scaling (user report: "字体太小看不见").
+    // Medium is now the approved desktop size; small/large scale from here.
+    out property <length> f-caption: 9.5px * font-scale;     // hint / meta
+    out property <length> f-label: 10.5px * font-scale;      // list labels
+    out property <length> f-body: 11.5px * font-scale;       // body
+    out property <length> f-brand: 11px * font-scale;        // brand word
+    out property <length> f-row: 12px * font-scale;          // rows / values
+    out property <length> f-nav: 14px * font-scale;          // sidebar nav
+    out property <length> f-title: 16px * font-scale;        // page title
+    out property <length> f-state: 15px * font-scale;        // connection state
+    out property <length> f-value: 15px * font-scale;        // stat value
+    out property <length> f-product: 16px * font-scale;      // display
+    out property <length> f-mono: 10.5px * font-scale;       // mono small
+    out property <length> f-mono-m: 10.5px * font-scale;     // mono rows
+    out property <length> f-mono-value: 16px * font-scale;   // IP / ms
+}

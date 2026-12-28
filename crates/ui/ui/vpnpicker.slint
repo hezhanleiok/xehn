@@ -1,0 +1,229 @@
+// Exit picker overlay shared by the Psiphon region list and the OpenVPN
+// (VPN Gate) relay list. Data is pushed from the app crate; the header keeps
+// the latency-test / refresh-node actions and the list scrolls when the
+// window is short.
+
+import { Theme } from "theme.slint";
+import { Tr } from "i18n.slint";
+import { Icon, Flag } from "widgets.slint";
+
+export component VpnPicker inherits Rectangle {
+    // "psiphon" | "openvpn"
+    in property <string> mode: "openvpn";
+    in property <string> status-text: "";
+    in property <bool> busy: false;
+    in property <string> selected: "";
+    in property <[string]> ids;
+    in property <[string]> flags;
+    in property <[string]> titles;
+    in property <[string]> subs;
+    in property <[string]> badges;
+    in property <[string]> extras;
+    // Row kind: "auto" | "country" | "node" | "" (psiphon rows).
+    in property <[string]> kinds;
+    // Node class tag for relay rows: "家宽" / "机房" (empty elsewhere).
+    in property <[string]> tags;
+    // True when a country row is expanded (shows its relay children).
+    in property <[bool]> expanded;
+
+    callback picked(id: string);
+    callback refresh();
+    callback delay-test();
+
+    background: Theme.card;
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: Theme.line2;
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: Theme.shadow;
+
+    // Consume presses on the popup chrome so a click on the header never
+    // reaches the dismiss backdrop underneath.
+    TouchArea { x: 0; y: 0; width: parent.width; height: parent.height; }
+
+    Text {
+        x: 16px; y: 6px;
+        width: root.mode == "openvpn" ? root.width - 16px - 96px - 8px - 82px - 10px : root.width - 32px;
+        height: 34px;
+        text: root.mode == "psiphon"
+            ? Tr.pick(Tr.en, "赛风出口地区", "Psiphon Exit Region")
+            : Tr.pick(Tr.en, "OpenVPN 出口节点", "OpenVPN Exit Nodes");
+        color: Theme.text;
+        font-size: Theme.f-body;
+        font-weight: 700;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    // Psiphon has a built-in region table refreshed automatically after a
+    // successful connection: no manual refresh or latency buttons (Go layout).
+    if root.mode == "openvpn" : Rectangle {
+        x: root.width - 16px - 96px - 8px - 82px; y: 10px;
+        width: 82px; height: 26px;
+        border-radius: Theme.radius-ctrl;
+        background: delay-ta.has-hover ? Theme.accent.with-alpha(0.14) : Theme.accent-soft;
+        Text { width: 100%; height: 100%; text: Tr.pick(Tr.en, "延迟测试", "Latency Test"); color: Theme.accent; font-size: Theme.f-label; horizontal-alignment: center; vertical-alignment: center; }
+        delay-ta := TouchArea { mouse-cursor: pointer; clicked => { if (!root.busy) { root.delay-test(); } } }
+    }
+    if root.mode == "openvpn" : Rectangle {
+        x: root.width - 16px - 96px; y: 10px;
+        width: 96px; height: 26px;
+        border-radius: Theme.radius-ctrl;
+        background: root.busy ? Theme.accent.with-alpha(0.55) : (refresh-ta.has-hover ? Theme.accent.with-alpha(0.88) : Theme.accent);
+        HorizontalLayout {
+            width: 100%;
+            y: (parent.height - 14px) / 2;
+            height: 14px;
+            alignment: center;
+            spacing: 5px;
+            Icon { width: 14px; height: 14px; kind: "refresh"; tint: Theme.accent-text; sw: 1.7px; }
+            Text { text: Tr.pick(Tr.en, "刷新节点", "Refresh Nodes"); color: Theme.accent-text; font-size: Theme.f-label; vertical-alignment: center; }
+        }
+        refresh-ta := TouchArea { mouse-cursor: pointer; clicked => { if (!root.busy) { root.refresh(); } } }
+    }
+
+    // Status / progress line
+    Rectangle {
+        x: 16px; y: 41px;
+        width: root.width - 32px; height: 22px;
+        border-radius: 5px;
+        background: Theme.chip;
+        Text {
+            x: 8px; y: 0;
+            width: parent.width - 16px; height: 22px;
+            text: root.status-text;
+            color: root.busy ? Theme.accent : Theme.text;
+            font-size: Theme.f-label;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+    Rectangle {
+        x: 16px; y: 66px;
+        width: root.width - 32px; height: 3px;
+        border-radius: 1.5px;
+        background: Theme.card-hover;
+        Rectangle {
+            width: root.busy ? 40% : 100%;
+            height: 100%;
+            border-radius: 1.5px;
+            background: Theme.accent;
+        }
+    }
+
+    // Scrolling list: row 0 is always the automatic pick (id "").
+    Flickable {
+        x: 6px; y: 76px;
+        width: parent.width - 12px;
+        height: parent.height - 82px;
+        content-width: self.width;
+        content-height: max(root.ids.length * 34px, self.height);
+        interactive: root.ids.length * 34px > self.height;
+
+        for id[i] in root.ids : row := Rectangle {
+            property <string> kind: i < root.kinds.length ? root.kinds[i] : "";
+            property <bool> is-country: kind == "country";
+            property <bool> is-node: kind == "node";
+            property <bool> open: i < root.expanded.length ? root.expanded[i] : false;
+            x: 0;
+            y: i * 34px;
+            width: parent.width;
+            height: 34px;
+            border-radius: Theme.radius-ctrl;
+            background: root.selected == id ? Theme.accent-soft : (row-ta.has-hover ? Theme.card-hover : transparent);
+
+            if row.is-country : Flag {
+                x: 8px; y: 8px; width: 26px; height: 18px;
+                cc: root.flags[i];
+                radius: 3px;
+            }
+            if row.is-country : Icon {
+                x: 38px; y: 11px; width: 12px; height: 12px;
+                kind: row.open ? "chevron-up" : "chevron";
+                tint: root.selected == id ? Theme.accent : Theme.dim;
+                sw: 1.8px;
+            }
+            if !row.is-country && !row.is-node && i > 0 && root.flags[i] != "" : Flag {
+                x: 8px; y: 8px; width: 26px; height: 18px;
+                cc: root.flags[i];
+                radius: 3px;
+            }
+            if i == 0 || (!row.is-country && !row.is-node && root.flags[i] == "") : Icon {
+                x: 12px; y: 9px; width: 16px; height: 16px;
+                kind: i == 0 ? "globe" : "pin";
+                tint: root.selected == id ? Theme.accent : Theme.dim;
+                sw: 1.6px;
+            }
+            // Sequence number inside the expanded country (replaces the pin
+            // glyph that looked like stray dots/lines before the IP).
+            if row.is-node : Text {
+                x: 12px; y: 0; width: 28px; height: 34px;
+                text: root.flags[i];
+                color: root.selected == id ? Theme.accent : Theme.faint;
+                font-size: Theme.f-caption;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            Text {
+                x: row.is-country ? 56px : (row.is-node ? 44px : 44px);
+                y: 0;
+                width: row.is-node
+                    ? parent.width - 44px - 156px - 6px
+                    : (row.is-country
+                        ? 96px
+                        : (root.badges[i] != "" ? 110px : parent.width - 132px));
+                height: 34px;
+                text: root.titles[i];
+                color: root.selected == id ? Theme.accent : Theme.text;
+                font-size: Theme.f-body;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if !row.is-node : Text {
+                x: row.is-country ? 156px : 158px;
+                y: 0;
+                width: row.is-country
+                    ? parent.width - 156px - 64px
+                    : (root.badges[i] != "" ? parent.width - 266px : parent.width - 174px);
+                height: 34px;
+                text: root.subs[i];
+                color: Theme.faint;
+                font-size: Theme.f-caption;
+                horizontal-alignment: row.is-country ? left : (root.badges[i] != "" ? left : right);
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            if root.badges[i] != "" : Rectangle {
+                x: row.is-node ? parent.width - 152px : parent.width - 104px; y: 8px; width: 38px; height: 18px;
+                border-radius: 4px;
+                background: Theme.accent-soft;
+                Text { width: 100%; height: 100%; text: root.badges[i]; color: Theme.dim; font-size: Theme.f-caption; horizontal-alignment: center; vertical-alignment: center; }
+            }
+            if row.is-node && i < root.tags.length && root.tags[i] != "" : Rectangle {
+                x: parent.width - 108px; y: 8px; width: 42px; height: 18px;
+                border-radius: 4px;
+                background: (root.tags[i] == "家宽" || root.tags[i] == "Home") ? Theme.ok-soft : Theme.warn-soft;
+                Text {
+                    width: 100%; height: 100%;
+                    text: root.tags[i];
+                    color: (root.tags[i] == "家宽" || root.tags[i] == "Home") ? Theme.ok : Theme.warn;
+                    font-size: Theme.f-caption;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                x: parent.width - 62px; y: 0; width: 56px; height: 34px;
+                text: root.extras[i];
+                color: Theme.dim;
+                font-size: Theme.f-caption;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+            }
+            row-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.picked(id); }
+            }
+        }
+    }
+}

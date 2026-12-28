@@ -1,0 +1,155 @@
+// Dropdown option popups (Go paintThemePopup / paintLangPopup /
+// paintFontScalePopup / paintRankPopup / paintFamilyPopup / paintPresetPopup /
+// paintRegionPopup). One box: panel radius 15, card fill, line2 hairline,
+// 6px padding, per-row radius 7 with cardHover on hover; the current choice is
+// accent with a trailing dot (or a check mark in the font-size menu).
+
+import { Theme } from "theme.slint";
+import { Icon, Flag } from "widgets.slint";
+
+export component ChoicePopup inherits Rectangle {
+    in property <float> row-h: 33.0;
+    in property <[string]> labels;
+    in property <[string]> hints;       // parallel to labels, "" = no second line
+    in property <[string]> icons;       // optional leading glyph kinds, "" = none
+    in property <[string]> notes;       // optional right-side note (disabled reason / geo hint)
+    in property <bool> note-accent: false;
+    in property <[string]> ccs;         // non-empty enables flag chips (+ "" = globe) per row
+    in property <[string]> subs;        // optional right-aligned sub text
+    in property <[bool]> enabled;       // parallel to labels
+    in property <int> selected: 0;
+    in property <bool> use-check: false;
+    in property <length> icon-size: 18px;
+    in property <length> label-x: 36px;
+    callback picked(index: int);
+
+    background: Theme.card;
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: Theme.line2;
+    drop-shadow-blur: 16px;
+    drop-shadow-offset-y: 5px;
+    drop-shadow-color: Theme.shadow;
+
+    for it[i] in root.labels : Rectangle {
+        x: 6px;
+        y: 6px + i * root.row-h * 1px;
+        width: parent.width - 12px;
+        height: root.row-h * 1px;
+        border-radius: Theme.radius-ctrl;
+        background: ta.has-hover && (root.enabled.length <= i || root.enabled[i]) ? Theme.card-hover : transparent;
+
+        // Leading glyph: flag chip (region list) or line icon (theme / globe).
+        if root.ccs.length > i && root.ccs[i] != "" : Flag {
+            x: 10px;
+            y: (parent.height - 18px) / 2;
+            width: 26px; height: 18px;
+            cc: root.ccs[i];
+            radius: 3px;
+        }
+        if root.ccs.length > i && root.ccs[i] == "" : Icon {
+            x: 10px;
+            y: (parent.height - 16px) / 2;
+            width: 16px; height: 16px;
+            kind: "globe";
+            tint: Theme.dim;
+            sw: 1.6px;
+        }
+        if root.icons.length > i && root.icons[i] != "" : Icon {
+            x: 10px;
+            y: (parent.height - root.icon-size) / 2;
+            width: root.icon-size; height: root.icon-size;
+            kind: root.icons[i];
+            tint: root.selected == i ? Theme.accent : Theme.text;
+            sw: 1.7px;
+        }
+
+        // Label (+ optional hint line).
+        if root.hints.length > i && root.hints[i] != "" : Text {
+            x: root.label-x;
+            y: 4px;
+            width: parent.width - root.label-x - 40px;
+            height: 20px;
+            text: it;
+            color: root.selected == i ? Theme.accent : (root.enabled.length > i && !root.enabled[i] ? Theme.faint : Theme.text);
+            font-size: Theme.f-body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.hints.length <= i || root.hints[i] == "" : Text {
+            x: root.label-x;
+            y: 0;
+            width: root.notes.length > i && root.notes[i] != ""
+                ? parent.width - root.label-x - 140px
+                : (root.subs.length > i && root.subs[i] != "" ? parent.width - root.label-x - 130px : parent.width - root.label-x - 36px);
+            height: root.row-h * 1px;
+            text: it;
+            color: root.selected == i ? Theme.accent : (root.enabled.length > i && !root.enabled[i] ? Theme.faint : Theme.text);
+            font-size: Theme.f-body;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.hints.length > i && root.hints[i] != "" : Text {
+            x: root.label-x;
+            y: 22px;
+            width: parent.width - root.label-x - 40px;
+            height: 16px;
+            text: root.hints[i];
+            color: Theme.faint;
+            font-size: Theme.f-caption;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // Right-hand note (disabled reason or geo hint).
+        if root.notes.length > i && root.notes[i] != "" : Text {
+            x: parent.width - 148px;
+            y: 0; height: root.row-h * 1px;
+            width: 134px;
+            text: root.notes[i];
+            color: root.note-accent ? Theme.accent : Theme.faint;
+            font-size: Theme.f-caption;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        // Right-aligned sub text (region list English name).
+        if root.subs.length > i && root.subs[i] != "" : Text {
+            x: parent.width - 134px;
+            y: 0; height: root.row-h * 1px;
+            width: 124px;
+            text: root.subs[i];
+            color: Theme.faint;
+            font-size: Theme.f-caption;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        // Trailing current-choice marker.
+        if root.selected == i && (root.enabled.length <= i || root.enabled[i]) : Rectangle {
+            x: parent.width - 21px;
+            y: (root.row-h * 1px - 6px) / 2;
+            width: 6px; height: 6px;
+            border-radius: 3px;
+            background: root.use-check ? transparent : Theme.accent;
+        }
+        if root.selected == i && root.use-check && (root.enabled.length <= i || root.enabled[i]) : Icon {
+            x: parent.width - 20px;
+            y: (root.row-h * 1px - 12px) / 2;
+            width: 12px; height: 12px;
+            kind: "check";
+            tint: Theme.accent;
+            sw: 1.8px;
+        }
+
+        ta := TouchArea {
+            mouse-cursor: (root.enabled.length <= i || root.enabled[i]) ? pointer : default;
+            clicked => {
+                if (root.enabled.length <= i || root.enabled[i]) {
+                    root.picked(i);
+                }
+            }
+        }
+    }
+}

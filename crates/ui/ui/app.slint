@@ -1,0 +1,628 @@
+// XEHN Rust shell — Phase 2 shell matching the Go client's home-v4 design.
+//
+// The design tokens live in `theme.slint`, shared widgets in `widgets.slint`,
+// and each page in its own file (`home.slint`, `nodes.slint`, `logs.slint`,
+// `settings.slint`, `about.slint`). Geometry follows `gui_shell_windows.go`,
+// `gui_chrome_windows.go` and the per-page painters of the Go client.
+
+import { Theme } from "theme.slint";
+// Re-export the global from the root file so the generated Rust module exposes
+// it (`crate::Theme`) to the palette code.
+import { Tr } from "i18n.slint";
+export { Theme }
+export { Tr }
+import { NavRow, CapButton } from "widgets.slint";
+import { HomePage } from "home.slint";
+import { NodesPage } from "nodes.slint";
+import { LogsPage } from "logs.slint";
+import { SettingsPage } from "settings.slint";
+import { AboutPage } from "about.slint";
+import { VpnPicker } from "vpnpicker.slint";
+import { InputDialog } from "inputdialog.slint";
+
+export component MainWindow inherits Window {
+    in property <string> app-version;
+    in property <string> about-core-sub: "";
+    in property <string> about-update-sub: "";
+    in property <int> current-page: 0;
+
+    // Home / connection state (filled by the app crate).
+    in property <int> session-state: 0; // 0 idle, 1 connecting, 2 connected
+    in property <string> proto-name: "WireGuard";
+    in property <string> home-error-text: "";
+    in property <string> home-notice-text: "";
+    in-out property <bool> geo-ready: false;
+    in property <string> exit-ip;
+    in property <string> geo-cc;
+    in property <string> geo-label;
+    in property <string> geo-sub;
+    in property <int> latency-ms: 0;
+    in property <string> uptime-text: "00:00:00";
+    in property <int> node-count: 0;
+    in property <image> map-image;
+    in property <length> marker-x: 0px;
+    in property <length> marker-y: 0px;
+    in property <bool> marker-visible: false;
+    in property <string> marker-label;
+    in property <string> marker-city;
+    in property <string> marker-cc;
+    in property <string> spin-arc;
+    // Settings page state (bound two-way; saved by the app crate on change).
+    in-out property <bool> set-autostart: false;
+    in-out property <bool> set-autoconnect: false;
+    in-out property <bool> set-closetotray: true;
+    in-out property <bool> set-tun: false;
+    in-out property <int> set-theme-index: 0;
+    in-out property <int> set-lang-index: 0;
+    in-out property <int> set-font-index: 1;
+    in-out property <int> set-family-index: 0;
+    in-out property <int> set-preset-index: 2;
+    in-out property <int> set-rank-index: 0;
+    in-out property <int> set-region-index: 0;
+    in-out property <string> set-mixed-port: "7890";
+    in-out property <string> set-lan-user: "";
+    in-out property <string> set-lan-pass: "";
+    in-out property <string> set-domain-direct: "";
+    in-out property <string> set-domain-proxy: "";
+    in-out property <string> set-psiphon-region: Tr.pick(Tr.en, "自动选择", "Auto Select");
+    in-out property <string> set-vpn-region: Tr.pick(Tr.en, "自动选择", "Auto Select");
+    in-out property <string> set-default-node: Tr.pick(Tr.en, "自动（延迟最低）", "Auto (lowest latency)");
+    in property <bool> sub-real-mode: false;
+    in property <[string]> sub-names;
+    in property <[string]> sub-ccs;
+    in property <[string]> sub-regions;
+    in property <[string]> sub-ips;
+    in property <[int]> sub-ms;
+    in property <[bool]> sub-errs;
+    in property <[string]> sub-tags;
+    in property <[bool]> sub-pins;
+    in property <[bool]> sub-actives;
+    in property <string> sub-footer-override: "";
+    // Home subscription picker (Phase 6c) + logs interactions.
+    in-out property <string> home-node-name: Tr.pick(Tr.en, "JP家宽01", "JP Home 01");
+    in-out property <string> home-node-cc: "JP";
+    in-out property <int> home-node-ms: 41;
+    in-out property <bool> home-node-err: false;
+    in-out property <bool> home-auto-select: false;
+    in property <bool> hn-real-mode: false;
+    in property <int> hn-count: 5;
+    in property <[string]> hn-names;
+    in property <[string]> hn-ccs;
+    in property <[int]> hn-ms;
+    in property <[bool]> hn-errs;
+    in-out property <string> log-query: "";
+    in property <int> log-total: 0;
+    in property <int> log-rows: 0;
+    in property <int> log-offset: 0;
+    in-out property <string> nodes-active-sub: "";
+    in property <string> submgr-all-sub: Tr.pick(Tr.en, "显示全部 0 个节点", "Show all 0 nodes");
+    in property <[string]> submgr-ids;
+    in property <[string]> submgr-names;
+    in property <[string]> submgr-subs;
+    // Modal input dialog (edit rows): open flag + texts.
+    in-out property <bool> input-open: false;
+    in-out property <string> input-title: "";
+    in-out property <string> input-hint: "";
+    in-out property <string> input-value: "";
+    in-out property <string> input-error: "";
+    in-out property <string> input-confirm: Tr.pick(Tr.en, "保存", "Save");
+    in property <bool> map-world: false;
+    in property <bool> map-list: false;
+    in property <string> log-path;
+    in-out property <bool> nodes-mode-open: false;
+
+    // 出口地区 picker overlay (Go: paintVPNRegionPopup). The anchor is the
+    // window-space rectangle of the control that opened it (the settings
+    // region dropdown, 176x34); the popup places itself below/above like
+    // Go popupPlace + popupClampX with a 34px caption offset.
+    in-out property <bool> vpn-picker-open: false;
+    in-out property <bool> vpn-picker-expanded: false;
+    in-out property <string> vpn-picker-selected: "";
+    // Shared exit picker data (Psiphon regions / OpenVPN VPN Gate relays).
+    in-out property <string> vp-mode: "openvpn";
+    in-out property <string> vp-status: "";
+    in-out property <bool> vp-busy: false;
+    in-out property <[string]> vp-ids;
+    in-out property <[string]> vp-flags;
+    in-out property <[string]> vp-titles;
+    in-out property <[string]> vp-subs;
+    in-out property <[string]> vp-badges;
+    in-out property <[string]> vp-extras;
+    in-out property <[string]> vp-kinds;
+    in-out property <[string]> vp-tags;
+    in-out property <[bool]> vp-expanded;
+    in-out property <bool> proto-open: false;
+    in-out property <string> settings-drop: "";
+    in-out property <bool> nodes-sub-mode: false;
+    in-out property <bool> nodes-add-open: false;
+    in-out property <bool> nodes-submgr-open: false;
+    in-out property <string> conn-mode: "warp";
+    in-out property <bool> home-node-open: false;
+    // Logs page model (filtered rows pushed by the app crate).
+    in-out property <int> logs-tab: 0;
+    in property <bool> logs-has: false;
+    in property <int> logs-info: 0;
+    in property <int> logs-warn: 0;
+    in property <int> logs-err: 0;
+    in property <[string]> log-times;
+    in property <[string]> log-tags;
+    in property <[int]> log-levels;
+    in property <[string]> log-msgs;
+    // Settings switch state exposed so diagnostics can preset conditional rows.
+    in-out property <bool> set-psiphon: false;
+    in-out property <bool> set-openvpn: false;
+    in-out property <bool> set-allowlan: false;
+    in-out property <length> vpn-anchor-x: 0px;
+    in-out property <length> vpn-anchor-y: 34px;
+    // Control width the popup right-aligns to (0 = clamp to the window edge).
+    in-out property <length> vpn-anchor-w: 176px;
+    property <float> vpn-dh-f: (root.height / 1px) - 34.0;
+    property <float> vpn-w-f: min(414.0, (root.width / 1px) - 16.0);
+    property <float> vpn-h-f: min(432.0, (root.height / 1px) - 80.0);
+    // Clamp the anchor into the window body: any future scroll-coordinate
+    // mistake must not push the overlay half off-screen (which looked like
+    // "only 自动选择 is listed").
+    property <float> vpn-ay-b: min(max((root.vpn-anchor-y / 1px) - 34.0, 12.0), root.vpn-dh-f - 12.0);
+    property <float> vpn-below-f: root.vpn-ay-b + 34.0 + 6.0;
+    property <float> vpn-above-f: root.vpn-ay-b - 6.0 - root.vpn-h-f;
+    property <float> vpn-below-avail-f: (root.vpn-dh-f - 8.0) - root.vpn-below-f;
+    property <float> vpn-above-avail-f: (root.vpn-ay-b - 6.0) - 4.0;
+    property <float> vpn-pop-y-f: root.vpn-below-f + root.vpn-h-f <= root.vpn-dh-f - 8.0
+        ? root.vpn-below-f
+        : (root.vpn-above-f >= 4.0
+            ? root.vpn-above-f
+            : (root.vpn-below-avail-f >= root.vpn-above-avail-f
+                ? max(root.vpn-dh-f - 8.0 - root.vpn-h-f, 4.0)
+                : 4.0));
+    property <float> vpn-pop-x-f: min(max((root.vpn-anchor-x / 1px) + (root.vpn-anchor-w / 1px) - root.vpn-w-f, 8.0), (root.width / 1px) - 8.0 - root.vpn-w-f);
+
+    callback nav-clicked(page: int);
+    callback minimize-requested();
+    callback maximize-requested();
+    callback close-requested();
+    callback connect-clicked();
+    callback proto-clicked();
+    callback proto-picked(name: string);
+    callback nodes-add-picked(id: string);
+    callback nodes-sub-picked(id: string);
+    callback sub-filter-changed(region: string, up: bool, star: bool, sort-name: bool);
+    callback sub-node-picked(name: string);
+    callback sub-toggle-pin(name: string);
+    callback hn-node-picked(name: string);
+    callback logs-action(action: string);
+    callback logs-query-changed(text: string);
+    callback edit-requested(field: string);
+    callback input-saved(text: string);
+    callback input-cancelled();
+    callback logs-scrolled(delta-lines: int);
+    callback submgr-picked(id: string);
+    callback submgr-import();
+    callback submgr-delete(id: string);
+    callback sub-refresh-requested();
+    callback sub-delay-requested();
+    callback home-mode-requested();
+    callback settings-changed();
+    callback logs-tab-picked(idx: int);
+    callback map-action(action: string);
+    callback exit-picker-opened(mode: string);
+    callback vp-picked(id: string);
+    callback vp-refresh();
+    callback vp-delay();
+    callback conn-mode-changed();
+    callback geo-download-requested();
+    callback check-update-requested();
+    callback upgrade-core-requested();
+    callback open-link-requested(url: string);
+    callback copy-diagnostics-requested();
+
+    title: "XEHN VPN Client";
+    icon: @image-url("../../../assets/xehn-64.png");
+    no-frame: true;
+    resize-border-width: 6px;
+    preferred-width: 960px;
+    preferred-height: 600px;
+    min-width: 840px;
+    min-height: 540px;
+    background: Theme.theme2 ? @linear-gradient(135deg, #F4F8FF 0%, #EAF1FF 45%, #DFECFF 100%) : Theme.window;
+    default-font-family: Theme.font-family;
+    default-font-size: Theme.f-body;
+
+    // ---- Left rail: brand, nav, version (208px pane) ---------------------
+    Rectangle {
+        x: 0;
+        y: 0;
+        width: 208px;
+        height: root.height;
+        background: Theme.theme2 ? @linear-gradient(165deg, #EEF4FF 0%, #E0EBFF 55%, #D6E5FF 100%) : Theme.sidebar;
+    }
+    Rectangle {
+        x: 207px;
+        y: 0;
+        width: 1px;
+        height: root.height;
+        background: Theme.line;
+    }
+    // Sidebar brand sits below the 34px caption band (Go brandTop = 20 in
+    // body coordinates, navY = 160 on the window surface).
+    Image {
+        x: 66px;
+        y: 42px;
+        width: 76px;
+        height: 76px;
+        source: @image-url("../../../assets/xehn-256.png");
+    }
+    Text {
+        x: 0;
+        y: 122px;
+        width: 208px;
+        height: 16px;
+        text: "XEHN";
+        color: Theme.text;
+        font-size: Theme.f-brand;
+        font-weight: 700;
+        letter-spacing: 2px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    NavRow {
+        x: 12px;
+        y: 148px;
+        label: Tr.pick(Tr.en, "首页", "Home");
+        icon: "home";
+        active: root.current-page == 0;
+        clicked => { root.nav-clicked(0); }
+    }
+    NavRow {
+        x: 12px;
+        y: 194px;
+        label: Tr.pick(Tr.en, "节点", "Nodes");
+        icon: "nodes";
+        active: root.current-page == 1;
+        clicked => { root.nav-clicked(1); }
+    }
+    NavRow {
+        x: 12px;
+        y: 240px;
+        label: Tr.pick(Tr.en, "日志", "Logs");
+        icon: "logs";
+        active: root.current-page == 2;
+        clicked => { root.nav-clicked(2); }
+    }
+    NavRow {
+        x: 12px;
+        y: 286px;
+        label: Tr.pick(Tr.en, "设置", "Settings");
+        icon: "settings";
+        active: root.current-page == 3;
+        clicked => { root.nav-clicked(3); }
+    }
+    NavRow {
+        x: 12px;
+        y: 332px;
+        label: Tr.pick(Tr.en, "关于", "About");
+        icon: "info";
+        active: root.current-page == 4;
+        clicked => { root.nav-clicked(4); }
+    }
+
+    Rectangle {
+        x: 0;
+        y: root.height - 31.5px;
+        width: 207px;
+        height: 1px;
+        background: Theme.line;
+    }
+    Text {
+        x: 0;
+        y: root.height - 31.5px;
+        width: 208px;
+        height: 31.5px;
+        text: root.app-version;
+        color: Theme.faint;
+        font-size: Theme.f-caption;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // ---- Custom caption band (34px): drag area + three round buttons -----
+    WindowMoveArea {
+        x: 208px;
+        y: 0;
+        width: root.width - 208px;
+        height: 34px;
+    }
+    CapButton {
+        x: root.width - 138px;
+        y: 0;
+        kind: "min";
+        clicked => { root.minimize-requested(); }
+    }
+    CapButton {
+        x: root.width - 92px;
+        y: 0;
+        kind: "max";
+        clicked => { root.maximize-requested(); }
+    }
+    CapButton {
+        x: root.width - 46px;
+        y: 0;
+        kind: "close";
+        clicked => { root.close-requested(); }
+    }
+
+    // ---- Theme 2 decorative aqua backdrop (behind the transparent pages) --
+    if Theme.theme2 : Rectangle {
+        x: 208px; y: 0;
+        width: root.width - 208px; height: root.height;
+        background: transparent;
+        clip: true;
+        Rectangle {
+            x: parent.width - 560px; y: -220px;
+            width: 780px; height: 430px;
+            border-radius: 215px;
+            background: #CDEBFF.with-alpha(0.42);
+        }
+        Rectangle {
+            x: parent.width - 420px; y: -270px;
+            width: 640px; height: 420px;
+            border-radius: 210px;
+            background: #E0F8FF.with-alpha(0.55);
+        }
+        Rectangle {
+            x: -160px; y: parent.height - 250px;
+            width: 640px; height: 400px;
+            border-radius: 200px;
+            background: #BBD9FF.with-alpha(0.28);
+        }
+        Rectangle {
+            x: parent.width * 0.34; y: parent.height - 170px;
+            width: 720px; height: 300px;
+            border-radius: 150px;
+            background: #C9E8FF.with-alpha(0.24);
+        }
+    }
+
+    // ---- Page column -----------------------------------------------------
+    if root.current-page == 0 : HomePage {
+        x: 208px;
+        y: 0;
+        width: root.width - 208px;
+        height: root.height;
+        session-state: root.session-state;
+        error-text: root.home-error-text;
+        notice-text: root.home-notice-text;
+        proto-name: root.proto-name;
+        exit-ip: root.exit-ip;
+        geo-cc: root.geo-cc;
+        geo-label: root.geo-label;
+        geo-sub: root.geo-sub;
+        latency-ms: root.latency-ms;
+        uptime-text: root.uptime-text;
+        node-count: root.node-count;
+        map-image: root.map-image;
+        marker-x: root.marker-x;
+        marker-y: root.marker-y;
+        marker-visible: root.marker-visible;
+        marker-label: root.marker-label;
+        marker-city: root.marker-city;
+        marker-cc: root.marker-cc;
+        spin-arc: root.spin-arc;
+        map-world: root.map-world;
+        map-list: root.map-list;
+        proto-open <=> root.proto-open;
+        connect-clicked => { root.connect-clicked(); }
+        proto-clicked => { root.proto-clicked(); }
+        proto-picked(name) => { root.proto-picked(name); }
+        conn-mode <=> root.conn-mode;
+        home-node-open <=> root.home-node-open;
+        mode-page-requested => { root.home-mode-requested(); }
+        home-node-name <=> root.home-node-name;
+        home-node-cc <=> root.home-node-cc;
+        home-node-ms <=> root.home-node-ms;
+        home-node-err <=> root.home-node-err;
+        home-auto-select <=> root.home-auto-select;
+        hn-real-mode: root.hn-real-mode;
+        hn-count: root.hn-count;
+        hn-names: root.hn-names;
+        hn-ccs: root.hn-ccs;
+        hn-ms: root.hn-ms;
+        hn-errs: root.hn-errs;
+        hn-node-picked(name) => { root.hn-node-picked(name); }
+        map-action(action) => { root.map-action(action); }
+    }
+    if root.current-page == 1 : NodesPage {
+        x: 208px;
+        y: 0;
+        width: root.width - 208px;
+        height: root.height;
+        session-state: root.session-state;
+        exit-ip: root.exit-ip;
+        latency-ms: root.latency-ms;
+        node-count: root.node-count;
+        mode-open <=> root.nodes-mode-open;
+        sub-mode <=> root.nodes-sub-mode;
+        mode-picked(sub) => { root.conn-mode = sub ? "subscription" : "warp"; root.conn-mode-changed(); }
+        add-open <=> root.nodes-add-open;
+        submgr-open <=> root.nodes-submgr-open;
+        add-menu-picked(id) => { root.nodes-add-picked(id); }
+        sub-picked(id) => { root.nodes-sub-picked(id); }
+        sub-real-mode: root.sub-real-mode;
+        sub-names: root.sub-names;
+        sub-ccs: root.sub-ccs;
+        sub-regions: root.sub-regions;
+        sub-ips: root.sub-ips;
+        sub-ms: root.sub-ms;
+        sub-errs: root.sub-errs;
+        sub-tags: root.sub-tags;
+        sub-pins: root.sub-pins;
+        sub-actives: root.sub-actives;
+        sub-footer-override: root.sub-footer-override;
+        sub-filter-changed(region, up, star, sort_name) => { root.sub-filter-changed(region, up, star, sort_name); }
+        sub-node-picked(name) => { root.sub-node-picked(name); }
+        sub-toggle-pin(name) => { root.sub-toggle-pin(name); }
+        active-sub <=> root.nodes-active-sub;
+        submgr-all-sub: root.submgr-all-sub;
+        submgr-ids: root.submgr-ids;
+        submgr-names: root.submgr-names;
+        submgr-subs: root.submgr-subs;
+        submgr-picked(id) => { root.submgr-picked(id); }
+        submgr-import => { root.submgr-import(); }
+        submgr-delete(id) => { root.submgr-delete(id); }
+        sub-refresh-requested => { root.sub-refresh-requested(); }
+        sub-delay-requested => { root.sub-delay-requested(); }
+    }
+    if root.current-page == 2 : LogsPage {
+        x: 208px;
+        y: 0;
+        width: root.width - 208px;
+        height: root.height;
+        log-path: root.log-path;
+        has-logs: root.logs-has;
+        info-count: root.logs-info;
+        warn-count: root.logs-warn;
+        err-count: root.logs-err;
+        tab: root.logs-tab;
+        log-times: root.log-times;
+        log-tags: root.log-tags;
+        log-levels: root.log-levels;
+        log-msgs: root.log-msgs;
+        log-query <=> root.log-query;
+        log-total: root.log-total;
+        log-rows: root.log-rows;
+        log-offset: root.log-offset;
+        logs-scrolled(delta) => { root.logs-scrolled(delta); }
+        tab-picked(idx) => { root.logs-tab-picked(idx); }
+        copy-clicked => { root.logs-action("copy"); }
+        export-clicked => { root.logs-action("export"); }
+        clear-clicked => { root.logs-action("clear"); }
+        query-changed(text) => { root.logs-query-changed(text); }
+    }
+    if root.current-page == 3 : SettingsPage {
+        x: 208px;
+        active-proto: root.proto-name;
+        y: 0;
+        width: root.width - 208px;
+        height: root.height;
+        t-psiphon <=> root.set-psiphon;
+        t-openvpn <=> root.set-openvpn;
+        t-allowlan <=> root.set-allowlan;
+        t-autostart <=> root.set-autostart;
+        t-autoconnect <=> root.set-autoconnect;
+        t-closetotray <=> root.set-closetotray;
+        t-tun <=> root.set-tun;
+        theme-index <=> root.set-theme-index;
+        lang-index <=> root.set-lang-index;
+        font-index <=> root.set-font-index;
+        family-index <=> root.set-family-index;
+        preset-index <=> root.set-preset-index;
+        geo-ready <=> root.geo-ready;
+        geo-download => { root.geo-download-requested(); }
+        rank-index <=> root.set-rank-index;
+        region-index <=> root.set-region-index;
+        mixed-port-text <=> root.set-mixed-port;
+        lan-user-text <=> root.set-lan-user;
+        lan-pass-text <=> root.set-lan-pass;
+        domain-direct-text <=> root.set-domain-direct;
+        domain-proxy-text <=> root.set-domain-proxy;
+        psiphon-region-text <=> root.set-psiphon-region;
+        vpn-region-label <=> root.set-vpn-region;
+        default-node-text <=> root.set-default-node;
+        settings-changed => { root.settings-changed(); }
+        edit-requested(field) => { root.edit-requested(field); }
+        drop-open <=> root.settings-drop;
+        vpn-picker-dismiss => { root.vpn-picker-open = false; }
+        vpn-region-toggled(open, ax, ay, mode) => {
+            root.vpn-picker-open = open;
+            root.vpn-picker-expanded = false;
+            root.vpn-anchor-x = ax;
+            root.vpn-anchor-y = ay;
+            if (open) {
+                root.vp-mode = mode;
+                root.exit-picker-opened(mode);
+            }
+        }
+    }
+    if root.current-page == 4 : AboutPage {
+        x: 208px;
+        y: 0;
+        width: root.width - 208px;
+        height: root.height;
+        app-version: root.app-version;
+        core-sub: root.about-core-sub;
+        update-sub: root.about-update-sub;
+        check-update => { root.check-update-requested(); }
+        upgrade-core => { root.upgrade-core-requested(); }
+        open-link(url) => { root.open-link-requested(url); }
+        copy-diagnostics => { root.copy-diagnostics-requested(); }
+    }
+
+    // ---- Popup overlays (above every page, below the caption band) ------
+    if root.vpn-picker-open : VpnPicker {
+        x: root.vpn-pop-x-f * 1px;
+        y: (34.0 + root.vpn-pop-y-f) * 1px;
+        width: root.vpn-w-f * 1px;
+        height: root.vpn-h-f * 1px;
+        mode: root.vp-mode;
+        status-text: root.vp-status;
+        busy: root.vp-busy;
+        selected: root.vpn-picker-selected;
+        ids: root.vp-ids;
+        flags: root.vp-flags;
+        titles: root.vp-titles;
+        subs: root.vp-subs;
+        badges: root.vp-badges;
+        extras: root.vp-extras;
+        kinds: root.vp-kinds;
+        tags: root.vp-tags;
+        expanded: root.vp-expanded;
+        picked(id) => { root.vp-picked(id); }
+        refresh => { root.vp-refresh(); }
+        delay-test => { root.vp-delay(); }
+    }
+
+    // Modal text input dialog (topmost overlay).
+    if root.input-open : InputDialog {
+        x: 0; y: 0;
+        width: root.width; height: root.height;
+        title: root.input-title;
+        hint: root.input-hint;
+        error: root.input-error;
+        value <=> root.input-value;
+        confirm-label: root.input-confirm;
+        save(text) => { root.input-saved(text); }
+        cancel => { root.input-cancelled(); }
+    }
+}
+
+
+// Tray icon lives in its own top-level component (Slint requirement).
+// Menu matches the Go client: 显示主窗口 / 退出.
+export component Tray inherits SystemTrayIcon {
+    icon: @image-url("../../../assets/xehn-64.png");
+    tooltip: "XEHN";
+    title: "XEHN";
+
+    callback show-requested();
+    callback quit-requested();
+
+    clicked => {
+        root.show-requested();
+    }
+
+    Menu {
+        MenuItem {
+            title: Tr.pick(Tr.en, "显示主窗口", "Show Main Window");
+            activated => {
+                root.show-requested();
+            }
+        }
+        MenuItem {
+            title: Tr.pick(Tr.en, "退出", "Exit");
+            activated => {
+                root.quit-requested();
+            }
+        }
+    }
+
+}
