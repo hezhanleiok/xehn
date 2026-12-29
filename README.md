@@ -1,12 +1,4 @@
 <p align="center">
-  <a href="README.md"><strong>简体中文</strong></a> · <a href="README_EN.md">English</a>
-  &nbsp;|&nbsp;
-  <a href="https://github.com/hezhanleiok/xehn/tree/main"><strong>Go 主分支 (main)</strong></a> ·
-  <a href="https://github.com/hezhanleiok/xehn/tree/rust">Rust 分支 (rust)</a> ·
-  <a href="https://github.com/hezhanleiok/xehn/tree/xehn-android">Android 分支 (xehn-android)</a>
-</p>
-
-<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand-lockup-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand-lockup-light.png" />
@@ -15,17 +7,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/hezhanleiok/xehn/releases/latest"><img src="https://img.shields.io/github/v/release/hezhanleiok/xehn?style=flat-square&label=release&color=E85D3F" alt="Release" /></a>
-  <a href="https://github.com/hezhanleiok/xehn/releases"><img src="https://img.shields.io/github/downloads/hezhanleiok/xehn/total?style=flat-square&label=downloads&color=2EA44F" alt="Downloads" /></a>
-  <a href="https://github.com/hezhanleiok/xehn/stargazers"><img src="https://img.shields.io/github/stars/hezhanleiok/xehn?style=flat-square&color=1F6FEB" alt="Stars" /></a>
-  <a href="https://github.com/hezhanleiok/xehn/commits/main"><img src="https://img.shields.io/github/commit-activity/m/hezhanleiok/xehn?style=flat-square&color=0EA5E9" alt="Commit Activity" /></a>
-  <a href="third_party/GPL-3.0.txt"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="GPL-3.0" /></a>
+  <a href="README.md"><strong>简体中文</strong></a> · <a href="README_EN.md">English</a>
+  &nbsp;|&nbsp;
+  <a href="https://github.com/hezhanleiok/xehn/tree/main"><strong>Go 主分支 (main)</strong></a> ·
+  <a href="https://github.com/hezhanleiok/xehn/tree/rust">Rust 分支 (rust)</a> ·
+  <a href="https://github.com/hezhanleiok/xehn/tree/xehn-android">Android 分支 (xehn-android)</a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows" />
-  <img src="https://img.shields.io/badge/core-warpscout%20%2B%20mihomo-5B6CF9?style=flat-square" alt="Core" />
-  <img src="https://img.shields.io/badge/source%20baseline-1.1.80-6B7280?style=flat-square" alt="Source Baseline 1.1.80" />
+  <a href="https://github.com/hezhanleiok/xehn/releases/latest"><img src="https://img.shields.io/github/v/release/hezhanleiok/xehn?style=flat-square&label=release&color=E85D3F" alt="Release" /></a>
+  <a href="https://github.com/hezhanleiok/xehn/releases"><img src="https://img.shields.io/github/downloads/hezhanleiok/xehn/total?style=flat-square&label=downloads&color=2EA44F" alt="Downloads" /></a>
+  <a href="https://github.com/hezhanleiok/xehn/stargazers"><img src="https://img.shields.io/github/stars/hezhanleiok/xehn?style=flat-square&color=1F6FEB" alt="Stars" /></a>
+  <a href="third_party/GPL-3.0.txt"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="GPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows" />
 </p>
 
 ## 什么是 XEHN？
