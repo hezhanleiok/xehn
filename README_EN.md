@@ -9,9 +9,9 @@
 <p align="center">
   <a href="README.md">简体中文</a> · <a href="README_EN.md"><strong>English</strong></a>
   &nbsp;|&nbsp;
-  <a href="https://github.com/hezhanleiok/xehn/tree/main"><strong>Go (main)</strong></a> ·
-  <a href="https://github.com/hezhanleiok/xehn/tree/rust">Rust (rust)</a> ·
-  <a href="https://github.com/hezhanleiok/xehn/tree/xehn-android">Android (xehn-android)</a>
+  <a href="https://github.com/hezhanleiok/xehn/tree/main"><strong>main</strong></a> ·
+  <a href="https://github.com/hezhanleiok/xehn/tree/rust">rust</a> ·
+  <a href="https://github.com/hezhanleiok/xehn/tree/xehn-android">xehn-android</a>
 </p>
 
 <p align="center">
@@ -22,80 +22,63 @@
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows" />
 </p>
 
-## What is XEHN?
+XEHN is a Windows Cloudflare WARP client. It reuses [`vernette/warpscout`](https://github.com/vernette/warpscout) for endpoint scanning and runs mihomo for routing. Extract, run, and click Connect — the first run registers a fresh device account automatically.
 
-**XEHN** is a free, open-source, ad-free **Windows** client for Cloudflare WARP and multi-exit proxying. Built on [`vernette/warpscout`](https://github.com/vernette/warpscout) for endpoint discovery and the **mihomo** core for routing, it offers one-click account registration, endpoint optimization, optional **Psiphon** and **OpenVPN (VPN Gate)** exits, and **Clash subscription** fronting.
-
-> For networking research and educational use only. Free and open source — resale is prohibited.
+Free and open source, for learning and research only. Resale is prohibited.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.png" />
-    <img src="docs/assets/hero-light.png" alt="XEHN Windows Client Home UI" width="880" />
+    <img src="docs/assets/hero-light.png" alt="XEHN Home" width="880" />
   </picture>
 </p>
 
----
+## Features
 
-## 🚀 Main features
+- Protocols: WireGuard, AmneziaWG (AWG), MASQUE (H3 / H2), and WARP-in-WARP chaining.
+- Exits: optional Psiphon sidecar (concurrent region probing) and OpenVPN / VPN Gate (official API fetch, residential/datacenter classification, handshake and throughput probe, auto or pinned relay).
+- Subscriptions: import Clash YAML or share links as the front proxy; fetching and probing run through the active front.
+- Capture: WinINET system proxy by default with restore on exit; optional TUN mode (admin required, embedded wintun).
+- Routing & DNS: Global, Bypass CN, Blacklist, and Custom presets, auto-updating Geo files, DNS Guard, and IPv6 fail-closed handling.
+- UI: native `lxn/walk` canvas with no WebView; exit map, latency sorting, light/dark themes, Chinese/English switch, font scaling, and tray support.
+- Single binary for GUI and CLI: double-click launches the window, arguments run commands.
+- Decoupled `mihomo.exe` with in-app update checks and replacement.
 
-- 🖥️ **Native portable Windows app**: Self-drawn UI powered by `lxn/walk` (no browser or WebView dependency), DPI-aware scaling, and system tray support.
-- 🎁 **One-click setup**: Auto-registers a WARP device on first run with 2-phase endpoint probing, tunnel verification, and a 6-hour local TTL cache.
-- 🌐 **Multiple protocols & nesting**: Supports **WireGuard**, **AmneziaWG (AWG)**, **MASQUE (HTTP/3 & HTTP/2)**, and **WARP-in-WARP** dialer-proxy chains.
-- 🔀 **Dual optional exits**: Stack **Psiphon** (isolated sidecar with concurrent region probing) or **OpenVPN / VPN Gate** (official API fetch, dual-API residential/datacenter classification, real handshake & throughput probing, auto or pinned relay).
-- 📎 **Subscription fronting**: Import Clash YAML or share links as the front proxy and pair with exits; list fetching and probing ride the active front.
-- 🛡️ **System proxy & TUN mode**: WinINET system proxy with restore guard by default, plus optional admin TUN global mode with embedded wintun.
-- 🔒 **Split routing & DNS leak protection**: Built-in Global / Bypass CN / Blacklist / Custom presets, auto-updating Geo databases, DNS Guard, and IPv6 fail-closed protection.
-- 🗺️ **World map & themes**: Live dot-matrix exit map, latency sorting, Light / Dark / System theme, Chinese / English live switch, and UI font scaling.
-- 🔄 **Decoupled core & auto-update**: Manages `mihomo.exe` independently with one-click core updates and client release checks.
-- ⌨️ **Shared GUI / CLI engine**: Double-click opens the GUI; pass arguments for `register`, `connect`, `status`, `list`, `disconnect`, or `scan`.
+## Download
 
----
+1. Grab the portable ZIP from [Releases](https://github.com/hezhanleiok/xehn/releases/latest) (source baseline on `main` is `1.1.80`).
+2. Extract to a writable folder and run `xehn.exe`.
+3. Click Connect to register a WARP account and scan endpoints.
 
-## 📦 Download & Quick start
+Account, caches, config, and logs stay inside the app folder by default (`WARP_CLIENT_HOME` overrides it).
 
-1. Download the portable ZIP from [Releases](https://github.com/hezhanleiok/xehn/releases/latest) (source baseline on `main` is **1.1.80**).
-2. Extract to any writable folder and double-click `xehn.exe`.
-3. Click **Connect** to automatically register a WARP account, pick the best endpoint, and start routing.
-
-> In portable mode, `WARP_CLIENT_HOME` anchors to the executable's folder — account, caches, configs, and logs stay self-contained inside it.
-
----
-
-## 🛠️ Build from source & notes
+## Build from source
 
 <details>
-<summary>Expand: Build commands, CLI usage, tests, and remote control list</summary>
+<summary>Build, CLI, and tests</summary>
 
-### Requirements
-
-- Go 1.26+ (`go.mod` targets `1.26.3`)
-- [`akavel/rsrc`](https://github.com/akavel/rsrc) for embedding `app.manifest` and `logo.ico` via `pack.ps1`
-
-### Build & package
+Requires Go 1.26+ (`go.mod` targets `1.26.3`) and [`akavel/rsrc`](https://github.com/akavel/rsrc) for embedding the icon and manifest.
 
 ```powershell
-# Single binary (GUI on double-click, CLI with arguments)
 go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=1.1.80 -X main.windowsGUIBuild=1" -o xehn.exe .
 
-# Full portable ZIP via pack.ps1
 powershell -ExecutionPolicy Bypass -File .\pack.ps1 [-MihomoPath <mihomo.exe>] [-PsiphonExePath <psiphon.exe>] [-PsiphonConfigPath <client.config>]
 ```
 
-### CLI examples
+CLI examples:
 
 ```powershell
-xehn register                   # register a WARP account
-xehn connect -p awg             # connect with AWG (or wg / masque / masque-h2)
-xehn connect -p awg --psiphon   # AWG front + Psiphon exit
-xehn connect --tun              # TUN global mode (administrator required)
-xehn status                     # show exit IP / latency / region
-xehn list                       # list cached endpoints
-xehn disconnect                 # stop core and restore system proxy
+xehn register
+xehn connect -p awg             # wg / masque / masque-h2
+xehn connect -p awg --psiphon
+xehn connect --tun              # administrator required
+xehn status
+xehn list
+xehn disconnect
 ```
 
-### Tests
+Tests:
 
 ```powershell
 go test ./...
@@ -104,20 +87,16 @@ $env:WARP_TEST_MIHOMO='path\to\mihomo.exe'
 go test -v -run TestMihomoAcceptsRenderedConfig .
 ```
 
-### Licence notice & remote control list
-
-Each install displays a machine-derived control code (`XXXX-XXXX-XXXX-XXXX`) on the About page and checks [`control.json`](control.json) at startup and every 15 minutes (fail-open when unreachable, caching the last verdict locally).
-
-### Changelog
-
-Root causes and verification records live in [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
+History and root-cause notes: [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
 
 </details>
 
----
+## Runtime notes
 
-## 📄 License & Third-Party Notices
+Each install shows a machine-derived control code on the About page and checks [`control.json`](control.json) at startup and every 15 minutes (fail-open when unreachable, keeping the cached verdict).
 
-- Ships **GPL-3.0** components (`mihomo.exe`, `psiphon.exe`); distributions follow [GPL-3.0](third_party/GPL-3.0.txt).
-- See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for the full attribution inventory.
-- Looking for the Rust rewrite? Switch to the [`rust` branch](https://github.com/hezhanleiok/xehn/tree/rust). For mobile, see [`xehn-android`](https://github.com/hezhanleiok/xehn/tree/xehn-android).
+## License
+
+Distributions bundle `mihomo.exe` and `psiphon.exe` (GPL-3.0) and are released under [GPL-3.0](third_party/GPL-3.0.txt). See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+Other branches: [Rust (`rust`)](https://github.com/hezhanleiok/xehn/tree/rust) · [Android (`xehn-android`)](https://github.com/hezhanleiok/xehn/tree/xehn-android).
