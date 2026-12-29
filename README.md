@@ -62,7 +62,7 @@ XEHN 是 Windows 下的 Cloudflare WARP 客户端，基于 [`vernette/warpscout`
 
 ```powershell
 # 编译（无控制台窗口，带参数仍可作为 CLI 使用）
-go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=1.1.80 -X main.windowsGUIBuild=1" -o xehn.exe .
+go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=1.1.80 -X main.windowsGUIBuild=1" -o xehn.exe ./cmd/xehn
 
 # 打包便携 ZIP
 powershell -ExecutionPolicy Bypass -File .\pack.ps1 [-MihomoPath <mihomo.exe>] [-PsiphonExePath <psiphon.exe>] [-PsiphonConfigPath <client.config>]
@@ -86,7 +86,7 @@ xehn disconnect
 go test ./...
 
 $env:WARP_TEST_MIHOMO='path\to\mihomo.exe'
-go test -v -run TestMihomoAcceptsRenderedConfig .
+go test -v -run TestMihomoAcceptsRenderedConfig ./cmd/xehn
 ```
 
 版本历史与排查记录见 [`docs/CHANGELOG.md`](docs/CHANGELOG.md)。

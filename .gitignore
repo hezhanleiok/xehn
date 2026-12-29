@@ -50,3 +50,4 @@ Thumbs.db
 
 # go-winres output, rebuilt by pack.ps1
 rsrc_windows_amd64.syso
+cmd/xehn/rsrc_windows_amd64.syso

@@ -1,4 +1,4 @@
-# pack.ps1 — assemble the portable XEHN ZIP (v2rayN-style layout).
+﻿# pack.ps1 — assemble the portable XEHN ZIP (v2rayN-style layout).
 #
 #   .\pack.ps1 [-MihomoPath <path>] [-PsiphonExePath <path>] [-PsiphonConfigPath <path>]
 #              [-Version <tag>] [-SkipBuild]
@@ -86,9 +86,9 @@ if (-not $SkipBuild) {
         Pop-Location
         throw ("brand mark not found; tried:`n  " + ($candidates -join "`n  ") + "`nrefusing to pack with a stale icon")
     }
-    go run ./tools/mklogo -src $logoSrc -png assets/logo.png -ico logo.ico
+    go run ./tools/mklogo -src $logoSrc -png cmd/xehn/assets/logo.png -ico cmd/xehn/logo.ico
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "mklogo failed to build the logo artifacts" }
-    $icoBytes = Get-Item (Join-Path $here 'logo.ico')
+    $icoBytes = Get-Item (Join-Path $here 'cmd\xehn\logo.ico')
     # -Encoding Byte is the 5.1 spelling; -AsByteStream only exists in 6+.
     $icoHead = Get-Content $icoBytes.FullName -Encoding Byte -TotalCount 6
     $icoCount = [int]$icoHead[4] + ([int]$icoHead[5] * 256)
@@ -111,9 +111,9 @@ if (-not $SkipBuild) {
     # means linking the previous pack's icon resources.
     $goBin = (& go env GOPATH 2>$null | Select-Object -First 1)
     $rsrc = if ($goBin) { Join-Path $goBin 'bin\rsrc.exe' } else { '' }
-    $syso = Join-Path $here 'rsrc_windows_amd64.syso'
+    $syso = Join-Path $here 'cmd\xehn\rsrc_windows_amd64.syso'
     $icoArgs = @()
-    if (Test-Path (Join-Path $here 'logo.ico')) { $icoArgs = @('-ico', (Join-Path $here 'logo.ico')) }
+    if (Test-Path (Join-Path $here 'cmd\xehn\logo.ico')) { $icoArgs = @('-ico', (Join-Path $here 'cmd\xehn\logo.ico')) }
     if (-not (Test-Path $rsrc)) {
         # Install it rather than silently reusing a stale .syso. Reusing it is
         # exactly how the taskbar kept an icon from 2025-11-12 across a dozen
@@ -126,11 +126,11 @@ if (-not $SkipBuild) {
             throw "rsrc.exe unavailable after go install; cannot embed the app icon"
         }
     }
-    & $rsrc -manifest (Join-Path $here 'app.manifest') @icoArgs -o $syso -arch amd64
+    & $rsrc -manifest (Join-Path $here 'cmd\xehn\app.manifest') @icoArgs -o $syso -arch amd64
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "rsrc failed to embed manifest/icon" }
     # The .syso must be NEWER than the .ico it was built from, or the icon in the
     # exe is a previous pack's.
-    $icoFile = Get-Item (Join-Path $here 'logo.ico')
+    $icoFile = Get-Item (Join-Path $here 'cmd\xehn\logo.ico')
     $sysoFile = Get-Item $syso
     if ($sysoFile.LastWriteTime -lt $icoFile.LastWriteTime) {
         Pop-Location
@@ -141,7 +141,7 @@ if (-not $SkipBuild) {
     # ONE program file. The windowsgui subsystem keeps a double-click free of a
     # console window; CLI subcommands dispatch through the same exe and attach
     # to the caller's terminal at startup, so the old console twin is gone.
-    go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$Version -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp" -o $bin .
+    go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=$Version -X main.windowsGUIBuild=1 -X main.buildStamp=$stamp" -o $bin ./cmd/xehn
     if ($LASTEXITCODE -ne 0) { Pop-Location; throw "single windowsgui build failed" }
 
     Pop-Location
@@ -282,7 +282,7 @@ if (Test-Path $PsiphonConfigPath) {
     Write-Host "no client.config: core\client.config absent; connect --psiphon will fail until it is placed"
 }
 
-Copy-Item (Join-Path $here 'README-portable.txt') (Join-Path $root 'README.txt')
+Copy-Item (Join-Path $here 'docs\README-portable.txt') (Join-Path $root 'README.txt')
 
 # Third-party license inventory + the GPL-3.0 text. The ZIP bundles GPL-3.0
 # binaries (mihomo, Psiphon), so redistributing it must carry both.

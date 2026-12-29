@@ -61,7 +61,7 @@ Account, caches, config, and logs stay inside the app folder by default (`WARP_C
 Requires Go 1.26+ (`go.mod` targets `1.26.3`) and [`akavel/rsrc`](https://github.com/akavel/rsrc) for embedding the icon and manifest.
 
 ```powershell
-go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=1.1.80 -X main.windowsGUIBuild=1" -o xehn.exe .
+go build -trimpath -ldflags "-s -w -H windowsgui -X main.version=1.1.80 -X main.windowsGUIBuild=1" -o xehn.exe ./cmd/xehn
 
 powershell -ExecutionPolicy Bypass -File .\pack.ps1 [-MihomoPath <mihomo.exe>] [-PsiphonExePath <psiphon.exe>] [-PsiphonConfigPath <client.config>]
 ```
@@ -84,7 +84,7 @@ Tests:
 go test ./...
 
 $env:WARP_TEST_MIHOMO='path\to\mihomo.exe'
-go test -v -run TestMihomoAcceptsRenderedConfig .
+go test -v -run TestMihomoAcceptsRenderedConfig ./cmd/xehn
 ```
 
 History and root-cause notes: [`docs/CHANGELOG.md`](docs/CHANGELOG.md).
