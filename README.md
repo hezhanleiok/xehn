@@ -1,12 +1,4 @@
 ﻿<p align="center">
-  <a href="README.md"><strong>简体中文</strong></a> · <a href="README_EN.md">English</a>
-  &nbsp;|&nbsp;
-  <a href="https://github.com/hezhanleiok/xehn/tree/main">Go 主分支 (main)</a> ·
-  <a href="https://github.com/hezhanleiok/xehn/tree/rust"><strong>Rust 分支 (rust)</strong></a> ·
-  <a href="https://github.com/hezhanleiok/xehn/tree/xehn-android">Android 分支 (xehn-android)</a>
-</p>
-
-<p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/brand-lockup-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/brand-lockup-light.png" />
@@ -15,16 +7,18 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/hezhanleiok/xehn/tree/rust"><img src="https://img.shields.io/badge/branch-rust%20(v0.1.0)-E85D3F?style=flat-square" alt="Rust Branch v0.1.0" /></a>
-  <a href="https://github.com/hezhanleiok/xehn/releases"><img src="https://img.shields.io/github/downloads/hezhanleiok/xehn/total?style=flat-square&label=repo%20downloads&color=2EA44F" alt="Repo Downloads" /></a>
-  <a href="https://github.com/hezhanleiok/xehn/stargazers"><img src="https://img.shields.io/github/stars/hezhanleiok/xehn?style=flat-square&color=1F6FEB" alt="Stars" /></a>
-  <a href="https://github.com/hezhanleiok/xehn/commits/rust"><img src="https://img.shields.io/github/last-commit/hezhanleiok/xehn/rust?style=flat-square&color=0EA5E9" alt="Last Commit" /></a>
-  <a href="dist/GPL-3.0.txt"><img src="https://img.shields.io/badge/distribution-GPL--3.0-blue?style=flat-square" alt="GPL-3.0" /></a>
+  <a href="README.md"><strong>简体中文</strong></a> · <a href="README_EN.md">English</a>
+  &nbsp;|&nbsp;
+  <a href="https://github.com/hezhanleiok/xehn/tree/main">Go 主分支 (main)</a> ·
+  <a href="https://github.com/hezhanleiok/xehn/tree/rust"><strong>Rust 分支 (rust)</strong></a> ·
+  <a href="https://github.com/hezhanleiok/xehn/tree/xehn-android">Android 分支 (xehn-android)</a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11%20(x64)-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows" />
-  <img src="https://img.shields.io/badge/UI-Slint%201.19-3B82F6?style=flat-square" alt="Slint" />
+  <a href="https://github.com/hezhanleiok/xehn/tree/rust"><img src="https://img.shields.io/badge/version-v0.1.0-E85D3F?style=flat-square" alt="Version v0.1.0" /></a>
+  <a href="https://github.com/hezhanleiok/xehn/stargazers"><img src="https://img.shields.io/github/stars/hezhanleiok/xehn?style=flat-square&color=1F6FEB" alt="Stars" /></a>
+  <a href="dist/GPL-3.0.txt"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="GPL-3.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D4?style=flat-square&logo=windows11&logoColor=white" alt="Windows" />
   <img src="https://img.shields.io/badge/core-X--Core%20(Rust)-CE422B?style=flat-square&logo=rust&logoColor=white" alt="X-Core Rust" />
 </p>
 
