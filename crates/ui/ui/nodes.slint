@@ -179,6 +179,11 @@ export component NodesPage inherits Rectangle {
     // rows below are replaced by these parallel arrays (already filtered and
     // sorted by the app crate).
     in property <bool> sub-real-mode: false;
+    in property <bool> sub-has-sources: false;
+    in property <bool> sub-loading: false;
+    in property <bool> sub-delay-busy: false;
+    in property <string> sub-pill-label-text: Tr.pick(Tr.en, "全部订阅", "All Subscriptions");
+    in-out property <string> sub-search-text: "";
     in property <[string]> sub-names;
     in property <[string]> sub-ccs;
     in property <[string]> sub-regions;
@@ -189,6 +194,12 @@ export component NodesPage inherits Rectangle {
     in property <[bool]> sub-pins;
     in property <[bool]> sub-actives;
     in property <string> sub-footer-override: "";
+    // Real WARP cached endpoints (from warp-endpoints.json).
+    in property <[string]> warp-eps;
+    in property <[string]> warp-protos;
+    in property <[int]> warp-ms;
+    in property <[string]> warp-speeds;
+    in property <string> warp-footer: "";
     // Subscription manager popup (Phase 6d): data-driven source list.
     in property <string> submgr-all-sub: Tr.pick(Tr.en, "显示全部 0 个节点", "Show all 0 nodes");
     in property <[string]> submgr-ids;
@@ -198,14 +209,16 @@ export component NodesPage inherits Rectangle {
     callback add-menu-picked(id: string);
     callback sub-picked(id: string);
     callback sub-filter-changed(region: string, up: bool, star: bool, sort-name: bool);
+    callback sub-search-changed(text: string);
     callback sub-node-picked(name: string);
     callback mode-picked(sub: bool);
     callback sub-toggle-pin(name: string);
     callback submgr-picked(id: string);
-    callback submgr-import();
+    callback submgr-edit(id: string);
     callback submgr-delete(id: string);
     callback sub-refresh-requested();
     callback sub-delay-requested();
+    callback warp-refresh-requested();
 
     // Demo subscription rows: source a = 我的机场 (JP家宽01..03), b = 备用订阅.
     // Visibility combines the active source, region chip and quick filters.
@@ -242,24 +255,22 @@ export component NodesPage inherits Rectangle {
     property <length> tools-right: root.width - 26px - (root.sub-mode ? 42px : 0px);
     property <length> btn-refresh-x: root.tools-right - 34px;
     property <length> btn-sort-x: root.btn-refresh-x - 8px - 34px;
-    property <length> test-btn-w: Tr.en ? 104px : 62px;
+    property <length> test-btn-w: root.sub-mode ? (Tr.en ? 108px : 84px) : (Tr.en ? 104px : 62px);
     property <length> btn-test-x: root.btn-sort-x - 8px - root.test-btn-w;
-    property <length> search-x: root.btn-test-x - 8px - 300px;
-    property <bool> show-search: root.search-x > 190px;
+    property <length> search-w: root.sub-mode ? 180px : 300px;
+    property <length> search-x: root.btn-test-x - 8px - root.search-w;
+    property <bool> show-search: root.search-x > (root.sub-mode ? 250px : 190px);
     property <length> mode-pill-x: Tr.en ? 88px : 64px;
     property <length> mode-pill-w: root.sub-mode ? (Tr.en ? 156px : 104px) : (Tr.en ? 120px : 116px);
     property <string> mode-label: root.sub-mode ? Tr.pick(Tr.en, "订阅模式", "Subscription Mode") : Tr.pick(Tr.en, "WARP 模式", "WARP Mode");
     property <string> mode-icon: root.sub-mode ? "list" : "globe";
-    // Subscription source pill (sub mode only): fills the gap left of the
-    // search box in the head tools (Go paintSubPill).
-    property <length> sub-pill-x: 26px;
-    property <length> sub-pill-w: max(root.search-x - 8px - 34px - 8px - 26px, 0px);
-    property <length> sub-refresh-x: root.sub-pill-x + root.sub-pill-w + 8px;
-    property <bool> show-sub-pill: root.sub-mode && root.search-x - 8px - 26px >= 110px;
-    property <string> sub-pill-label: root.active-sub == "a" ? Tr.pick(Tr.en, "我的机场", "My Provider") : (root.active-sub == "b" ? Tr.pick(Tr.en, "备用订阅", "Backup Sub") : Tr.pick(Tr.en, "全部订阅", "All Subscriptions"));
-    property <string> sub-footer: root.active-sub == "a" ? Tr.pick(Tr.en, "共 3 个节点 · 可用 3 · 超时 0 · 固定 1", "3 nodes · 3 available · 0 timeout · 1 pinned")
-        : (root.active-sub == "b" ? Tr.pick(Tr.en, "共 2 个节点 · 可用 1 · 超时 1 · 固定 1", "2 nodes · 1 available · 1 timeout · 1 pinned")
-        : Tr.pick(Tr.en, "共 5 个节点 · 可用 4 · 超时 1 · 固定 2", "5 nodes · 4 available · 1 timeout · 2 pinned"));
+    // Subscription source pill (sub mode only): sits right after mode-pill so
+    // the title and mode switcher remain visible and clickable.
+    property <length> sub-pill-x: root.mode-pill-x + root.mode-pill-w + 8px;
+    property <length> sub-pill-w: max((root.show-search ? root.search-x : root.btn-test-x) - 8px - root.sub-pill-x, 0px);
+    property <bool> show-sub-pill: root.sub-mode && root.sub-pill-w >= 86px;
+    property <string> sub-pill-label: root.sub-pill-label-text;
+    property <string> sub-footer: Tr.pick(Tr.en, "共 0 个节点 · 可用 0 · 超时 0 · 固定 0", "0 nodes · 0 available · 0 timeout · 0 pinned");
 
     property <string> lat-text: root.connected && root.latency-ms > 0 ? "\{root.latency-ms} ms" : "—";
     property <color> lat-color: !root.connected || root.latency-ms <= 0 ? Theme.faint
@@ -317,46 +328,109 @@ export component NodesPage inherits Rectangle {
         }
     }
 
-    // Head tools, right to left: refresh, sort, 测速, search, (+ in sub mode)
+    // Head tools, right to left: refresh, sort, 测试延迟/测速, search, (+ in sub mode)
     Rectangle {
         x: root.btn-refresh-x; y: 36px; width: 34px; height: 34px;
         border-radius: 6px;
-        background: Theme.card;
+        background: ref-ta.has-hover ? Theme.card-hover : Theme.card;
         border-width: 1px; border-color: Theme.line;
-        Icon { x: 8px; y: 8px; width: 18px; height: 18px; kind: "refresh"; tint: Theme.dim; sw: 1.7px; }
-        TouchArea { mouse-cursor: pointer; }
+        Icon { x: 8px; y: 8px; width: 18px; height: 18px; kind: "refresh"; tint: ref-ta.has-hover ? Theme.text : Theme.dim; sw: 1.7px; }
+        ref-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                if (root.sub-mode) {
+                    root.sub-refresh-requested();
+                } else {
+                    root.warp-refresh-requested();
+                }
+            }
+        }
     }
     Rectangle {
         x: root.btn-sort-x; y: 36px; width: 34px; height: 34px;
         border-radius: 6px;
-        background: Theme.card;
-        border-width: 1px; border-color: Theme.line;
-        Icon { x: 8px; y: 8px; width: 18px; height: 18px; kind: "list"; tint: Theme.dim; sw: 1.7px; }
-        TouchArea { mouse-cursor: pointer; clicked => { root.sort-name = !root.sort-name; } }
+        background: sort-btn-ta.has-hover ? Theme.card-hover : (root.sort-name ? Theme.accent-soft : Theme.card);
+        border-width: 1px; border-color: root.sort-name ? Theme.accent-line : Theme.line;
+        Icon { x: 8px; y: 8px; width: 18px; height: 18px; kind: "list"; tint: root.sort-name ? Theme.accent : Theme.dim; sw: 1.7px; }
+        sort-btn-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                root.sort-name = !root.sort-name;
+                if (root.sub-mode) {
+                    root.sub-filter-changed(root.region-filter, root.filter-up, root.filter-star, root.sort-name);
+                }
+            }
+        }
     }
     Rectangle {
         x: root.btn-test-x; y: 36px; width: root.test-btn-w; height: 34px;
         border-radius: 6px;
-        background: Theme.card;
-        border-width: 1px; border-color: Theme.line;
+        background: (test-ta.has-hover && !(root.sub-mode && root.sub-delay-busy)) ? Theme.card-hover : Theme.card;
+        border-width: 1px; border-color: (root.sub-mode && root.sub-delay-busy) ? Theme.accent-line : Theme.line;
         HorizontalLayout {
             width: 100%;
             y: (parent.height - 16px) / 2;
             height: 16px;
             alignment: center;
             spacing: 5px;
-            Icon { width: 12px; height: 12px; kind: "bolt"; tint: Theme.text; }
-            Text { text: Tr.pick(Tr.en, "测速", "Test Speed"); color: Theme.text; font-size: Theme.f-body; vertical-alignment: center; }
+            Icon { width: 12px; height: 12px; kind: "bolt"; tint: (root.sub-mode && root.sub-delay-busy) ? Theme.accent : Theme.text; }
+            Text {
+                text: root.sub-mode
+                    ? (root.sub-delay-busy ? Tr.pick(Tr.en, "测试中…", "Testing…") : Tr.pick(Tr.en, "测试延迟", "Test Latency"))
+                    : Tr.pick(Tr.en, "测速", "Test Speed");
+                color: (root.sub-mode && root.sub-delay-busy) ? Theme.accent : Theme.text;
+                font-size: Theme.f-body;
+                vertical-alignment: center;
+            }
         }
-        TouchArea { mouse-cursor: pointer; clicked => { if (root.sub-mode) { root.sub-delay-requested(); } } }
+        test-ta := TouchArea {
+            mouse-cursor: (root.sub-mode && root.sub-delay-busy) ? default : pointer;
+            clicked => {
+                if (root.sub-mode && !root.sub-delay-busy) {
+                    root.sub-delay-requested();
+                }
+            }
+        }
     }
     if root.show-search : Rectangle {
-        x: root.search-x; y: 36px; width: 300px; height: 34px;
+        x: root.search-x; y: 36px; width: root.search-w; height: 34px;
         border-radius: 6px;
         background: Theme.card;
-        border-width: 1px; border-color: Theme.line;
+        border-width: 1px; border-color: search-inp.has-focus ? Theme.accent-line : Theme.line;
         Icon { x: 9px; y: 11.5px; width: 11px; height: 11px; kind: "search"; tint: Theme.faint; sw: 2.0px; }
-        Text { x: 25px; y: 0; width: 240px; height: 34px; text: Tr.pick(Tr.en, "搜索节点或地区", "Search nodes or regions"); color: Theme.faint; font-size: Theme.f-label; vertical-alignment: center; }
+        if root.sub-search-text == "" : Text {
+            x: 25px; y: 0; width: parent.width - 34px; height: 34px;
+            text: Tr.pick(Tr.en, "搜索节点或地区", "Search nodes or regions");
+            color: Theme.faint; font-size: Theme.f-label; vertical-alignment: center; overflow: elide;
+        }
+        search-inp := TextInput {
+            x: 25px; y: 0;
+            width: parent.width - (root.sub-search-text != "" ? 48px : 32px);
+            height: 34px;
+            text <=> root.sub-search-text;
+            color: Theme.text;
+            font-size: Theme.f-label;
+            vertical-alignment: center;
+            single-line: true;
+            edited => {
+                if (root.sub-mode) {
+                    root.sub-search-changed(self.text);
+                }
+            }
+        }
+        if root.sub-mode && root.sub-search-text != "" : Rectangle {
+            x: parent.width - 24px; y: 7px; width: 20px; height: 20px;
+            border-radius: 10px;
+            background: clr-ta.has-hover ? Theme.card-hover : transparent;
+            Icon { x: 5px; y: 5px; width: 10px; height: 10px; kind: "close"; tint: Theme.dim; sw: 1.8px; }
+            clr-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.sub-search-text = "";
+                    root.sub-search-changed("");
+                }
+            }
+        }
     }
     if root.sub-mode : Rectangle {
         x: root.tools-right + 8px; y: 36px; width: 34px; height: 34px;
@@ -372,20 +446,20 @@ export component NodesPage inherits Rectangle {
             }
         }
     }
-    // Subscription source pill + refresh (Go paintSubPill).
+    // Subscription source pill (single source switcher; refresh lives in top-right button).
     if root.show-sub-pill : Rectangle {
         x: root.sub-pill-x; y: 36px;
         width: root.sub-pill-w; height: 34px;
         border-radius: 6px;
-        background: Theme.chip;
-        border-width: 1px; border-color: Theme.line;
-        Icon { x: 12px; y: 9px; width: 16px; height: 16px; kind: "list"; tint: Theme.accent2; sw: 1.7px; }
+        background: pill-ta.has-hover ? Theme.card-hover : Theme.chip;
+        border-width: 1px; border-color: root.submgr-open ? Theme.accent-line : Theme.line;
+        Icon { x: 10px; y: 9px; width: 16px; height: 16px; kind: "list"; tint: Theme.accent2; sw: 1.7px; }
         Text {
-            x: 34px; y: 0; width: root.sub-pill-w - 58px; height: 34px;
+            x: 32px; y: 0; width: max(root.sub-pill-w - 54px, 0px); height: 34px;
             text: root.sub-pill-label; color: Theme.text; font-size: Theme.f-label;
             vertical-alignment: center; overflow: elide;
         }
-        Icon { x: root.sub-pill-w - 22px; y: 11px; width: 12px; height: 12px; kind: "chevron"; tint: Theme.dim; sw: 1.8px; }
+        Icon { x: root.sub-pill-w - 20px; y: 11px; width: 12px; height: 12px; kind: "chevron"; tint: Theme.dim; sw: 1.8px; }
         pill-ta := TouchArea {
             mouse-cursor: pointer;
             clicked => {
@@ -394,14 +468,6 @@ export component NodesPage inherits Rectangle {
                 root.add-open = false;
             }
         }
-    }
-    if root.show-sub-pill : Rectangle {
-        x: root.sub-refresh-x; y: 36px; width: 34px; height: 34px;
-        border-radius: 6px;
-        background: subref-ta.has-hover ? Theme.card-hover : transparent;
-        border-width: 1px; border-color: Theme.line;
-        Icon { x: 9px; y: 9px; width: 16px; height: 16px; kind: "refresh"; tint: Theme.dim; sw: 1.7px; }
-        subref-ta := TouchArea { mouse-cursor: pointer; clicked => { root.sub-refresh-requested(); } }
     }
     Rectangle { x: 26px; y: 85px; width: root.width - 52px; height: 1px; background: Theme.line; }
 
@@ -422,7 +488,7 @@ export component NodesPage inherits Rectangle {
     Text { x: root.c-region; y: root.card-y; width: root.col-region; height: 38px; text: Tr.pick(Tr.en, "国家 / 地区", "Country / Region"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
     Text { x: root.c-ip; y: root.card-y; width: root.col-ip; height: 38px; text: Tr.pick(Tr.en, "IP 地址", "IP Address"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
     Text { x: root.c-delay; y: root.card-y; width: root.col-delay; height: 38px; text: Tr.pick(Tr.en, "延迟", "Latency"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
-    Text { x: root.c-load; y: root.card-y; width: root.col-load; height: 38px; text: root.sub-mode ? Tr.pick(Tr.en, "负载", "Load") : Tr.pick(Tr.en, "丢包", "Loss"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
+    Text { x: root.c-load; y: root.card-y; width: root.col-load; height: 38px; text: root.sub-mode ? Tr.pick(Tr.en, "负载", "Load") : Tr.pick(Tr.en, "速度", "Speed"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
     Text { x: root.card-x + root.card-w - 14px - 44px; y: root.card-y; width: 44px; height: 38px; text: Tr.pick(Tr.en, "固定", "Pinned"); color: Theme.faint; font-size: Theme.f-caption; horizontal-alignment: right; vertical-alignment: center; }
     Rectangle { x: root.card-x + 1px; y: root.card-y + 38px; width: root.card-w - 2px; height: 1px; background: Theme.line; }
 
@@ -520,111 +586,116 @@ export component NodesPage inherits Rectangle {
         kind: "pin"; tint: Theme.line2;
     }
 
-    // Endpoint row (JP)
-    if !root.sub-mode : Flag {
-        x: root.card-x + 15px; y: root.card-y + 78px + 52px + 17px; width: 26px; height: 18px;
-        cc: "JP";
-        radius: 3px;
+    // Cached WARP endpoint rows (real data from warp-endpoints.json).
+    if !root.sub-mode && root.warp-eps.length > 0 : Flickable {
+        x: root.card-x;
+        y: root.card-y + 79px + 52px;
+        width: root.card-w;
+        height: max(root.card-h - 109px - 52px, 0px);
+        content-width: self.width;
+        content-height: root.warp-eps.length * 52px;
+
+        for ep[i] in root.warp-eps : Rectangle {
+            x: 0;
+            y: i * 52px;
+            width: root.card-w;
+            height: 52px;
+            background: transparent;
+
+            Rectangle {
+                x: 8px; y: 1px;
+                width: root.card-w - 16px; height: 50px;
+                border-radius: 9px;
+                background: transparent;
+            }
+            Icon {
+                x: 19px; y: 17px; width: 18px; height: 18px;
+                kind: "globe"; tint: Theme.accent2; sw: 1.7px;
+            }
+            Text {
+                x: 48px; y: 0;
+                width: root.col-name - 10px; height: 52px;
+                text: ep; color: Theme.text; font-family: Theme.font-mono; font-size: Theme.f-row;
+                vertical-alignment: center; overflow: elide;
+            }
+            Text {
+                x: 48px + root.col-name; y: 0;
+                width: root.col-region; height: 52px;
+                text: root.warp-protos[i]; color: Theme.dim; font-size: Theme.f-label;
+                vertical-alignment: center; overflow: elide;
+            }
+            Text {
+                x: 48px + root.col-name + root.col-region; y: 0;
+                width: root.col-ip; height: 52px;
+                text: ep; color: Theme.faint; font-family: Theme.font-mono; font-size: Theme.f-mono-m;
+                vertical-alignment: center; overflow: elide;
+            }
+            Rectangle {
+                x: 48px + root.col-name + root.col-region + root.col-ip; y: 24.5px;
+                width: 56px; height: 3px; border-radius: 1.5px;
+                background: Theme.line;
+                if root.warp-ms[i] > 0 : Rectangle {
+                    width: min(max(56px * (root.warp-ms[i] * 1.0 / 300.0), 3px), 56px);
+                    height: 3px; border-radius: 1.5px;
+                    background: root.warp-ms[i] < 250 ? Theme.ok2 : (root.warp-ms[i] < 600 ? Theme.warn : Theme.bad);
+                }
+            }
+            Text {
+                x: 48px + root.col-name + root.col-region + root.col-ip + 66px; y: 0;
+                width: root.col-delay - 66px; height: 52px;
+                text: root.warp-ms[i] > 0 ? "\{root.warp-ms[i]} ms" : "—";
+                color: root.warp-ms[i] > 0 ? (root.warp-ms[i] < 250 ? Theme.ok2 : (root.warp-ms[i] < 600 ? Theme.warn : Theme.bad)) : Theme.faint;
+                font-family: Theme.font-mono; font-size: Theme.f-mono-m;
+                vertical-alignment: center;
+            }
+            Text {
+                x: 48px + root.col-name + root.col-region + root.col-ip + root.col-delay; y: 0;
+                width: root.col-load; height: 52px;
+                text: root.warp-speeds[i]; color: Theme.faint; font-family: Theme.font-mono; font-size: Theme.f-mono-m;
+                vertical-alignment: center; overflow: elide;
+            }
+        }
     }
-    if !root.sub-mode : Text {
-        x: root.c-flag; y: root.card-y + 78px + 52px; width: root.col-name - 10px; height: 52px;
-        text: "8.25.211.92:2408"; color: Theme.text; font-size: Theme.f-row; vertical-alignment: center;
-    }
-    if !root.sub-mode : Text {
-        x: root.c-region; y: root.card-y + 78px + 52px; width: root.col-region; height: 52px;
-        text: Tr.pick(Tr.en, "日本", "Japan"); color: Theme.dim; font-size: Theme.f-label; vertical-alignment: center;
-    }
-    if !root.sub-mode : Text {
-        x: root.c-ip; y: root.card-y + 78px + 52px; width: root.col-ip; height: 52px;
-        text: "—"; color: Theme.faint; font-family: Theme.font-mono; font-size: Theme.f-mono-m; vertical-alignment: center;
-    }
-    if !root.sub-mode : Rectangle {
-        x: root.c-delay; y: root.card-y + 78px + 52px + 24.5px; width: 56px; height: 3px; border-radius: 1.5px; background: Theme.line;
-    }
-    if !root.sub-mode : Text {
-        x: root.c-delay + 66px; y: root.card-y + 78px + 52px; width: root.col-delay - 66px; height: 52px;
-        text: "—"; color: Theme.faint; font-family: Theme.font-mono; font-size: Theme.f-mono-m; vertical-alignment: center;
-    }
-    if !root.sub-mode : Rectangle {
-        x: root.c-load; y: root.card-y + 78px + 52px + 24.5px; width: 56px; height: 3px; border-radius: 1.5px; background: Theme.line;
-    }
-    if !root.sub-mode : Text {
-        x: root.c-load + 66px; y: root.card-y + 78px + 52px; width: root.col-load - 66px; height: 52px;
-        text: "—"; color: Theme.faint; font-family: Theme.font-mono; font-size: Theme.f-mono-m; vertical-alignment: center;
-    }
-    if !root.sub-mode : Icon {
-        x: root.pin-x; y: root.card-y + 78px + 52px + 17px; width: 18px; height: 18px;
-        kind: "pin"; tint: Theme.line2;
+    if !root.sub-mode && root.warp-eps.length == 0 : Text {
+        x: root.card-x + 16px; y: root.card-y + 78px + 68px; width: root.card-w - 32px; height: 24px;
+        text: Tr.pick(Tr.en, "暂无缓存端点，请连接一次或点击右上角刷新扫描", "No cached endpoints yet — connect once or click Refresh to scan");
+        color: Theme.faint; font-size: Theme.f-body; horizontal-alignment: center; vertical-alignment: center;
     }
 
-    // Subscription rows (订阅模式)
-    SubNodeRow {
-        visible: !root.sub-real-mode && root.r1-vis;
-        x: root.card-x; y: root.card-y + 78px; width: root.card-w; height: 52px;
-        col-name: root.col-name; col-region: root.col-region; col-ip: root.col-ip; col-delay: root.col-delay; col-load: root.col-load;
-        cc: "JP"; name: Tr.pick(Tr.en, "JP家宽01", "JP Home 01"); region: Tr.pick(Tr.en, "日本", "Japan"); ip: "8.25.211.92:2408";
-        delay-ms: 41; delay-err: false; tag: "TCP";
-        active: root.active-node == Tr.pick(Tr.en, "JP家宽01", "JP Home 01"); pinned: true;
-        clicked => { root.active-node = Tr.pick(Tr.en, "JP家宽01", "JP Home 01"); }
-    }
-    SubNodeRow {
-        visible: !root.sub-real-mode && root.r2-vis;
-        x: root.card-x; y: root.card-y + 78px + 52px; width: root.card-w; height: 52px;
-        col-name: root.col-name; col-region: root.col-region; col-ip: root.col-ip; col-delay: root.col-delay; col-load: root.col-load;
-        cc: "JP"; name: Tr.pick(Tr.en, "JP家宽02", "JP Home 02"); region: Tr.pick(Tr.en, "日本", "Japan"); ip: "8.25.211.93:2408";
-        delay-ms: 62; delay-err: false; tag: "TCP";
-        active: root.active-node == Tr.pick(Tr.en, "JP家宽02", "JP Home 02"); pinned: false;
-        clicked => { root.active-node = Tr.pick(Tr.en, "JP家宽02", "JP Home 02"); }
-    }
-    SubNodeRow {
-        visible: !root.sub-real-mode && root.r3-vis;
-        x: root.card-x; y: root.card-y + 78px + 104px; width: root.card-w; height: 52px;
-        col-name: root.col-name; col-region: root.col-region; col-ip: root.col-ip; col-delay: root.col-delay; col-load: root.col-load;
-        cc: "JP"; name: Tr.pick(Tr.en, "JP家宽03", "JP Home 03"); region: Tr.pick(Tr.en, "日本", "Japan"); ip: "8.25.211.94:2408";
-        delay-ms: 96; delay-err: false; tag: "TCP";
-        active: root.active-node == Tr.pick(Tr.en, "JP家宽03", "JP Home 03"); pinned: false;
-        clicked => { root.active-node = Tr.pick(Tr.en, "JP家宽03", "JP Home 03"); }
-    }
-    SubNodeRow {
-        visible: !root.sub-real-mode && root.r4-vis;
-        x: root.card-x; y: root.card-y + 78px + 156px; width: root.card-w; height: 52px;
-        col-name: root.col-name; col-region: root.col-region; col-ip: root.col-ip; col-delay: root.col-delay; col-load: root.col-load;
-        cc: "SG"; name: Tr.pick(Tr.en, "新加坡01", "Singapore 01"); region: Tr.pick(Tr.en, "新加坡", "Singapore"); ip: "103.12.1.20:8388";
-        delay-ms: 132; delay-err: false; tag: "SS";
-        active: root.active-node == Tr.pick(Tr.en, "新加坡01", "Singapore 01"); pinned: true;
-        clicked => { root.active-node = Tr.pick(Tr.en, "新加坡01", "Singapore 01"); }
-    }
-    SubNodeRow {
-        visible: !root.sub-real-mode && root.r5-vis;
-        x: root.card-x; y: root.card-y + 78px + 208px; width: root.card-w; height: 52px;
-        col-name: root.col-name; col-region: root.col-region; col-ip: root.col-ip; col-delay: root.col-delay; col-load: root.col-load;
-        cc: "US"; name: Tr.pick(Tr.en, "美国01", "US 01"); region: Tr.pick(Tr.en, "美国", "USA"); ip: "45.77.2.31:443";
-        delay-ms: 0; delay-err: true; tag: "VMESS";
-        active: root.active-node == Tr.pick(Tr.en, "美国01", "US 01"); pinned: false;
-        clicked => { root.active-node = Tr.pick(Tr.en, "美国01", "US 01"); }
-    }
-    // Real subscription rows (contiguous; the app crate pushes only the rows
-    // visible under the active filters, already sorted).
-    for nm[i] in root.sub-names : SubNodeRow {
+    // Real subscription rows (scrollable so 20+ node subscriptions don't overflow the footer).
+    if root.sub-mode && root.sub-names.length > 0 : Flickable {
         x: root.card-x;
-        y: root.card-y + 78px + i * 52px;
-        width: root.card-w; height: 52px;
-        col-name: root.col-name; col-region: root.col-region; col-ip: root.col-ip; col-delay: root.col-delay; col-load: root.col-load;
-        cc: root.sub-ccs[i];
-        name: nm;
-        region: root.sub-regions[i];
-        ip: root.sub-ips[i];
-        delay-ms: root.sub-ms[i];
-        delay-err: root.sub-errs[i];
-        tag: root.sub-tags[i];
-        active: root.sub-actives[i];
-        pinned: root.sub-pins[i];
-        clicked => { root.sub-node-picked(nm); }
-        pin-clicked => { root.sub-toggle-pin(nm); }
+        y: root.card-y + 79px;
+        width: root.card-w;
+        height: max(root.card-h - 109px, 0px);
+        content-width: self.width;
+        content-height: root.sub-names.length * 52px;
+
+        for nm[i] in root.sub-names : SubNodeRow {
+            x: 0;
+            y: i * 52px;
+            width: root.card-w; height: 52px;
+            col-name: root.col-name; col-region: root.col-region; col-ip: root.col-ip; col-delay: root.col-delay; col-load: root.col-load;
+            cc: root.sub-ccs[i];
+            name: nm;
+            region: root.sub-regions[i];
+            ip: root.sub-ips[i];
+            delay-ms: root.sub-ms[i];
+            delay-err: root.sub-errs[i];
+            tag: root.sub-tags[i];
+            active: root.sub-actives[i];
+            pinned: root.sub-pins[i];
+            clicked => { root.sub-node-picked(nm); }
+            pin-clicked => { root.sub-toggle-pin(nm); }
+        }
     }
-    if root.sub-mode && ((root.sub-real-mode && root.sub-names.length == 0) || (!root.sub-real-mode && !root.sub-any)) : Text {
+    if root.sub-mode && root.sub-names.length == 0 : Text {
         x: root.card-x + 16px; y: root.card-y + 78px + 60px; width: root.card-w - 32px; height: 24px;
-        text: Tr.pick(Tr.en, "无匹配节点", "No matching nodes");
+        text: root.sub-loading
+            ? Tr.pick(Tr.en, "正在加载订阅节点…", "Loading subscription nodes…")
+            : (!root.sub-has-sources
+                ? Tr.pick(Tr.en, "暂无订阅，请点击右上角 + 导入", "No subscriptions yet, click + in the top right to import")
+                : Tr.pick(Tr.en, "无匹配节点", "No matching nodes"));
         color: Theme.faint; font-size: Theme.f-body; horizontal-alignment: center; vertical-alignment: center;
     }
 
@@ -632,7 +703,9 @@ export component NodesPage inherits Rectangle {
     Rectangle { x: root.card-x + 1px; y: root.card-y + root.card-h - 30px; width: root.card-w - 2px; height: 1px; background: Theme.line; }
     Text {
         x: root.card-x + 14px; y: root.card-y + root.card-h - 30px; width: 360px; height: 30px;
-        text: root.sub-mode ? (root.sub-footer-override != "" ? root.sub-footer-override : root.sub-footer) : Tr.pick(Tr.en, "共 1 个节点 · 可用 1 · 超时 0 · 固定 0", "1 node · 1 available · 0 timeout · 0 pinned");
+        text: root.sub-mode
+            ? (root.sub-footer-override != "" ? root.sub-footer-override : root.sub-footer)
+            : (root.warp-footer != "" ? root.warp-footer : Tr.pick(Tr.en, "共 0 个缓存端点", "0 cached endpoints"));
         color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center;
     }
 
@@ -706,14 +779,14 @@ export component NodesPage inherits Rectangle {
         AddMenuRow { x: 6px; y: 256px; width: 288px; icon: "refresh"; title: Tr.pick(Tr.en, "刷新订阅", "Refresh Subscriptions"); sub: Tr.pick(Tr.en, "重新下载已记住的订阅源", "Re-download remembered subscription sources"); tint: Theme.mag; clicked => { root.add-open = false; root.add-menu-picked("subrefresh"); } }
     }
 
-    // ---- Subscription manager popup (Go paintSubMgrPopup) ----------------
+    // ---- Subscription manager popup ---------------------------------------
     // 360 wide, anchored under the source pill; 全部订阅 + one row per source
-    // (name, group · count, edit/delete icons) + the 导入订阅 footer.
+    // (name, group · count, edit/delete icons). Importing lives solely in the top-right + button.
     if root.submgr-open : Rectangle {
-        x: max(min(root.sub-pill-x, root.width - 8px - 360px), -200px);
+        x: max(min(root.sub-pill-x, root.width - 8px - 360px), 12px);
         y: 76px;
         width: 360px;
-        height: 130px + root.submgr-names.length * 46px;
+        height: root.submgr-names.length == 0 ? 116px : (86px + root.submgr-names.length * 46px);
         border-radius: Theme.radius-panel;
         background: Theme.overlay;
         border-width: 1px;
@@ -735,32 +808,61 @@ export component NodesPage inherits Rectangle {
             Icon { x: 10px; y: 9px; width: 16px; height: 16px; kind: "globe"; tint: Theme.accent2; sw: 1.7px; }
             Text { x: 36px; y: 2px; width: 220px; height: 18px; text: Tr.pick(Tr.en, "全部订阅", "All Subscriptions"); color: Theme.text; font-size: Theme.f-body; font-weight: 700; vertical-alignment: center; }
             Text { x: 36px; y: 19px; width: 260px; height: 14px; text: root.submgr-all-sub; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; overflow: elide; }
-            if root.active-sub == "" : Icon { x: 296px; y: 11px; width: 12px; height: 12px; kind: "check"; tint: Theme.accent2; sw: 2.0px; }
-            all-ta := TouchArea { mouse-cursor: pointer; clicked => { root.submgr-picked(""); } }
+            if root.active-sub == "" : Icon { x: 316px; y: 11px; width: 12px; height: 12px; kind: "check"; tint: Theme.accent2; sw: 2.0px; }
+            all-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.submgr-open = false;
+                    root.submgr-picked("");
+                }
+            }
+        }
+        if root.submgr-names.length == 0 : Text {
+            x: 16px; y: 82px; width: 328px; height: 24px;
+            text: Tr.pick(Tr.en, "暂无已添加的订阅，请点击右上角 + 导入", "No subscriptions yet — click + in the top right to import");
+            color: Theme.faint; font-size: Theme.f-caption; horizontal-alignment: center; vertical-alignment: center;
         }
         // Source rows
         for nm[i] in root.submgr-names : Rectangle {
             x: 8px; y: 78px + i * 46px; width: 344px; height: 46px;
             border-radius: 7px;
             background: root.active-sub == root.submgr-ids[i] ? Theme.accent2.with-alpha(0.12) : (src-ta.has-hover ? Theme.card-hover : transparent);
-            Text { x: 10px; y: 6px; width: 236px; height: 18px; text: nm; color: Theme.text; font-size: Theme.f-body; font-weight: 700; vertical-alignment: center; overflow: elide; }
-            Text { x: 10px; y: 26px; width: 236px; height: 14px; text: root.submgr-subs[i]; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; overflow: elide; }
-            if root.active-sub == root.submgr-ids[i] : Icon { x: 250px; y: 17px; width: 12px; height: 12px; kind: "check"; tint: Theme.accent2; sw: 2.0px; }
-            Icon { x: 280px; y: 14px; width: 16px; height: 16px; kind: "edit"; tint: Theme.dim; sw: 1.7px; }
-            Icon { x: 312px; y: 14px; width: 16px; height: 16px; kind: "trash"; tint: Theme.dim; sw: 1.7px; }
-            del-ta := TouchArea { x: 302px; y: 6px; width: 36px; height: 34px; mouse-cursor: pointer; clicked => { root.submgr-delete(root.submgr-ids[i]); } }
-            src-ta := TouchArea { x: 0; y: 0; width: 264px; height: 46px; mouse-cursor: pointer; clicked => { root.submgr-picked(root.submgr-ids[i]); } }
-        }
-        // 导入订阅 footer
-        Rectangle { x: 12px; y: 80px + root.submgr-names.length * 46px; width: 336px; height: 1px; background: Theme.line2; }
-        Rectangle {
-            x: 8px; y: 84px + root.submgr-names.length * 46px; width: 344px; height: 38px;
-            border-radius: 7px;
-            background: imp-ta.has-hover ? Theme.card-hover : transparent;
-            Icon { x: 10px; y: 11px; width: 16px; height: 16px; kind: "link"; tint: Theme.accent2; sw: 1.7px; }
-            Text { x: 36px; y: 4px; width: 260px; height: 18px; text: Tr.pick(Tr.en, "导入订阅", "Import Subscription"); color: Theme.accent2; font-size: Theme.f-body; font-weight: 700; vertical-alignment: center; }
-            Text { x: 36px; y: 21px; width: 260px; height: 14px; text: Tr.pick(Tr.en, "地址（URL 或文件）| 分组（可选）", "Address (URL or file) | Group (optional)"); color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; }
-            imp-ta := TouchArea { mouse-cursor: pointer; clicked => { root.submgr-import(); } }
+            Text { x: 10px; y: 6px; width: 232px; height: 18px; text: nm; color: Theme.text; font-size: Theme.f-body; font-weight: 700; vertical-alignment: center; overflow: elide; }
+            Text { x: 10px; y: 26px; width: 232px; height: 14px; text: root.submgr-subs[i]; color: Theme.dim; font-size: Theme.f-caption; vertical-alignment: center; overflow: elide; }
+            if root.active-sub == root.submgr-ids[i] : Icon { x: 248px; y: 17px; width: 12px; height: 12px; kind: "check"; tint: Theme.accent2; sw: 2.0px; }
+            src-ta := TouchArea {
+                x: 0; y: 0; width: 266px; height: 46px;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.submgr-open = false;
+                    root.submgr-picked(root.submgr-ids[i]);
+                }
+            }
+            Rectangle {
+                x: 270px; y: 7px; width: 32px; height: 32px;
+                border-radius: 6px;
+                background: edit-ta.has-hover ? Theme.card-hover : transparent;
+                Icon { x: 8px; y: 8px; width: 16px; height: 16px; kind: "edit"; tint: edit-ta.has-hover ? Theme.accent2 : Theme.dim; sw: 1.7px; }
+                edit-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.submgr-open = false;
+                        root.submgr-edit(root.submgr-ids[i]);
+                    }
+                }
+            }
+            Rectangle {
+                x: 306px; y: 7px; width: 32px; height: 32px;
+                border-radius: 6px;
+                background: del-ta.has-hover ? Theme.bad.with-alpha(0.14) : transparent;
+                Icon { x: 8px; y: 8px; width: 16px; height: 16px; kind: "trash"; tint: del-ta.has-hover ? Theme.bad : Theme.dim; sw: 1.7px; }
+                del-ta := TouchArea {
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.submgr-delete(root.submgr-ids[i]);
+                    }
+                }
+            }
         }
     }
 }

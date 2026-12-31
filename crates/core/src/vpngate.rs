@@ -43,8 +43,8 @@ pub struct VpnGateNode {
     #[serde(default)]
     pub ping_ms: i64,
     /// This session's TCP connect latency (0 = not tested, -1 = timeout,
-    /// >0 = milliseconds). Runtime only, never persisted.
-    #[serde(skip)]
+    /// >0 = milliseconds). Persisted so measured results stay visible after reopen.
+    #[serde(default)]
     pub latency_ms: i64,
     #[serde(default)]
     pub speed: i64,
@@ -455,9 +455,11 @@ pub fn fetch_nodes(proxy_port: Option<u16>) -> Result<Vec<VpnGateNode>, String> 
 
 pub const OVPN_PROBE_GROUP: &str = "OPENVPN-PROBE";
 const OVPN_BATCH_MAX: usize = 90;
-const OVPN_BATCH_TIMEOUT_MS: u32 = 10_000;
-const OVPN_BATCH_HANDSHAKE_TO: u32 = 25;
-const OVPN_BATCH_WARMUP_MS: u32 = 5_000;
+const OVPN_BATCH_TIMEOUT_MS: u32 = 15_000;
+const OVPN_BATCH_HANDSHAKE_TO: u32 = 15;
+const OVPN_BATCH_WARMUP_MS: u32 = 10_000;
+/// Must stay on a non-Cloudflare origin: CF Worker subscription nodes
+/// (`sublink.eooce.com`, etc.) time out on `1.1.1.1` / `cp.cloudflare.com`.
 const OVPN_PROBE_URL: &str = "http://www.gstatic.com/generate_204";
 
 #[derive(Default)]
@@ -748,10 +750,15 @@ pub fn render_openvpn_exit_yaml(
 
 pub const MIRROR_CONFIG_CDN: &str = "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/";
 pub const MIRROR_CONFIG_CDN2: &str = "https://fastly.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/";
+pub const MIRROR_CONFIG_CDN3: &str = "https://gcore.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/";
+pub const MIRROR_CONFIG_CDN4: &str = "https://testingcf.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/";
+pub const MIRROR_CONFIG_CDN5: &str = "https://quantil.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/";
 const MIRROR_POOL_URLS: &[&str] = &[
     "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/pool/servers.json",
     "https://fastly.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/pool/servers.json",
     "https://gcore.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/pool/servers.json",
+    "https://testingcf.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/pool/servers.json",
+    "https://quantil.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@main/pool/servers.json",
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool/servers.json",
 ];
 /// No per-country cap: every recently verified TCP relay from the mirror pool
@@ -782,19 +789,71 @@ fn parse_iso_utc(s: &str) -> Option<i64> {
     Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se)
 }
 
+/// Merge `vpn_probe` (scheduled Render check) and `local_vpn_probe` (operator
+/// sweep): pick the newest decisive verdict (`verified` or `failed`; a tie
+/// keeps `failed`), and return it only when it is a recent `verified` entry.
+fn pick_decisive_verified_probe<'a>(
+    entry: &'a serde_json::Value,
+    now: i64,
+) -> Option<(&'a serde_json::Value, i64, &'static str)> {
+    let mut best: Option<(&'a serde_json::Value, i64, &'static str)> = None;
+    for field in ["vpn_probe", "local_vpn_probe"] {
+        let Some(p) = entry.get(field) else {
+            continue;
+        };
+        let status = match p.get("status").and_then(|v| v.as_str()) {
+            Some("verified") => "verified",
+            Some("failed") => "failed",
+            _ => continue,
+        };
+        let Some(checked_at) = p
+            .get("checked_at")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_utc)
+        else {
+            continue;
+        };
+        let replace = match best {
+            None => true,
+            Some((_, prev_at, prev_status)) => {
+                checked_at > prev_at || (checked_at == prev_at && prev_status != "failed" && status == "failed")
+            }
+        };
+        if replace {
+            best = Some((p, checked_at, status));
+        }
+    }
+    let (probe, checked_at, status) = best?;
+    if status != "verified" || now - checked_at > MIRROR_VERIFIED_MAX_AGE_SECS {
+        return None;
+    }
+    Some((probe, checked_at, status))
+}
+
 /// Fetch the mirror rolling pool through the front proxy, filter to relays
-/// with a recent server-side verified TCP probe, cap each country at
-/// `MIRROR_PER_COUNTRY_CAP` (sorted by probe connect/https latency then
-/// score), and run a provisional ip-api classification (the second API runs
-/// when the relay's profile is fetched).
+/// with a recent server-side verified TCP/UDP probe, sort live upstream relays
+/// and newest checks first, and run a provisional ip-api classification (the
+/// second API runs when the relay's profile is fetched).
 pub fn fetch_mirror_pool(
     proxy_port: u16,
     log: &mut dyn FnMut(&str),
 ) -> Result<Vec<VpnGateNode>, String> {
+    fetch_mirror_pool_for_country(proxy_port, "", log)
+}
+
+/// Same as [`fetch_mirror_pool`], optionally scoped to one ISO country code
+/// (e.g. `"JP"`). Filtering happens before downloading UDP `.ovpn` profiles and
+/// calling `ip-api`, so single-country refreshes finish much faster.
+pub fn fetch_mirror_pool_for_country(
+    proxy_port: u16,
+    country: &str,
+    log: &mut dyn FnMut(&str),
+) -> Result<Vec<VpnGateNode>, String> {
+    let want_cc = country.trim().to_ascii_uppercase();
     let mut body: Option<String> = None;
     let mut last_err = String::new();
     for url in MIRROR_POOL_URLS {
-        match curl_text(proxy_port, &[url], 90) {
+        match curl_text(proxy_port, &[url], 25) {
             Some(t) if t.len() > 100_000 => {
                 log(&format!(
                     "镜像池元数据下载成功（{:.1} MB，{}）",
@@ -817,34 +876,30 @@ pub fn fetch_mirror_pool(
         .ok_or_else(|| "镜像池缺少 servers 数组".to_string())?;
     let raw_count = servers.len();
     let now = now_secs() as i64;
-    let mut by_country: std::collections::BTreeMap<String, Vec<(i64, i64, i64, VpnGateNode)>> =
-        std::collections::BTreeMap::new();
+    let mut by_country: std::collections::BTreeMap<
+        String,
+        Vec<(bool, i64, i64, i64, i64, VpnGateNode)>,
+    > = std::collections::BTreeMap::new();
     let mut verified_tcp = 0usize;
     let mut verified_udp = 0usize;
+    let mut present_latest_count = 0usize;
     // Verified UDP entries publish no probe_targets: their remote port only
     // exists inside the OpenVPN profile, so their configs are fetched now and
     // parsed for the port (50ish entries, ~13 KB each).
     let mut udp_pending: Vec<UdpPending> = Vec::new();
     for entry in servers {
-        let probe = entry.get("vpn_probe").cloned().unwrap_or_default();
-        if probe.get("status").and_then(|v| v.as_str()) != Some("verified") {
+        let Some((probe, checked_at, _)) = pick_decisive_verified_probe(entry, now) else {
             continue;
-        }
+        };
         let protocol = match probe.get("protocol").and_then(|v| v.as_str()) {
             Some("tcp") => "tcp",
             Some("udp") => "udp",
             _ => continue,
         };
-        let Some(checked_at) = probe
-            .get("checked_at")
-            .and_then(|v| v.as_str())
-            .and_then(parse_iso_utc)
-        else {
-            continue;
-        };
-        if now - checked_at > MIRROR_VERIFIED_MAX_AGE_SECS {
-            continue;
-        }
+        let present_latest = entry
+            .get("present_in_latest_source")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let sha = entry
             .get("openvpn_config_sha256")
             .and_then(|v| v.as_str())
@@ -868,11 +923,17 @@ pub fn fetch_mirror_pool(
         if cc.is_empty() {
             continue;
         }
+        if !want_cc.is_empty() && cc != want_cc {
+            continue;
+        }
         let connect_ms = probe.get("connect_ms").and_then(|v| v.as_i64()).unwrap_or(99_999);
         let https_ms = probe.get("https_ms").and_then(|v| v.as_i64()).unwrap_or(99_999);
         let score = entry.get("score").and_then(|v| v.as_i64()).unwrap_or(0);
         if protocol == "udp" {
             verified_udp += 1;
+            if present_latest {
+                present_latest_count += 1;
+            }
             udp_pending.push(UdpPending {
                 host_name: entry
                     .get("hostname")
@@ -895,6 +956,8 @@ pub fn fetch_mirror_pool(
                     .unwrap_or("")
                     .to_string(),
                 sha: sha.to_string(),
+                present_latest,
+                checked_at,
                 connect_ms,
                 https_ms,
             });
@@ -911,6 +974,9 @@ pub fn fetch_mirror_pool(
             continue;
         }
         verified_tcp += 1;
+        if present_latest {
+            present_latest_count += 1;
+        }
         let node = VpnGateNode {
             host_name: entry
                 .get("hostname")
@@ -941,14 +1007,14 @@ pub fn fetch_mirror_pool(
         by_country
             .entry(cc)
             .or_default()
-            .push((connect_ms, https_ms, -score, node));
+            .push((!present_latest, -checked_at, connect_ms, https_ms, -score, node));
     }
     // Fetch the UDP profiles now so their real remote port is known (the
     // mirror's UDP entries carry no probe_targets).
     if !udp_pending.is_empty() {
         let results: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let workers = 16.min(udp_pending.len());
+        let workers = 8.min(udp_pending.len());
         let pend = &udp_pending;
         std::thread::scope(|scope| {
             for _ in 0..workers {
@@ -996,18 +1062,24 @@ pub fn fetch_mirror_pool(
                 class: classify_node(&u.host_name, &u.operator),
             };
             let key = node.country_short.clone();
-            by_country
-                .entry(key)
-                .or_default()
-                .push((u.connect_ms, u.https_ms, -u.score, node));
+            by_country.entry(key).or_default().push((
+                !u.present_latest,
+                -u.checked_at,
+                u.connect_ms,
+                u.https_ms,
+                -u.score,
+                node,
+            ));
         }
     }
     let mut out: Vec<VpnGateNode> = Vec::new();
     let countries = by_country.len();
     for (_, mut list) in by_country {
-        list.sort_by_key(|(c, h, neg_s, _)| (*c, *h, *neg_s));
+        list.sort_by_key(|(not_latest, neg_at, c, h, neg_s, _)| {
+            (*not_latest, *neg_at, *c, *h, *neg_s)
+        });
         let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (_, _, _, n) in list {
+        for (_, _, _, _, _, n) in list {
             if seen_ids.insert(n.id()) {
                 out.push(n);
             }
@@ -1015,10 +1087,11 @@ pub fn fetch_mirror_pool(
     }
     let provisional = classify_api1_provisional(&mut out, proxy_port);
     log(&format!(
-        "镜像池过滤: {} 条原始 → {} 条已验证 TCP + {} 条已验证 UDP（不设每国上限）→ {} 节点 / {} 国（ip-api 初分类更新 {}）",
+        "镜像池过滤: {} 条原始 → {} 条已验证 TCP + {} 条已验证 UDP（其中 {} 条在最新上游源内，合并 local_vpn_probe）→ {} 节点 / {} 国（ip-api 初分类更新 {}）",
         raw_count,
         verified_tcp,
         verified_udp,
+        present_latest_count,
         out.len(),
         countries,
         provisional
@@ -1119,6 +1192,8 @@ struct UdpPending {
     score: i64,
     operator: String,
     sha: String,
+    present_latest: bool,
+    checked_at: i64,
     connect_ms: i64,
     https_ms: i64,
 }
@@ -1130,9 +1205,15 @@ fn fetch_mirror_config_b64(proxy_port: u16, sha: &str) -> Option<String> {
     if sha.is_empty() {
         return None;
     }
-    for base in [MIRROR_CONFIG_CDN, MIRROR_CONFIG_CDN2] {
+    for base in [
+        MIRROR_CONFIG_CDN,
+        MIRROR_CONFIG_CDN2,
+        MIRROR_CONFIG_CDN3,
+        MIRROR_CONFIG_CDN4,
+        MIRROR_CONFIG_CDN5,
+    ] {
         let url = format!("{base}pool/configs/{sha}.json");
-        let Some(text) = curl_text(proxy_port, &[&url], 10) else {
+        let Some(text) = curl_text(proxy_port, &[&url], 8) else {
             continue;
         };
         if let Some(b64) = serde_json::from_str::<serde_json::Value>(&text)
@@ -1156,6 +1237,16 @@ pub fn ensure_mirror_profiles(
     max: usize,
     log: &mut dyn FnMut(&str),
 ) -> usize {
+    ensure_mirror_profiles_with_progress(nodes, proxy_port, max, log, &mut |_, _| {})
+}
+
+pub fn ensure_mirror_profiles_with_progress(
+    nodes: &mut [VpnGateNode],
+    proxy_port: u16,
+    max: usize,
+    log: &mut dyn FnMut(&str),
+    on_progress: &mut dyn FnMut(usize, usize),
+) -> usize {
     let need: Vec<usize> = nodes
         .iter()
         .enumerate()
@@ -1166,19 +1257,22 @@ pub fn ensure_mirror_profiles(
     if need.is_empty() {
         return 0;
     }
-    let results: std::sync::Mutex<Vec<(usize, String)>> = std::sync::Mutex::new(Vec::new());
+    let total = need.len();
+    on_progress(0, total);
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = 6.min(need.len().max(1));
+    let workers = 6.min(total.max(1));
     let need_shas: Vec<String> = need
         .iter()
         .map(|&i| nodes[i].profile_sha.trim().to_string())
         .collect();
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<(usize, String)>();
+    let mut got: Vec<(usize, String)> = Vec::with_capacity(total);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            let results = &results;
             let next = &next;
             let need = &need;
             let need_shas = &need_shas;
+            let tx = res_tx.clone();
             scope.spawn(move || loop {
                 let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if k >= need.len() {
@@ -1187,22 +1281,26 @@ pub fn ensure_mirror_profiles(
                 let idx = need[k];
                 let sha = need_shas[k].clone();
                 let b64 = fetch_mirror_config_b64(proxy_port, &sha).unwrap_or_default();
-                if !b64.is_empty()
-                    && let Ok(mut g) = results.lock()
-                {
-                    g.push((idx, b64));
-                }
+                let _ = tx.send((idx, b64));
             });
         }
+        drop(res_tx);
+        let mut done = 0usize;
+        while let Ok((idx, b64)) = res_rx.recv() {
+            done += 1;
+            if !b64.is_empty() {
+                got.push((idx, b64));
+            }
+            on_progress(done, total);
+        }
     });
-    let got = results.into_inner().unwrap_or_default();
     for (idx, b64) in got.iter() {
         nodes[*idx].profile = b64.clone();
     }
     log(&format!(
         "已获取 {}/{} 个节点配置（镜像池懒加载）",
         got.len(),
-        need.len()
+        total
     ));
     if !got.is_empty() {
         let changed = enrich_classes_with_proxy(nodes, proxy_port, log);
@@ -1241,9 +1339,57 @@ pub fn merge_cache_nodes(updated: &[VpnGateNode]) {
             if !u.profile_sha.trim().is_empty() {
                 n.profile_sha = u.profile_sha.clone();
             }
+            if u.latency_ms != 0 {
+                n.latency_ms = u.latency_ms;
+            }
         }
     }
     let _ = save_cache(&nodes);
+}
+
+/// Replace only one country's nodes in the full cache, preserving all other
+/// countries and carrying over any previously fetched profile/class/latency for
+/// matching relay IDs that the fresh metadata did not re-download.
+pub fn replace_country_cache(
+    country: &str,
+    updated: &[VpnGateNode],
+) -> Result<Vec<VpnGateNode>, String> {
+    let cc = country.trim().to_ascii_uppercase();
+    if cc.is_empty() {
+        save_cache(updated)?;
+        return Ok(updated.to_vec());
+    }
+    let existing = load_cached();
+    let mut old_by_id: std::collections::HashMap<String, VpnGateNode> =
+        std::collections::HashMap::new();
+    let mut merged: Vec<VpnGateNode> = Vec::with_capacity(existing.len() + updated.len());
+    for n in existing {
+        if n.country_short.eq_ignore_ascii_case(&cc) {
+            old_by_id.insert(n.id(), n);
+        } else {
+            merged.push(n);
+        }
+    }
+    for u in updated {
+        if !u.country_short.eq_ignore_ascii_case(&cc) {
+            continue;
+        }
+        let mut item = u.clone();
+        if let Some(prev) = old_by_id.get(&item.id()) {
+            if item.profile.trim().is_empty() && !prev.profile.trim().is_empty() {
+                item.profile = prev.profile.clone();
+            }
+            if item.class.trim().is_empty() && !prev.class.trim().is_empty() {
+                item.class = prev.class.clone();
+            }
+            if item.latency_ms == 0 && prev.latency_ms != 0 {
+                item.latency_ms = prev.latency_ms;
+            }
+        }
+        merged.push(item);
+    }
+    save_cache(&merged)?;
+    Ok(merged)
 }
 
 // ---------------------------------------------------------------------------
@@ -1589,6 +1735,7 @@ fn curl_text(proxy_port: u16, args: &[&str], timeout_secs: u32) -> Option<String
     cmd.args([
         "-sS",
         "-L",
+        "--compressed",
         "--http1.1",
         "-m",
         &timeout_secs.to_string(),
@@ -1622,7 +1769,7 @@ fn fetch_ipwho(ips: &[String], proxy_port: u16) -> std::collections::HashMap<Str
     let results: std::sync::Mutex<std::collections::HashMap<String, Api2Info>> =
         std::sync::Mutex::new(std::collections::HashMap::new());
     let next = AtomicUsize::new(0);
-    let workers = 10.min(ips.len().max(1));
+    let workers = 5.min(ips.len().max(1));
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let results = &results;
@@ -1634,7 +1781,11 @@ fn fetch_ipwho(ips: &[String], proxy_port: u16) -> std::collections::HashMap<Str
                 }
                 let ip = &ips[i];
                 let url = format!("https://ipwho.is/{ip}");
-                let Some(text) = curl_text(proxy_port, &[&url], 8) else {
+                let mut text_opt = curl_text(proxy_port, &[&url], 8);
+                if text_opt.is_none() {
+                    text_opt = curl_text(proxy_port, &[&url], 8);
+                }
+                let Some(text) = text_opt else {
                     continue;
                 };
                 let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -1817,7 +1968,13 @@ fn build_batch_probe_yaml(
     let mut cfg = String::with_capacity(front_yaml.len() + 32 * 1024);
     let head = front_yaml[..idx]
         .replace("#WARP", "#FRONT")
-        .replace("#SUB-EXIT", "#FRONT");
+        .replace("#SUB-EXIT", "#FRONT")
+        .replacen("mixed-port: 7890\n", "mixed-port: 0\n", 1)
+        .replacen(
+            "external-controller: 127.0.0.1:9090\n",
+            "external-controller: 127.0.0.1:0\n",
+            1,
+        );
     cfg.push_str(&head);
     for (pname, _, p) in wave {
         cfg.push_str(&ovpn_proxy_yaml(pname, p, front_name));
@@ -1858,12 +2015,68 @@ fn parse_batch_candidates(nodes: &[VpnGateNode]) -> Vec<(String, usize, OvpnProf
     parsed
 }
 
+pub struct ProbeWaveReport {
+    pub wave_idx: usize,
+    pub wave_total: usize,
+    pub done: usize,
+    pub total: usize,
+    pub ok_total: usize,
+    pub fail_total: usize,
+    pub best_ms: i64,
+    pub updates: Vec<(String, i64)>,
+}
+
+fn warmup_front_with_retry(api: u16, front: &str) -> Result<u64, String> {
+    match crate::delay::measure_delay(api, front, OVPN_PROBE_URL, OVPN_BATCH_WARMUP_MS) {
+        Ok(ms) => Ok(ms),
+        Err(first_err) => {
+            std::thread::sleep(Duration::from_millis(1500));
+            crate::delay::measure_delay(api, front, OVPN_PROBE_URL, OVPN_BATCH_WARMUP_MS)
+                .map_err(|e| format!("{first_err}; retry: {e}"))
+        }
+    }
+}
+
+fn mark_remaining_waves_failed(
+    nodes: &mut [VpnGateNode],
+    chunks: &[&[(String, usize, OvpnProfile)]],
+    start_wave_idx: usize,
+    wave_total: usize,
+    total: usize,
+    done: &mut usize,
+    ok_total: usize,
+    fail_total: &mut usize,
+    best_ms: i64,
+    on_wave: &mut dyn FnMut(&ProbeWaveReport),
+) {
+    for (offset, rem_wave) in chunks[start_wave_idx..].iter().enumerate() {
+        let mut updates = Vec::with_capacity(rem_wave.len());
+        for (_, node_idx, _) in *rem_wave {
+            nodes[*node_idx].latency_ms = -1;
+            *fail_total += 1;
+            updates.push((nodes[*node_idx].id(), -1));
+        }
+        *done += rem_wave.len();
+        on_wave(&ProbeWaveReport {
+            wave_idx: start_wave_idx + offset,
+            wave_total,
+            done: *done,
+            total,
+            ok_total,
+            fail_total: *fail_total,
+            best_ms,
+            updates,
+        });
+    }
+}
+
 fn run_batch_probe_waves(
     nodes: &mut [VpnGateNode],
     parsed: &[(String, usize, OvpnProfile)],
     mihomo_bin: &std::path::Path,
     work_dir: &std::path::Path,
     log: &mut dyn FnMut(&str),
+    on_wave: &mut dyn FnMut(&ProbeWaveReport),
     mut render_front: impl FnMut(u16, u16) -> Result<(String, String), String>,
 ) -> Result<(usize, usize), String> {
     use crate::sidecar::{ReadyProbe, Sidecar, SidecarSpec};
@@ -1871,7 +2084,12 @@ fn run_batch_probe_waves(
         .is_ok_and(|v| v.eq_ignore_ascii_case("mihomo"));
     let mut ok_total = 0usize;
     let mut fail_total = 0usize;
-    for wave in parsed.chunks(OVPN_BATCH_MAX) {
+    let mut best_ms = 0i64;
+    let total = parsed.len();
+    let chunks: Vec<&[(String, usize, OvpnProfile)]> = parsed.chunks(OVPN_BATCH_MAX).collect();
+    let wave_total = chunks.len();
+    let mut done = 0usize;
+    for (wave_idx, &wave) in chunks.iter().enumerate() {
         let wave_has_crypt_v2 = wave.iter().any(|(_, _, p)| !p.tls_crypt_v2.trim().is_empty());
         let use_xcore = !force_mihomo && !wave_has_crypt_v2;
         let res = if use_xcore {
@@ -1884,16 +2102,37 @@ fn run_batch_probe_waves(
                 svc.stop();
                 return Err("xcore probe api not bound".into());
             }
-            let warm =
-                crate::delay::measure_delay(api, &front, OVPN_PROBE_URL, OVPN_BATCH_WARMUP_MS);
-            match &warm {
+            match warmup_front_with_retry(api, &front) {
                 Ok(ms) => log(&format!(
-                    "前置节点 {front} 已就绪（X-Core，{ms} ms），并发测试 {} 个 OpenVPN 节点…",
+                    "前置节点 {front} 已就绪（X-Core，{ms} ms），第 {}/{} 批并发测试 {} 个 OpenVPN 节点…",
+                    wave_idx + 1,
+                    wave_total,
                     wave.len()
                 )),
                 Err(e) => {
                     svc.stop();
-                    return Err(format!("front warmup failed: {e}"));
+                    if wave_idx == 0 {
+                        return Err(format!("front warmup failed: {e}"));
+                    }
+                    log(&format!(
+                        "第 {}/{} 批前置预热失败（{e}），保留前 {} 批已测结果（{ok_total} 可用）",
+                        wave_idx + 1,
+                        wave_total,
+                        wave_idx
+                    ));
+                    mark_remaining_waves_failed(
+                        nodes,
+                        &chunks,
+                        wave_idx,
+                        wave_total,
+                        total,
+                        &mut done,
+                        ok_total,
+                        &mut fail_total,
+                        best_ms,
+                        on_wave,
+                    );
+                    return Ok((ok_total, fail_total));
                 }
             }
             let out = crate::delay::group_delay(
@@ -1931,16 +2170,37 @@ fn run_batch_probe_waves(
             sidecar
                 .start(&mut |_| {})
                 .map_err(|e| format!("probe core start failed: {e}"))?;
-            let warm =
-                crate::delay::measure_delay(api, &front, OVPN_PROBE_URL, OVPN_BATCH_WARMUP_MS);
-            match &warm {
+            match warmup_front_with_retry(api, &front) {
                 Ok(ms) => log(&format!(
-                    "前置节点 {front} 已就绪（{ms} ms），并发测试 {} 个 OpenVPN 节点…",
+                    "前置节点 {front} 已就绪（{ms} ms），第 {}/{} 批并发测试 {} 个 OpenVPN 节点…",
+                    wave_idx + 1,
+                    wave_total,
                     wave.len()
                 )),
                 Err(e) => {
                     sidecar.stop(&mut |_| {});
-                    return Err(format!("front warmup failed: {e}"));
+                    if wave_idx == 0 {
+                        return Err(format!("front warmup failed: {e}"));
+                    }
+                    log(&format!(
+                        "第 {}/{} 批前置预热失败（{e}），保留前 {} 批已测结果（{ok_total} 可用）",
+                        wave_idx + 1,
+                        wave_total,
+                        wave_idx
+                    ));
+                    mark_remaining_waves_failed(
+                        nodes,
+                        &chunks,
+                        wave_idx,
+                        wave_total,
+                        total,
+                        &mut done,
+                        ok_total,
+                        &mut fail_total,
+                        best_ms,
+                        on_wave,
+                    );
+                    return Ok((ok_total, fail_total));
                 }
             }
             let out = crate::delay::group_delay(
@@ -1952,6 +2212,7 @@ fn run_batch_probe_waves(
             sidecar.stop(&mut |_| {});
             out
         };
+        let mut updates = Vec::with_capacity(wave.len());
         match res {
             Ok(map) => {
                 for (pname, node_idx, _) in wave {
@@ -1959,10 +2220,15 @@ fn run_batch_probe_waves(
                         Some(ms) if *ms > 0 => {
                             nodes[*node_idx].latency_ms = *ms;
                             ok_total += 1;
+                            if best_ms == 0 || *ms < best_ms {
+                                best_ms = *ms;
+                            }
+                            updates.push((nodes[*node_idx].id(), *ms));
                         }
                         _ => {
                             nodes[*node_idx].latency_ms = -1;
                             fail_total += 1;
+                            updates.push((nodes[*node_idx].id(), -1));
                         }
                     }
                 }
@@ -1972,9 +2238,21 @@ fn run_batch_probe_waves(
                 for (_, node_idx, _) in wave {
                     nodes[*node_idx].latency_ms = -1;
                     fail_total += 1;
+                    updates.push((nodes[*node_idx].id(), -1));
                 }
             }
         }
+        done += wave.len();
+        on_wave(&ProbeWaveReport {
+            wave_idx,
+            wave_total,
+            done,
+            total,
+            ok_total,
+            fail_total,
+            best_ms,
+            updates,
+        });
     }
     Ok((ok_total, fail_total))
 }
@@ -1992,6 +2270,33 @@ pub fn probe_openvpn_batch(
     work_dir: &std::path::Path,
     log: &mut dyn FnMut(&str),
 ) -> Result<(usize, usize), String> {
+    probe_openvpn_batch_with_progress(
+        nodes,
+        acct,
+        proto,
+        endpoint,
+        family,
+        mtu,
+        mihomo_bin,
+        work_dir,
+        log,
+        &mut |_| {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn probe_openvpn_batch_with_progress(
+    nodes: &mut [VpnGateNode],
+    acct: &crate::warpconf::WarpAccount,
+    proto: crate::warpconf::WarpProto,
+    endpoint: &str,
+    family: &str,
+    mtu: i32,
+    mihomo_bin: &std::path::Path,
+    work_dir: &std::path::Path,
+    log: &mut dyn FnMut(&str),
+    on_wave: &mut dyn FnMut(&ProbeWaveReport),
+) -> Result<(usize, usize), String> {
     for n in nodes.iter_mut() {
         n.latency_ms = 0;
     }
@@ -2000,12 +2305,20 @@ pub fn probe_openvpn_batch(
         return Err("所选节点无可用 OpenVPN 配置（禁止直连测速）".into());
     }
     let front_name = proto.name().to_string();
-    run_batch_probe_waves(nodes, &parsed, mihomo_bin, work_dir, log, |mixed, api| {
-        let yaml = crate::warpconf::render_warp_config(
-            acct, proto, endpoint, family, mtu, mixed, api,
-        )?;
-        Ok((yaml, front_name.clone()))
-    })
+    run_batch_probe_waves(
+        nodes,
+        &parsed,
+        mihomo_bin,
+        work_dir,
+        log,
+        on_wave,
+        |mixed, api| {
+            let yaml = crate::warpconf::render_warp_config(
+                acct, proto, endpoint, family, mtu, mixed, api,
+            )?;
+            Ok((yaml, front_name.clone()))
+        },
+    )
 }
 
 /// Real OpenVPN handshake latency through the active subscription front proxy
@@ -2017,6 +2330,24 @@ pub fn probe_openvpn_batch_with_subscription(
     work_dir: &std::path::Path,
     log: &mut dyn FnMut(&str),
 ) -> Result<(usize, usize), String> {
+    probe_openvpn_batch_with_subscription_progress(
+        nodes,
+        settings,
+        mihomo_bin,
+        work_dir,
+        log,
+        &mut |_| {},
+    )
+}
+
+pub fn probe_openvpn_batch_with_subscription_progress(
+    nodes: &mut [VpnGateNode],
+    settings: &crate::settings::Settings,
+    mihomo_bin: &std::path::Path,
+    work_dir: &std::path::Path,
+    log: &mut dyn FnMut(&str),
+    on_wave: &mut dyn FnMut(&ProbeWaveReport),
+) -> Result<(usize, usize), String> {
     for n in nodes.iter_mut() {
         n.latency_ms = 0;
     }
@@ -2024,16 +2355,31 @@ pub fn probe_openvpn_batch_with_subscription(
     if parsed.is_empty() {
         return Err("所选节点无可用 OpenVPN 配置（禁止直连测速）".into());
     }
-    run_batch_probe_waves(nodes, &parsed, mihomo_bin, work_dir, log, |mixed, api| {
-        let (yaml, active, _source) =
-            crate::engine::render_subscription_underlay_yaml(settings, mixed, api)?;
-        Ok((yaml, active))
-    })
+    run_batch_probe_waves(
+        nodes,
+        &parsed,
+        mihomo_bin,
+        work_dir,
+        log,
+        on_wave,
+        |mixed, api| {
+            let (yaml, active, _source) =
+                crate::engine::render_subscription_underlay_yaml(settings, mixed, api)?;
+            Ok((yaml, active))
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_url_avoids_cloudflare_worker_blocked_hosts() {
+        assert_eq!(OVPN_PROBE_URL, "http://www.gstatic.com/generate_204");
+        assert!(!OVPN_PROBE_URL.contains("1.1.1.1"));
+        assert!(!OVPN_PROBE_URL.contains("cloudflare.com"));
+    }
 
     #[test]
     fn batch_probe_yaml_chains_relays_behind_subscription_front() {
@@ -2053,6 +2399,67 @@ mod tests {
         assert!(rendered.contains("- \"OVPN-P-000-JP\""), "{rendered}");
         assert!(rendered.contains("MATCH,OPENVPN-PROBE"), "{rendered}");
         assert!(!rendered.contains("MATCH,DIRECT"), "{rendered}");
+    }
+
+    #[test]
+    fn build_batch_probe_rewrites_default_ports_to_ephemeral() {
+        let front_yaml = "mixed-port: 7890\nexternal-controller: 127.0.0.1:9090\nproxies:\n  - name: \"Sub-HK\"\n    type: vless\nproxy-groups:\n  - name: PROXY\n    type: select\n    proxies: [Sub-HK]\nrules:\n  - MATCH,PROXY\n";
+        let prof = OvpnProfile {
+            remote: "9.9.9.9".into(),
+            port: 443,
+            proto: "tcp".into(),
+            dev: "tun".into(),
+            ca: "CA-PEM".into(),
+            ..Default::default()
+        };
+        let wave = vec![("OVPN-P-000-HK".to_string(), 0usize, prof)];
+        let rendered = build_batch_probe_yaml(front_yaml, "Sub-HK", &wave).unwrap();
+        assert!(rendered.contains("mixed-port: 0\n"), "{rendered}");
+        assert!(
+            rendered.contains("external-controller: 127.0.0.1:0\n"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains(":9090"), "{rendered}");
+    }
+
+    #[test]
+    fn decisive_probe_prefers_newer_local_result() {
+        let now = parse_iso_utc("2026-12-30T18:00:00Z").unwrap();
+        // Newer local_vpn_probe verified overrides older vpn_probe failed.
+        let entry_local_win = serde_json::json!({
+            "vpn_probe": { "status": "failed", "protocol": "tcp", "checked_at": "2026-12-28T00:00:00Z" },
+            "local_vpn_probe": { "status": "verified", "protocol": "tcp", "checked_at": "2026-12-29T12:00:00Z" }
+        });
+        let got = pick_decisive_verified_probe(&entry_local_win, now);
+        assert!(got.is_some());
+        assert_eq!(got.unwrap().1, parse_iso_utc("2026-12-29T12:00:00Z").unwrap());
+
+        // Newer vpn_probe failed overrides older local_vpn_probe verified.
+        let entry_fail_win = serde_json::json!({
+            "vpn_probe": { "status": "failed", "protocol": "tcp", "checked_at": "2026-12-30T01:00:00Z" },
+            "local_vpn_probe": { "status": "verified", "protocol": "tcp", "checked_at": "2026-12-29T12:00:00Z" }
+        });
+        assert!(pick_decisive_verified_probe(&entry_fail_win, now).is_none());
+
+        // Exact timestamp tie keeps failed.
+        let entry_tie = serde_json::json!({
+            "vpn_probe": { "status": "verified", "protocol": "tcp", "checked_at": "2026-12-29T12:00:00Z" },
+            "local_vpn_probe": { "status": "failed", "protocol": "tcp", "checked_at": "2026-12-29T12:00:00Z" }
+        });
+        assert!(pick_decisive_verified_probe(&entry_tie, now).is_none());
+
+        // Stale verified (>7 days) is rejected.
+        let entry_stale = serde_json::json!({
+            "local_vpn_probe": { "status": "verified", "protocol": "tcp", "checked_at": "2026-12-07T15:38:30Z" }
+        });
+        assert!(pick_decisive_verified_probe(&entry_stale, now).is_none());
+
+        // Unknown does not override an older verified.
+        let entry_unknown = serde_json::json!({
+            "vpn_probe": { "status": "unknown", "protocol": "tcp", "checked_at": "2026-12-30T01:00:00Z" },
+            "local_vpn_probe": { "status": "verified", "protocol": "tcp", "checked_at": "2026-12-29T12:00:00Z" }
+        });
+        assert!(pick_decisive_verified_probe(&entry_unknown, now).is_some());
     }
 
     #[test]

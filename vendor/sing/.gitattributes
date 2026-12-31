@@ -1,0 +1,42 @@
+# Standard line endings and binary attributes
+* text=auto eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+*.sln text eol=crlf
+*.vcxproj text eol=crlf
+*.inf -text
+
+# Binary assets and artifacts
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.ttf binary
+*.otf binary
+*.woff binary
+*.woff2 binary
+*.bin binary
+*.dat binary
+*.mmdb binary
+*.srs binary
+*.db binary
+*.a binary
+*.lib binary
+*.so binary
+*.dylib binary
+*.dll binary
+*.exe binary
+*.syso binary
+*.jar binary
+*.aar binary
+*.gz binary
+*.zip binary
+*.tar binary
+*.xz binary
+*.zst binary
+*.p12 binary
+*.pfx binary

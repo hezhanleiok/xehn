@@ -32,6 +32,7 @@ const MASQUE_USER_AGENT: &str = "WARP for Android";
 const REG_TIMEOUT: Duration = Duration::from_secs(15);
 
 static ACCOUNT_LOCK: Mutex<()> = Mutex::new(());
+static CACHE_LOCK: Mutex<()> = Mutex::new(());
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -104,11 +105,116 @@ fn spki_public_der(pub_uncompressed: &[u8]) -> Vec<u8> {
     out
 }
 
-fn agent(user_agent: &str) -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn detect_system_proxy() -> Option<String> {
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(v) = std::env::var(key) {
+            let s = v.trim();
+            if !s.is_empty() {
+                return Some(if s.contains("://") { s.to_string() } else { format!("http://{s}") });
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("reg")
+            .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings"])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut enabled = false;
+        let mut server = String::new();
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("ProxyEnable") && (t.ends_with("0x1") || t.ends_with(" 1")) {
+                enabled = true;
+            } else if t.starts_with("ProxyServer") {
+                if let Some(val) = t.split_whitespace().last() {
+                    server = val.to_string();
+                }
+            }
+        }
+        if enabled && !server.is_empty() {
+            let picked = if server.contains('=') {
+                server
+                    .split(';')
+                    .find_map(|kv| kv.strip_prefix("https=").or_else(|| kv.strip_prefix("http=")))
+                    .unwrap_or("")
+                    .to_string()
+            } else {
+                server
+            };
+            let picked = picked.trim();
+            if !picked.is_empty() {
+                return Some(if picked.contains("://") {
+                    picked.to_string()
+                } else {
+                    format!("http://{picked}")
+                });
+            }
+        }
+    }
+    None
+}
+
+fn agent(user_agent: &str, proxy_url: Option<&str>) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
         .timeout(REG_TIMEOUT)
-        .user_agent(user_agent)
-        .build()
+        .user_agent(user_agent);
+    if let Some(p) = proxy_url
+        && let Ok(proxy) = ureq::Proxy::new(p)
+    {
+        builder = builder.proxy(proxy);
+    }
+    builder.build()
+}
+
+fn send_json_once(
+    method: &str,
+    url: &str,
+    token: &str,
+    user_agent: &str,
+    client_version: &str,
+    body: &str,
+    proxy_url: Option<&str>,
+) -> Result<serde_json::Value, (bool, String)> {
+    let ag = agent(user_agent, proxy_url);
+    let mut req = match method {
+        "POST" => ag.post(url),
+        "PATCH" => ag.request("PATCH", url),
+        _ => return Err((false, format!("unsupported method {method}"))),
+    };
+    req = req
+        .set("Content-Type", "application/json")
+        .set("CF-Client-Version", client_version)
+        .set("Accept", "application/json");
+    if !token.is_empty() {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    let resp = req.send_string(body).map_err(|e| match e {
+        ureq::Error::Status(code, r) => {
+            let mut text = String::new();
+            let _ = r.into_reader().take(512).read_to_string(&mut text);
+            let retryable = code == 429 || code >= 500;
+            (retryable, format!("HTTP {code}: {}", text.trim()))
+        }
+        other => (true, other.to_string()),
+    })?;
+    let mut text = String::new();
+    resp.into_reader()
+        .take(1 << 16)
+        .read_to_string(&mut text)
+        .map_err(|e| (true, format!("read response: {e}")))?;
+    serde_json::from_str(&text).map_err(|e| {
+        (
+            false,
+            format!("parse response: {e} (body: {})", text.chars().take(160).collect::<String>()),
+        )
+    })
 }
 
 fn send_json(
@@ -120,33 +226,32 @@ fn send_json(
     payload: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
     let body = serde_json::to_string(payload).map_err(|e| format!("encode json: {e}"))?;
-    let ag = agent(user_agent);
-    let mut req = match method {
-        "POST" => ag.post(url),
-        "PATCH" => ag.request("PATCH", url),
-        _ => return Err(format!("unsupported method {method}")),
-    };
-    req = req
-        .set("Content-Type", "application/json")
-        .set("CF-Client-Version", client_version)
-        .set("Accept", "application/json");
-    if !token.is_empty() {
-        req = req.set("Authorization", &format!("Bearer {token}"));
+    let sys_proxy = detect_system_proxy();
+    // Try direct first, then system/env proxy (if configured), with backoff.
+    let mut attempts: Vec<Option<&str>> = vec![None];
+    if let Some(p) = sys_proxy.as_deref() {
+        attempts.push(Some(p));
     }
-    let resp = req.send_string(&body).map_err(|e| match e {
-        ureq::Error::Status(code, r) => {
-            let mut text = String::new();
-            let _ = r.into_reader().take(512).read_to_string(&mut text);
-            format!("HTTP {code}: {}", text.trim())
+    attempts.push(None);
+    if let Some(p) = sys_proxy.as_deref() {
+        attempts.push(Some(p));
+    }
+    let mut last_err = String::new();
+    for (idx, proxy_url) in attempts.into_iter().enumerate() {
+        match send_json_once(method, url, token, user_agent, client_version, &body, proxy_url) {
+            Ok(v) => return Ok(v),
+            Err((retryable, e)) => {
+                last_err = e;
+                if !retryable {
+                    break;
+                }
+                if idx < 3 {
+                    std::thread::sleep(Duration::from_millis(400 * (idx as u64 + 1)));
+                }
+            }
         }
-        other => other.to_string(),
-    })?;
-    let mut text = String::new();
-    resp.into_reader()
-        .take(1 << 16)
-        .read_to_string(&mut text)
-        .map_err(|e| format!("read response: {e}"))?;
-    serde_json::from_str(&text).map_err(|e| format!("parse response: {e} (body: {})", text.chars().take(160).collect::<String>()))
+    }
+    Err(last_err)
 }
 
 fn peer_and_addresses(v: &serde_json::Value) -> Result<(String, String, String), String> {
@@ -192,7 +297,14 @@ fn register_wg() -> Result<WarpAccount, String> {
         "",
         CF_USER_AGENT,
         CF_CLIENT_VERSION,
-        &serde_json::json!({ "key": pub_b64 }),
+        &serde_json::json!({
+            "key": pub_b64,
+            "install_id": "",
+            "fcm_token": "",
+            "tos": iso_utc_now(),
+            "model": "PC",
+            "locale": "en_US",
+        }),
     )?;
     let id = created
         .get("id")
@@ -209,14 +321,18 @@ fn register_wg() -> Result<WarpAccount, String> {
     }
     let (peer, v4, v6) = peer_and_addresses(&created)?;
     let patch_url = format!("{REG_BASE_URL}/{id}");
-    let _ = send_json(
+    // Keep the already-created WG device even if the optional PATCH fails,
+    // rather than throwing away a valid registration on flaky networks.
+    if let Err(e) = send_json(
         "PATCH",
         &patch_url,
         &token,
         CF_USER_AGENT,
         CF_CLIENT_VERSION,
         &serde_json::json!({ "warp_enabled": true }),
-    )?;
+    ) {
+        log::warn!("warpreg: PATCH warp_enabled failed (keeping WG account {id}): {e}");
+    }
     Ok(WarpAccount {
         id,
         token,
@@ -314,26 +430,52 @@ fn save_account(path: &Path, acct: &WarpAccount) -> Result<(), String> {
 }
 
 /// Load the saved account, or auto-register a new device on first launch.
+/// MASQUE enrollment is deferred unless explicitly requested (`ensure_account_for`)
+/// so WG/AWG users do not wait on an extra registration request.
 pub fn ensure_account(log: &mut dyn FnMut(&str)) -> Result<(PathBuf, WarpAccount), String> {
+    ensure_account_for(None, log)
+}
+
+/// Ensure the saved account exists and, when `need_proto` is a MASQUE protocol,
+/// lazily enroll the MASQUE sub-device if missing.
+pub fn ensure_account_for(
+    need_proto: Option<WarpProto>,
+    log: &mut dyn FnMut(&str),
+) -> Result<(PathBuf, WarpAccount), String> {
     let _guard = ACCOUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = warpconf::account_path();
     if let Some(p) = warpconf::find_account()
-        && let Ok(a) = warpconf::load_account(&p)
+        && let Ok(mut a) = warpconf::load_account(&p)
         && !a.private_key.is_empty()
         && !a.peer_public_key.is_empty()
         && !a.ipv4.is_empty()
     {
+        if need_proto.is_some_and(|pr| pr.is_masque()) && a.masque.is_none() {
+            log("正在按需注册 MASQUE 设备…");
+            match register_masque() {
+                Ok(m) => {
+                    log(&format!("MASQUE 设备注册成功（id {}）", m.id));
+                    a.masque = Some(m);
+                    let _ = save_account(&p, &a);
+                }
+                Err(e) => log(&format!("MASQUE 设备注册失败: {e}")),
+            }
+        }
         return Ok((p, a));
     }
-    let path = warpconf::account_path();
     log("未找到 WARP 账号，正在自动注册新设备…");
     let mut acct = register_wg().map_err(|e| format!("自动注册 WARP 账号失败: {e}"))?;
-    log(&format!("WARP 账号注册成功（id {}），正在注册 MASQUE 设备…", acct.id));
-    match register_masque() {
-        Ok(m) => {
-            log(&format!("MASQUE 设备注册成功（id {}）", m.id));
-            acct.masque = Some(m);
+    if need_proto.is_some_and(|pr| pr.is_masque()) {
+        log(&format!("WARP 账号注册成功（id {}），正在注册 MASQUE 设备…", acct.id));
+        match register_masque() {
+            Ok(m) => {
+                log(&format!("MASQUE 设备注册成功（id {}）", m.id));
+                acct.masque = Some(m);
+            }
+            Err(e) => log(&format!("MASQUE 设备注册失败（MASQUE 协议暂不可用）: {e}")),
         }
-        Err(e) => log(&format!("MASQUE 设备注册失败（MASQUE 协议暂不可用）: {e}")),
+    } else {
+        log(&format!("WARP 账号注册成功（id {}）", acct.id));
     }
     save_account(&path, &acct)?;
     log(&format!("WARP 账号已保存到 {}", path.display()));
@@ -453,9 +595,6 @@ pub fn cache_is_fresh(proto: WarpProto, family: &str) -> bool {
 /// Cached working endpoints for one protocol/family, best first (throughput
 /// ranked when measured, then latency).
 pub fn cached_endpoints(proto: WarpProto, family: &str) -> Vec<String> {
-    if proto.is_masque() {
-        return Vec::new();
-    }
     let cache = load_endpoint_cache();
     if cache.version < CACHE_VERSION {
         return Vec::new();
@@ -489,11 +628,64 @@ pub fn cached_endpoints(proto: WarpProto, family: &str) -> Vec<String> {
 /// slower endpoint ahead of a faster one (the old "insert at front on every
 /// health success" is what kept a 1786 ms edge first and capped downloads at
 /// ~18 Mbps). Keeps any measured throughput; capped at 8 per protocol/family.
+#[derive(Clone, Debug)]
+pub struct CachedEndpointInfo {
+    pub proto: String,
+    pub family: String,
+    pub endpoint: String,
+    pub delay_ms: u64,
+    pub speed_mbps: f64,
+}
+
+/// Read all cached WARP endpoints matching `proto` / `family` (sorted best first)
+/// for display in the Nodes page.
+pub fn list_cached_endpoints(proto: WarpProto, family: &str) -> Vec<CachedEndpointInfo> {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = load_endpoint_cache();
+    if cache.version < CACHE_VERSION {
+        return Vec::new();
+    }
+    let key = proto.key();
+    let mut group: Vec<EndpointEntry> = cache
+        .entries
+        .iter()
+        .filter(|e| e.proto == key && e.family == family)
+        .cloned()
+        .collect();
+    if group.is_empty() && proto != WarpProto::Wg {
+        group = cache
+            .entries
+            .iter()
+            .filter(|e| e.proto == "wg" && e.family == family)
+            .cloned()
+            .collect();
+    }
+    group.sort_by(|a, b| {
+        if entry_better(a, b) {
+            std::cmp::Ordering::Less
+        } else {
+            std::cmp::Ordering::Greater
+        }
+    });
+    group
+        .into_iter()
+        .map(|e| CachedEndpointInfo {
+            proto: e.proto,
+            family: e.family,
+            endpoint: e.endpoint,
+            delay_ms: e.delay_ms,
+            speed_mbps: e.speed_mbps,
+        })
+        .collect()
+}
+
 pub fn record_endpoint(proto: WarpProto, family: &str, endpoint: &str, delay_ms: u64) {
     if endpoint.is_empty() {
         return;
     }
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cache = load_endpoint_cache();
+    cache.version = CACHE_VERSION;
     let key = proto.key();
     let mut group: Vec<EndpointEntry> = cache
         .entries
@@ -872,6 +1064,7 @@ pub fn scan_endpoints(
         }
     });
     entries.truncate(8);
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut cache = load_endpoint_cache();
     if cache.version < CACHE_VERSION {
         // Old-format cache (fixed endpoints, latency only): drop every entry,

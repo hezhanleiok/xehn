@@ -120,7 +120,7 @@ impl WarpProto {
     pub fn default_endpoint(self) -> (&'static str, u16) {
         match self {
             WarpProto::Masque | WarpProto::MasqueH2 | WarpProto::MasqueMm => {
-                ("162.159.198.2", 443)
+                ("162.159.199.2", 443)
             }
             _ => ("188.114.96.1", 2408),
         }
@@ -171,48 +171,134 @@ pub const WG_SEED_ENDPOINTS: &[&str] = &[
     "8.35.211.150:2408",
 ];
 
+/// Cloudflare WARP IPv6 /48 pools (matches the IP optimizer tool's `ips-v6.txt`).
+pub const POOLS_V6: &[&str] = &["2606:4700:d0", "2606:4700:d1"];
+
+/// Known-good IPv6 WireGuard seed endpoints (standard Cloudflare ports).
+pub const WG_SEED_ENDPOINTS_V6: &[&str] = &[
+    "[2606:4700:d0::a29f:c001]:2408",
+    "[2606:4700:d1::a29f:c101]:2408",
+    "[2606:4700:d0::a29f:c001]:500",
+    "[2606:4700:d0::a29f:c001]:4500",
+];
+
+pub const MASQUE_ENDPOINTS_V6: &[&str] = &[
+    "[2606:4700:102::2]:443",
+    "[2606:4700:102::1]:443",
+];
+
 /// Candidate endpoints for WARP retry rotation. When `initial` is empty the
 /// known-good seeds lead, followed by a random sample from every Go pool
-/// subnet; MASQUE-family protocols use their fixed 162.159.198.x addresses.
+/// subnet; MASQUE-family protocols use their fixed endpoints. In `v6` / `both`
+/// modes, IPv6 pools are included first and verified IPv4 carrier endpoints are
+/// appended as fallback so networks that drop IPv6 UDP still get a true IPv6
+/// tunnel exit (`2a09:...`) over the IPv4 carrier.
 pub fn candidate_endpoints(proto: WarpProto, family: &str, initial: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let init = initial.trim();
     if !init.is_empty() {
         out.push(init.to_string());
     }
-    if family == "v6" {
-        if out.is_empty() {
-            let (h, port) = proto.default_endpoint_v6();
-            out.push(format!("[{h}]:{port}"));
-        }
-        return out;
-    }
-    if proto.is_masque() {
-        for e in MASQUE_ENDPOINTS {
-            if !out.iter().any(|x| x == e) {
-                out.push((*e).to_string());
-            }
-        }
-        return out;
-    }
-    if out.is_empty() {
-        for e in WG_SEED_ENDPOINTS {
-            out.push((*e).to_string());
-        }
-    }
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0x9e37_79b9_7f4a_7c15)
         | 1;
-    for sub in POOLS_V4 {
+    let mut next_u16 = || -> u16 {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        let last = 1 + (seed % 254) as u8;
+        seed as u16
+    };
+    if proto.is_masque() {
+        if family == "v6" {
+            // Interleave 1 IPv6 seed with proven IPv4 carriers so the 3-attempt
+            // connect loop always reaches a working carrier when the ISP blocks
+            // direct IPv6 UDP, while still producing a real IPv6 exit (2a09:...).
+            if let Some(v6_first) = MASQUE_ENDPOINTS_V6.first() {
+                if !out.iter().any(|x| x == v6_first) {
+                    out.push((*v6_first).to_string());
+                }
+            }
+            for e in MASQUE_ENDPOINTS {
+                if !out.iter().any(|x| x == e) {
+                    out.push((*e).to_string());
+                }
+            }
+            for e in MASQUE_ENDPOINTS_V6.iter().skip(1) {
+                if !out.iter().any(|x| x == e) {
+                    out.push((*e).to_string());
+                }
+            }
+        } else {
+            for e in MASQUE_ENDPOINTS {
+                if !out.iter().any(|x| x == e) {
+                    out.push((*e).to_string());
+                }
+            }
+            if family == "both" {
+                for e in MASQUE_ENDPOINTS_V6 {
+                    if !out.iter().any(|x| x == e) {
+                        out.push((*e).to_string());
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if family == "v6" {
+        // Interleave IPv6 seed with proven IPv4 carriers so the 3-attempt
+        // connect loop succeeds quickly even when the ISP drops IPv6 UDP.
+        if let Some(v6_first) = WG_SEED_ENDPOINTS_V6.first() {
+            if !out.iter().any(|x| x == v6_first) {
+                out.push((*v6_first).to_string());
+            }
+        }
+        for e in WG_SEED_ENDPOINTS.iter().take(3) {
+            if !out.iter().any(|x| x == e) {
+                out.push((*e).to_string());
+            }
+        }
+        for e in WG_SEED_ENDPOINTS_V6.iter().skip(1) {
+            if !out.iter().any(|x| x == e) {
+                out.push((*e).to_string());
+            }
+        }
+        for prefix in POOLS_V6 {
+            for _ in 0..2 {
+                let ep = format!(
+                    "[{prefix}::{:x}:{:x}:{:x}:{:x}]:2408",
+                    next_u16(),
+                    next_u16(),
+                    next_u16(),
+                    next_u16()
+                );
+                if !out.iter().any(|x| x == &ep) {
+                    out.push(ep);
+                }
+            }
+        }
+        return out;
+    }
+    if out.is_empty() || family == "both" {
+        for e in WG_SEED_ENDPOINTS {
+            if !out.iter().any(|x| x == e) {
+                out.push((*e).to_string());
+            }
+        }
+    }
+    for sub in POOLS_V4 {
+        let last = 1 + (next_u16() % 254) as u8;
         let ep = format!("{sub}.{last}:2408");
         if !out.iter().any(|x| x == &ep) {
             out.push(ep);
+        }
+    }
+    if family == "both" {
+        for e in WG_SEED_ENDPOINTS_V6.iter().take(2) {
+            if !out.iter().any(|x| x == e) {
+                out.push((*e).to_string());
+            }
         }
     }
     if !out.iter().any(|x| x == "188.114.96.1:2408") {
@@ -221,41 +307,81 @@ pub fn candidate_endpoints(proto: WarpProto, family: &str, initial: &str) -> Vec
     out
 }
 
-/// Fixed MASQUE-family endpoints: only the .1/.2 of 162.159.198.0/24 answer
-/// CONNECT-IP (Go `masquePoolsV4` + `masqueEndpointPorts`).
+/// Verified working Cloudflare MASQUE-family endpoints (`.199.2` and `.198.2`
+/// first; `.1` hosts kept only as last fallback for compatibility).
 pub const MASQUE_ENDPOINTS: &[&str] = &[
+    "162.159.199.2:443",
     "162.159.198.2:443",
-    "162.159.198.1:443",
+    "162.159.199.2:4443",
     "162.159.198.2:8443",
-    "162.159.198.1:8443",
+    "162.159.199.2:8443",
     "162.159.198.2:4443",
-    "162.159.198.1:4443",
+    "162.159.198.1:443",
 ];
 
-/// Deterministic scan sample: seeds + one address per pool subnet derived from
-/// `seed` (so a scan covers every Go pool without dialing 14*254 addresses).
+/// Deterministic scan sample: seeds + sampled pool addresses. For `v6` and
+/// `both`, scans the IPv6 /48 pools (`2606:4700:d0::/48`, `2606:4700:d1::/48`)
+/// first and includes IPv4 carrier fallbacks so networks blocking IPv6 UDP
+/// still discover working endpoints that egress via IPv6 inside the tunnel.
 pub fn scan_candidates(proto: WarpProto, family: &str, seed: u64) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    if family == "v6" {
-        let (h, port) = proto.default_endpoint_v6();
-        out.push(format!("[{h}]:{port}"));
+    let mut st = seed | 1;
+    let mut next_u16 = || -> u16 {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        st as u16
+    };
+    if proto.is_masque() {
+        if family != "v4" {
+            for e in MASQUE_ENDPOINTS_V6 {
+                out.push((*e).to_string());
+            }
+        }
+        for e in MASQUE_ENDPOINTS {
+            if !out.iter().any(|x| x == e) {
+                out.push((*e).to_string());
+            }
+        }
         return out;
     }
-    if proto.is_masque() {
-        for e in MASQUE_ENDPOINTS {
-            out.push((*e).to_string());
+    if family == "v6" || family == "both" {
+        for e in WG_SEED_ENDPOINTS_V6 {
+            if !out.iter().any(|x| x == e) {
+                out.push((*e).to_string());
+            }
+        }
+        for prefix in POOLS_V6 {
+            for _ in 0..3 {
+                let ep = format!(
+                    "[{prefix}::{:x}:{:x}:{:x}:{:x}]:2408",
+                    next_u16(),
+                    next_u16(),
+                    next_u16(),
+                    next_u16()
+                );
+                if !out.iter().any(|x| x == &ep) {
+                    out.push(ep);
+                }
+            }
+        }
+    }
+    if family == "v6" {
+        // Fallback IPv4 carriers so IPv6-only tunnel still works when ISP drops v6 UDP.
+        for e in WG_SEED_ENDPOINTS.iter().take(2) {
+            if !out.iter().any(|x| x == e) {
+                out.push((*e).to_string());
+            }
         }
         return out;
     }
     for e in WG_SEED_ENDPOINTS {
-        out.push((*e).to_string());
+        if !out.iter().any(|x| x == e) {
+            out.push((*e).to_string());
+        }
     }
-    let mut st = seed | 1;
     for sub in POOLS_V4 {
-        st ^= st << 13;
-        st ^= st >> 7;
-        st ^= st << 17;
-        let last = 1 + (st % 254) as u8;
+        let last = 1 + (next_u16() % 254) as u8;
         let ep = format!("{sub}.{last}:2408");
         if !out.iter().any(|x| x == &ep) {
             out.push(ep);
@@ -295,6 +421,21 @@ pub fn find_account() -> Option<PathBuf> {
     let p = crate::data_dir().join("warpscout-account.json");
     if p.is_file() {
         return Some(p);
+    }
+    // Migrate legacy Go client account mirrored under %APPDATA%\xehn\.
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let legacy = PathBuf::from(appdata)
+            .join("xehn")
+            .join("warpscout-account.json");
+        if legacy.is_file() {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if std::fs::copy(&legacy, &p).is_ok() {
+                return Some(p);
+            }
+            return Some(legacy);
+        }
     }
     None
 }
@@ -416,6 +557,8 @@ fn render_wg_proxy(acct: &WarpAccount, sp: &ProxySpec) -> String {
     ));
     if sp.family != "v4" {
         b.push_str("    ip-version: ipv6-prefer\n");
+    } else {
+        b.push_str("    ip-version: ipv4\n");
     }
     if sp.with_dns {
         let wg_dns: &[&str] = match sp.family {
@@ -509,11 +652,17 @@ pub fn render_warp_config(
     let mtu = if mtu <= 0 { 1280 } else { mtu };
     let mut b = String::new();
     b.push_str("# generated by xehn (xehnext warp)\n");
+    let v6 = family != "v4";
     b.push_str(&format!(
-        "mixed-port: {mixed_port}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: info\nipv6: {}\nexternal-controller: 127.0.0.1:{api_port}\ntcp-concurrent: true\nunified-delay: true\n",
-        family != "v4"
+        "mixed-port: {mixed_port}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: info\nipv6: {v6}\nexternal-controller: 127.0.0.1:{api_port}\ntcp-concurrent: true\nunified-delay: true\n"
     ));
-    b.push_str("dns:\n  enable: true\n  ipv6: false\n  cache-algorithm: arc\n  respect-rules: true\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver:\n    - https://8.8.8.8/dns-query#WARP\n    - https://8.8.4.4/dns-query#WARP\n    - https://1.1.1.1/dns-query#WARP\n    - https://1.0.0.1/dns-query#WARP\n    - https://9.9.9.9/dns-query#WARP\n");
+    if family == "v6" {
+        b.push_str("dns:\n  enable: true\n  ipv6: true\n  cache-algorithm: arc\n  respect-rules: true\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver:\n    - https://[2606:4700:4700::1111]/dns-query#WARP\n    - https://[2606:4700:4700::1001]/dns-query#WARP\n    - https://8.8.8.8/dns-query#WARP\n    - https://1.1.1.1/dns-query#WARP\n");
+    } else {
+        b.push_str(&format!(
+            "dns:\n  enable: true\n  ipv6: {v6}\n  cache-algorithm: arc\n  respect-rules: true\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver:\n    - https://8.8.8.8/dns-query#WARP\n    - https://8.8.4.4/dns-query#WARP\n    - https://1.1.1.1/dns-query#WARP\n    - https://1.0.0.1/dns-query#WARP\n    - https://9.9.9.9/dns-query#WARP\n"
+        ));
+    }
     b.push_str("proxies:\n");
     let egress_name: &str = match proto {
         WarpProto::Wg | WarpProto::Awg => {
@@ -658,11 +807,13 @@ pub fn render_psiphon_config(
     let mtu = if mtu <= 0 { 1280 } else { mtu };
     let mut b = String::new();
     b.push_str("# generated by xehn (xehnext psiphon)\n");
+    let v6 = family != "v4";
     b.push_str(&format!(
-        "mixed-port: {mixed_port}\nsocks-port: {underlay_port}\nfind-process-mode: always\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: info\nipv6: {}\nexternal-controller: 127.0.0.1:{api_port}\ntcp-concurrent: true\nunified-delay: true\n",
-        family != "v4"
+        "mixed-port: {mixed_port}\nsocks-port: {underlay_port}\nfind-process-mode: always\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: info\nipv6: {v6}\nexternal-controller: 127.0.0.1:{api_port}\ntcp-concurrent: true\nunified-delay: true\n"
     ));
-    b.push_str("dns:\n  enable: true\n  ipv6: false\n  cache-algorithm: arc\n  respect-rules: true\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver:\n    - https://8.8.8.8/dns-query#PSIPHON\n    - https://8.8.4.4/dns-query#PSIPHON\n    - https://1.1.1.1/dns-query#PSIPHON\n    - https://1.0.0.1/dns-query#PSIPHON\n    - https://9.9.9.9/dns-query#PSIPHON\n");
+    b.push_str(&format!(
+        "dns:\n  enable: true\n  ipv6: {v6}\n  cache-algorithm: arc\n  respect-rules: true\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver:\n    - https://8.8.8.8/dns-query#PSIPHON\n    - https://8.8.4.4/dns-query#PSIPHON\n    - https://1.1.1.1/dns-query#PSIPHON\n    - https://1.0.0.1/dns-query#PSIPHON\n    - https://9.9.9.9/dns-query#PSIPHON\n"
+    ));
     b.push_str("proxies:\n");
     let base_name = if proto == WarpProto::Awg {
         "AWG WARP"
@@ -753,11 +904,13 @@ pub fn render_openvpn_config(
     let mtu = if mtu <= 0 { 1280 } else { mtu };
     let mut b = String::new();
     b.push_str("# generated by xehn (xehnext openvpn)\n");
+    let v6 = family != "v4";
     b.push_str(&format!(
-        "mixed-port: {mixed_port}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: info\nipv6: {}\nexternal-controller: 127.0.0.1:{api_port}\ntcp-concurrent: true\nunified-delay: true\n",
-        family != "v4"
+        "mixed-port: {mixed_port}\nallow-lan: false\nbind-address: 127.0.0.1\nmode: rule\nlog-level: info\nipv6: {v6}\nexternal-controller: 127.0.0.1:{api_port}\ntcp-concurrent: true\nunified-delay: true\n"
     ));
-    b.push_str("dns:\n  enable: true\n  ipv6: false\n  cache-algorithm: arc\n  respect-rules: true\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver:\n    - https://8.8.8.8/dns-query#OPENVPN\n    - https://8.8.4.4/dns-query#OPENVPN\n    - https://1.1.1.1/dns-query#OPENVPN\n    - https://1.0.0.1/dns-query#OPENVPN\n    - https://9.9.9.9/dns-query#OPENVPN\n");
+    b.push_str(&format!(
+        "dns:\n  enable: true\n  ipv6: {v6}\n  cache-algorithm: arc\n  respect-rules: true\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver:\n    - https://8.8.8.8/dns-query#OPENVPN\n    - https://8.8.4.4/dns-query#OPENVPN\n    - https://1.1.1.1/dns-query#OPENVPN\n    - https://1.0.0.1/dns-query#OPENVPN\n    - https://9.9.9.9/dns-query#OPENVPN\n"
+    ));
     b.push_str("proxies:\n");
     let base_name = if proto == WarpProto::Awg {
         "AWG WARP"
@@ -832,8 +985,9 @@ pub fn render_openvpn_config(
 fn rewrite_bypass_dns(yaml: &str, egress: &str) -> Option<String> {
     let start = yaml.find("\ndns:\n").map(|i| i + 1)?;
     let end = yaml[start..].find("\nproxies:\n").map(|i| start + i + 1)?;
+    let v6 = yaml.contains("\nipv6: true\n");
     let block = format!(
-        "dns:\n  enable: true\n  ipv6: false\n  cache-algorithm: arc\n  respect-rules: true\n  default-nameserver:\n    - 223.6.6.6\n    - 1.12.12.12\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver-policy:\n    \"geosite:cn\":\n      - https://223.6.6.6/dns-query\n      - https://1.12.12.12/dns-query\n  nameserver:\n    - https://8.8.8.8/dns-query#{egress}\n    - https://8.8.4.4/dns-query#{egress}\n    - https://1.1.1.1/dns-query#{egress}\n    - https://1.0.0.1/dns-query#{egress}\n    - https://9.9.9.9/dns-query#{egress}\n"
+        "dns:\n  enable: true\n  ipv6: {v6}\n  cache-algorithm: arc\n  respect-rules: true\n  default-nameserver:\n    - 223.6.6.6\n    - 1.12.12.12\n  proxy-server-nameserver:\n    - https://223.6.6.6/dns-query\n    - https://1.12.12.12/dns-query\n  nameserver-policy:\n    \"geosite:cn\":\n      - https://223.6.6.6/dns-query\n      - https://1.12.12.12/dns-query\n  nameserver:\n    - https://8.8.8.8/dns-query#{egress}\n    - https://8.8.4.4/dns-query#{egress}\n    - https://1.1.1.1/dns-query#{egress}\n    - https://1.0.0.1/dns-query#{egress}\n    - https://9.9.9.9/dns-query#{egress}\n"
     );
     let mut out = String::with_capacity(yaml.len() + 256);
     out.push_str(&yaml[..start]);
@@ -962,10 +1116,10 @@ mod tests {
         assert!(!wg.contains("amnezia-wg-option"));
         assert!(wg.contains("  - MATCH,WARP"));
         // remote DNS + resolver list inside the WG outbound (plain WG stalls
-        // on first real requests without it) and ipv6-prefer only off v4.
+        // on first real requests without it); v4 explicitly sets ip-version: ipv4.
         assert!(wg.contains("remote-dns-resolve: true"));
         assert!(wg.contains("- 8.8.8.8"));
-        assert!(!wg.contains("ip-version:"));
+        assert!(wg.contains("ip-version: ipv4"));
         assert!(wg.contains("mode: mips"));
         assert!(wg.contains("congestion-controller: bbr"));
         assert!(wg.contains("REJECT-DROP"));

@@ -187,10 +187,10 @@ impl Settings {
     /// `user:pass` for the LAN listener; empty unless both halves make sense
     /// (Go applies the same rule: half a pair authenticates nothing).
     pub fn lan_auth(&self) -> String {
-        if self.lan_user.is_empty() && self.lan_pass.is_empty() {
+        if self.lan_user.trim().is_empty() || self.lan_pass.trim().is_empty() {
             String::new()
         } else {
-            format!("{}:{}", self.lan_user, self.lan_pass)
+            format!("{}:{}", self.lan_user.trim(), self.lan_pass.trim())
         }
     }
 

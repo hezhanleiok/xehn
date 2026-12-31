@@ -316,6 +316,22 @@ export component Flag inherits Rectangle {
                 Rectangle { x: parent.width * 0.05; y: parent.height * 0.28; width: 30%; height: 44%; border-radius: self.width / 2; background: #FFFFFF; }
             }
             // ---- Additional country flags (OpenVPN mirror pool + Psiphon regions) ----
+            if root.cc == "AR" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 100%; height: 33.3%; background: #74ACDF; }
+                Rectangle { x: 0; y: parent.height * 0.667; width: 100%; height: 33.3%; background: #74ACDF; }
+                Rectangle { x: parent.width * 0.4; y: parent.height * 0.36; width: 20%; height: 28%; border-radius: self.width / 2; background: #F6B40E; }
+            }
+            if root.cc == "FI" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: parent.width * 0.27; y: 0; width: 18%; height: 100%; background: #003580; }
+                Rectangle { x: 0; y: parent.height * 0.39; width: 100%; height: 22%; background: #003580; }
+            }
+            if root.cc == "PE" : Rectangle {
+                width: 100%; height: 100%; background: #FFFFFF;
+                Rectangle { x: 0; y: 0; width: 33.3%; height: 100%; background: #D91023; }
+                Rectangle { x: parent.width * 0.667; y: 0; width: 33.3%; height: 100%; background: #D91023; }
+            }
             if root.cc == "AT" : Rectangle {
                 width: 100%; height: 100%; background: #C8102E;
                 Rectangle { x: 0; y: parent.height * 0.333; width: 100%; height: 33.4%; background: #FFFFFF; }

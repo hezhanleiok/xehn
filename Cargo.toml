@@ -3,13 +3,14 @@ resolver = "3"
 members = [
     "crates/app",
     "crates/core",
+    "crates/installer",
     "crates/ipc",
     "crates/sys",
     "crates/ui",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -20,7 +21,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 url = "2"
-ureq = { version = "2", default-features = false, features = ["tls"] }
+ureq = { version = "2", default-features = false, features = ["tls", "proxy-from-env"] }
 slint = { version = "1.19.1", default-features = false, features = [
     "std",
     "compat-1-2",

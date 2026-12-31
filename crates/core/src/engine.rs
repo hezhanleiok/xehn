@@ -259,7 +259,17 @@ pub(crate) fn render_subscription_underlay_yaml(
     template.openvpn_proxy_yaml.clear();
     template.mixed_port = mixed_port;
     template.api_port = api_port;
-    let yaml = render_subscription_config(&template)?;
+    let mut yaml = render_subscription_config(&template)?;
+    if mixed_port == 0 {
+        yaml = yaml.replacen("mixed-port: 7890\n", "mixed-port: 0\n", 1);
+    }
+    if api_port == 0 {
+        yaml = yaml.replacen(
+            "external-controller: 127.0.0.1:9090\n",
+            "external-controller: 127.0.0.1:0\n",
+            1,
+        );
+    }
     Ok((yaml, active, source))
 }
 
@@ -474,22 +484,20 @@ impl Engine {
                     template.openvpn_proxy_yaml.clear();
                     if want_ps {
                         let core_dir = cfg.core_dir.clone().or_else(paths::core_dir);
-                        match (
-                            core_dir.as_deref().and_then(crate::psiphon::resolve_exe),
-                            core_dir
-                                .as_deref()
-                                .and_then(crate::psiphon::resolve_client_config),
-                        ) {
-                            (Some(exe), Some(base_cfg)) => {
+                        match core_dir
+                            .as_deref()
+                            .and_then(crate::psiphon::resolve_client_config)
+                        {
+                            Some(base_cfg) => {
                                 let socks_port = free_tcp_port();
                                 let underlay_port = cfg.mixed_port.saturating_add(1);
                                 template.psiphon_mode = true;
                                 template.psiphon_socks_port = socks_port as i32;
-                                sub_psiphon = Some((exe, base_cfg, socks_port, underlay_port));
+                                sub_psiphon = Some((PathBuf::new(), base_cfg, socks_port, underlay_port));
                             }
-                            _ => {
+                            None => {
                                 chain_err = Some(format!(
-                                    "Psiphon 核心文件缺失：需要 psiphon.exe 与 client.config（core 目录 {:?}）",
+                                    "Psiphon 配置文件缺失：需要 client.config（core 目录 {:?}）",
                                     core_dir
                                 ))
                             }
@@ -694,11 +702,10 @@ impl Engine {
                     let mut exit_name = "";
                     if want_psiphon {
                         let core_dir = cfg.core_dir.clone().or_else(paths::core_dir);
-                        let exe = core_dir.as_deref().and_then(crate::psiphon::resolve_exe);
                         let base_cfg =
                             core_dir.as_deref().and_then(crate::psiphon::resolve_client_config);
-                        match (exe, base_cfg) {
-                            (Some(exe), Some(base_cfg)) => {
+                        match base_cfg {
+                            Some(base_cfg) => {
                                 let socks_port = free_tcp_port();
                                 let underlay_port = cfg.mixed_port.saturating_add(1);
                                 render_res = warpconf::render_psiphon_config(
@@ -713,7 +720,7 @@ impl Engine {
                                     underlay_port,
                                 );
                                 new_psiphon = Some((
-                                    exe,
+                                    PathBuf::new(),
                                     base_cfg,
                                     socks_port,
                                     underlay_port,
@@ -722,9 +729,9 @@ impl Engine {
                                 ));
                                 exit_name = ", exit Psiphon";
                             }
-                            _ => {
+                            None => {
                                 let msg = format!(
-                                    "Psiphon 核心文件缺失：需要 psiphon.exe 与 client.config（core 目录 {:?}）",
+                                    "Psiphon 配置文件缺失：需要 client.config（core 目录 {:?}）",
                                     core_dir
                                 );
                                 log::error!("psiphon: {msg}");
@@ -1019,7 +1026,7 @@ impl Engine {
             )));
             exits.push(Box::new(StubExit::new(
                 ExitKind::Psiphon,
-                "Psiphon 出口未启用（需开启赛风出口并具备 psiphon.exe/client.config）",
+                "Psiphon 出口未启用（需开启赛风出口并具备 client.config）",
             )));
         }
         let xcore_native_warp = xcore_warp_yaml.is_some();

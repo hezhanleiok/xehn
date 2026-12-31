@@ -31,6 +31,8 @@ export component MainWindow inherits Window {
     in property <string> proto-name: "WireGuard";
     in property <string> home-error-text: "";
     in property <string> home-notice-text: "";
+    in property <string> home-lan-banner: "";
+    in-out property <bool> home-lan-copied: false;
     in-out property <bool> geo-ready: false;
     in property <string> exit-ip;
     in property <string> geo-cc;
@@ -52,7 +54,7 @@ export component MainWindow inherits Window {
     in-out property <bool> set-autoconnect: false;
     in-out property <bool> set-closetotray: true;
     in-out property <bool> set-tun: false;
-    in-out property <int> set-theme-index: 0;
+    in-out property <int> set-theme-index: 2;
     in-out property <int> set-lang-index: 0;
     in-out property <int> set-font-index: 1;
     in-out property <int> set-family-index: 0;
@@ -60,14 +62,21 @@ export component MainWindow inherits Window {
     in-out property <int> set-rank-index: 0;
     in-out property <int> set-region-index: 0;
     in-out property <string> set-mixed-port: "7890";
+    in-out property <string> set-lan-addr: "";
     in-out property <string> set-lan-user: "";
     in-out property <string> set-lan-pass: "";
+    in-out property <string> set-core-version: Tr.pick(Tr.en, "X-Core 内置", "Built-in X-Core");
     in-out property <string> set-domain-direct: "";
     in-out property <string> set-domain-proxy: "";
     in-out property <string> set-psiphon-region: Tr.pick(Tr.en, "自动选择", "Auto Select");
     in-out property <string> set-vpn-region: Tr.pick(Tr.en, "自动选择", "Auto Select");
     in-out property <string> set-default-node: Tr.pick(Tr.en, "自动（延迟最低）", "Auto (lowest latency)");
     in property <bool> sub-real-mode: false;
+    in property <bool> sub-has-sources: false;
+    in property <bool> sub-loading: false;
+    in property <bool> sub-delay-busy: false;
+    in property <string> sub-pill-label-text: Tr.pick(Tr.en, "全部订阅", "All Subscriptions");
+    in-out property <string> sub-search-text: "";
     in property <[string]> sub-names;
     in property <[string]> sub-ccs;
     in property <[string]> sub-regions;
@@ -78,6 +87,11 @@ export component MainWindow inherits Window {
     in property <[bool]> sub-pins;
     in property <[bool]> sub-actives;
     in property <string> sub-footer-override: "";
+    in property <[string]> warp-eps;
+    in property <[string]> warp-protos;
+    in property <[int]> warp-ms;
+    in property <[string]> warp-speeds;
+    in property <string> warp-footer: "";
     // Home subscription picker (Phase 6c) + logs interactions.
     in-out property <string> home-node-name: Tr.pick(Tr.en, "JP家宽01", "JP Home 01");
     in-out property <string> home-node-cc: "JP";
@@ -122,6 +136,7 @@ export component MainWindow inherits Window {
     in-out property <string> vp-mode: "openvpn";
     in-out property <string> vp-status: "";
     in-out property <bool> vp-busy: false;
+    in-out property <float> vp-progress: 0.0;
     in-out property <[string]> vp-ids;
     in-out property <[string]> vp-flags;
     in-out property <[string]> vp-titles;
@@ -186,6 +201,7 @@ export component MainWindow inherits Window {
     callback nodes-add-picked(id: string);
     callback nodes-sub-picked(id: string);
     callback sub-filter-changed(region: string, up: bool, star: bool, sort-name: bool);
+    callback sub-search-changed(text: string);
     callback sub-node-picked(name: string);
     callback sub-toggle-pin(name: string);
     callback hn-node-picked(name: string);
@@ -196,10 +212,14 @@ export component MainWindow inherits Window {
     callback input-cancelled();
     callback logs-scrolled(delta-lines: int);
     callback submgr-picked(id: string);
-    callback submgr-import();
+    callback submgr-edit(id: string);
     callback submgr-delete(id: string);
     callback sub-refresh-requested();
     callback sub-delay-requested();
+    callback warp-refresh-requested();
+    callback settings-reset-requested();
+    callback core-check-requested();
+    callback lan-copy-requested();
     callback home-mode-requested();
     callback settings-changed();
     callback logs-tab-picked(idx: int);
@@ -392,6 +412,9 @@ export component MainWindow inherits Window {
         session-state: root.session-state;
         error-text: root.home-error-text;
         notice-text: root.home-notice-text;
+        lan-banner: root.home-lan-banner;
+        lan-copied: root.home-lan-copied;
+        lan-copy-clicked => { root.lan-copy-requested(); }
         proto-name: root.proto-name;
         exit-ip: root.exit-ip;
         geo-cc: root.geo-cc;
@@ -448,6 +471,11 @@ export component MainWindow inherits Window {
         add-menu-picked(id) => { root.nodes-add-picked(id); }
         sub-picked(id) => { root.nodes-sub-picked(id); }
         sub-real-mode: root.sub-real-mode;
+        sub-has-sources: root.sub-has-sources;
+        sub-loading: root.sub-loading;
+        sub-delay-busy: root.sub-delay-busy;
+        sub-pill-label-text: root.sub-pill-label-text;
+        sub-search-text <=> root.sub-search-text;
         sub-names: root.sub-names;
         sub-ccs: root.sub-ccs;
         sub-regions: root.sub-regions;
@@ -459,6 +487,7 @@ export component MainWindow inherits Window {
         sub-actives: root.sub-actives;
         sub-footer-override: root.sub-footer-override;
         sub-filter-changed(region, up, star, sort_name) => { root.sub-filter-changed(region, up, star, sort_name); }
+        sub-search-changed(text) => { root.sub-search-changed(text); }
         sub-node-picked(name) => { root.sub-node-picked(name); }
         sub-toggle-pin(name) => { root.sub-toggle-pin(name); }
         active-sub <=> root.nodes-active-sub;
@@ -467,10 +496,16 @@ export component MainWindow inherits Window {
         submgr-names: root.submgr-names;
         submgr-subs: root.submgr-subs;
         submgr-picked(id) => { root.submgr-picked(id); }
-        submgr-import => { root.submgr-import(); }
+        submgr-edit(id) => { root.submgr-edit(id); }
         submgr-delete(id) => { root.submgr-delete(id); }
         sub-refresh-requested => { root.sub-refresh-requested(); }
         sub-delay-requested => { root.sub-delay-requested(); }
+        warp-eps: root.warp-eps;
+        warp-protos: root.warp-protos;
+        warp-ms: root.warp-ms;
+        warp-speeds: root.warp-speeds;
+        warp-footer: root.warp-footer;
+        warp-refresh-requested => { root.warp-refresh-requested(); }
     }
     if root.current-page == 2 : LogsPage {
         x: 208px;
@@ -521,8 +556,10 @@ export component MainWindow inherits Window {
         rank-index <=> root.set-rank-index;
         region-index <=> root.set-region-index;
         mixed-port-text <=> root.set-mixed-port;
+        lan-addr-text <=> root.set-lan-addr;
         lan-user-text <=> root.set-lan-user;
         lan-pass-text <=> root.set-lan-pass;
+        core-version-text <=> root.set-core-version;
         domain-direct-text <=> root.set-domain-direct;
         domain-proxy-text <=> root.set-domain-proxy;
         psiphon-region-text <=> root.set-psiphon-region;
@@ -530,6 +567,9 @@ export component MainWindow inherits Window {
         default-node-text <=> root.set-default-node;
         settings-changed => { root.settings-changed(); }
         edit-requested(field) => { root.edit-requested(field); }
+        reset-requested => { root.settings-reset-requested(); }
+        core-check-requested => { root.core-check-requested(); }
+        lan-copy-requested => { root.lan-copy-requested(); }
         drop-open <=> root.settings-drop;
         vpn-picker-dismiss => { root.vpn-picker-open = false; }
         vpn-region-toggled(open, ax, ay, mode) => {
@@ -566,6 +606,7 @@ export component MainWindow inherits Window {
         mode: root.vp-mode;
         status-text: root.vp-status;
         busy: root.vp-busy;
+        progress: root.vp-progress;
         selected: root.vpn-picker-selected;
         ids: root.vp-ids;
         flags: root.vp-flags;

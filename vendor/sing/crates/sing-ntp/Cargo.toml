@@ -1,0 +1,14 @@
+[package]
+name = "sing-ntp"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hdjfhfjejrjfjs-byte/sing"
+description = "Async RFC 5905 SNTP v4 client and clock offset service for sing"
+
+[dependencies]
+parking_lot = "0.12"
+rand = "0.8"
+sing-core = { path = "../sing-core" }
+sing-io = { path = "../sing-io" }
+tokio = { version = "1", features = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time", "macros"] }

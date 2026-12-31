@@ -359,6 +359,50 @@ pub fn is_elevated() -> bool {
     ok != 0 && elevation.TokenIsElevated != 0
 }
 
+/// Relaunch the current executable with UAC elevation (`runas`).
+/// Returns `true` when Windows accepted the launch (caller should exit so the
+/// elevated process can acquire the single-instance mutex).
+pub fn relaunch_elevated(args: &[&str]) -> bool {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let joined = args
+        .iter()
+        .map(|a| {
+            if a.contains(' ') {
+                format!("\"{a}\"")
+            } else {
+                (*a).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let verb = to_wide("runas");
+    let file = to_wide(&exe.to_string_lossy());
+    let params = to_wide(&joined);
+    // SAFETY: all pointers reference valid null-terminated UTF-16 buffers for
+    // the duration of ShellExecuteW.
+    let h = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            if joined.is_empty() {
+                std::ptr::null()
+            } else {
+                params.as_ptr()
+            },
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (h as isize) > 32
+}
+
 /// Wait until the named TUN adapter exists, is Up, and owns a default IPv4
 /// route (mihomo creates the wintun adapter ~1 s after its API is ready).
 /// Hidden helper; returns Ok once the routes are installed.

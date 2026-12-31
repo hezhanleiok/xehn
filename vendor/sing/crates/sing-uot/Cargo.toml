@@ -1,0 +1,13 @@
+[package]
+name = "sing-uot"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hdjfhfjejrjfjs-byte/sing"
+description = "Async UDP-over-TCP (UoT v1 and v2) protocol codec, client, and server for sing"
+
+[dependencies]
+async-trait = "0.1"
+sing-core = { path = "../sing-core" }
+sing-io = { path = "../sing-io" }
+tokio = { version = "1", features = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time", "macros"] }

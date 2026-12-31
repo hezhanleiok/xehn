@@ -5,12 +5,17 @@ XEHN Rust 客户端（xehnext）Windows x64 发行版
   双击 xehn.exe 打开图形界面。
   core\ 目录必须与 xehn.exe 位于同一目录，包含：
     - xcore-run.exe    自研纯 Rust X-Core 核心
-    - wintun.dll       TUN 模式驱动（TUN 模式需以管理员权限运行）
+    - wintun.dll       TUN 模式驱动（开启 TUN 模式时会自动请求管理员权限并重启客户端）
     - geosite.dat / geoip.dat / geoip.metadb   分流规则数据库
-    - psiphon.exe / client.config / server_list.dat   赛风出口组件（暂保留）
+    - client.config / server_list.dat          赛风默认配置与初始节点清单（由进程内纯 Rust 赛风协议栈加载）
 
-  注：本发行版已完全移除 mihomo.exe，所有模式（WARP / 订阅 / OpenVPN 出口 / 赛风出口）
-  默认均运行于自研纯 Rust X-Core 核心之上。
+  注：本发行版为纯 Rust 发行包，已完全移除 mihomo.exe 与 psiphon.exe，
+  所有模式（WARP / 订阅 / OpenVPN 出口 / 赛风出口）均运行于纯 Rust 实现之上。
+
+默认设置（首次启动）：
+  - 连接模式：WARP（WireGuard）
+  - 主题：深色
+  - 出口：OpenVPN 与赛风出口默认均关闭
 
 支持的订阅格式：
   - Clash YAML（proxies:）
@@ -19,11 +24,11 @@ XEHN Rust 客户端（xehnext）Windows x64 发行版
   - 单条链接：ss://、ssr://、vmess://、vless://、trojan://、hysteria2://、hy2://、
     tuic://、anytls://、wireguard://、socks5://、http://、https://
 
-支持的协议与传输层（均已通过真机或本机官方 Xray / sing-box 服务端验收）：
+支持的协议与传输层：
   - 协议：WireGuard、AmneziaWG、GOOL、MASQUE (H3 / H2 / MASQUE-in-MASQUE)、
     VLESS (含 REALITY + xtls-rprx-vision)、VMess (AEAD)、Trojan、Shadowsocks、
     Shadowsocks 2022、Hysteria2 (含 Salamander)、TUIC v5、AnyTLS v2、OpenVPN (VPN Gate)、
-    SOCKS5、HTTP、Psiphon（外部侧车运行于 X-Core 之上）
+    SOCKS5、HTTP、Psiphon（进程内纯 Rust 协议栈，默认 3 隧道池 / 8 MiB 窗口）
   - 传输层：TCP、WebSocket、HttpUpgrade、gRPC、H2、XHTTP (H2 / H3-H1)
 
 用户数据目录：

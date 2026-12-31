@@ -1,0 +1,24 @@
+[package]
+name = "sing-tls"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hdjfhfjejrjfjs-byte/sing"
+description = "Unified sing-tls contract with rustls(ring) and rama-boring(BoringSSL uTLS) dual engines"
+
+[dependencies]
+async-trait = "0.1"
+parking_lot = "0.12"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pemfile = "2"
+rustls-pki-types = "1"
+sha2 = "0.10"
+sing-core = { path = "../sing-core" }
+sing-io = { path = "../sing-io" }
+tokio = { version = "1", features = ["io-util", "net", "rt", "rt-multi-thread", "sync", "time", "macros"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "0.26"
+
+[dev-dependencies]
+rcgen = "0.13"

@@ -465,10 +465,7 @@ impl XCoreExit {
     fn start_xcore(&mut self, log: &mut dyn FnMut(&str)) -> Result<(), String> {
         self.rotate_if_needed(log);
         let geo = self.geo_dir();
-        // SAFETY: the engine runs in a single thread and xcore reads this
-        // variable synchronously inside start_with_node; no other thread
-        // mutates the process environment concurrently.
-        unsafe { std::env::set_var("XEHN_XCORE_GEO_DIR", &geo) };
+        xcore::xcore::service::set_geo_dir_override(Some(geo.clone()));
         let mut started = None;
         let mut last_err = String::new();
         for attempt in 0..6 {
@@ -513,9 +510,7 @@ impl XCoreExit {
                 .unwrap_or_default();
             let dll = core_dir.join("wintun.dll");
             if dll.is_file() {
-                // SAFETY: the engine is single-threaded and this only selects
-                // which wintun.dll xcore loads synchronously in TunRuntime::start.
-                unsafe { std::env::set_var("XEHN_WINTUN_DLL", &dll) };
+                xcore::win_tun::set_wintun_dll_override(Some(dll.to_string_lossy().into_owned()));
             }
             let bypass = xcore::win_tun::collect_bypass_ips(&self.spec.config_yaml);
             if !bypass.is_empty() {
@@ -1100,9 +1095,9 @@ impl ExitDriver for OpenVpnExit {
             // UDP relays are capped at 15 s in the rendered config, so their
             // gate uses 17 s instead of the TCP 32 s.
             let handshake_wait = if is_udp_relay {
-                Duration::from_secs(17)
+                Duration::from_secs(12)
             } else {
-                Duration::from_secs(32)
+                Duration::from_secs(16)
             };
             let health_res = if use_xc {
                 self.xcore.health(Instant::now() + handshake_wait)
@@ -1118,7 +1113,17 @@ impl ExitDriver for OpenVpnExit {
                     self.inner.stop(log);
                 }
                 last_err = format!("relay {id} handshake failed: {e}");
+                if rot.relays.len() == 1 && e.contains("AUTH_FAILED") {
+                    break;
+                }
                 continue;
+            }
+            // Match Android's fast connect path: pinned relays cannot switch
+            // anyway, so skip the heavy download probe (which added 5-9s and
+            // risked stalling fragile relays before the health check).
+            if rot.relays.len() == 1 {
+                log(&format!("openvpn: relay {id} 已连接（固定节点跳过下载测速）"));
+                return Ok(());
             }
             let mixed_port = if use_xc {
                 self.xcore.spec.mixed_port
@@ -1410,9 +1415,6 @@ impl ExitDriver for PsiphonExit {
         ExitKind::Psiphon
     }
     fn available(&mut self) -> Result<(), String> {
-        if !self.exe_path.is_file() {
-            return Err(format!("psiphon.exe 不存在: {}", self.exe_path.display()));
-        }
         if !self.base_config.is_file() {
             return Err(format!(
                 "Psiphon client.config 不存在: {}",
@@ -1485,7 +1487,7 @@ impl ExitDriver for PsiphonExit {
                 return Err(e);
             }
         };
-        log(&format!("psiphon: started pid {}", proc.pid()));
+        log(&format!("psiphon: pure-Rust controller started (socks 127.0.0.1:{})", self.socks_port));
         let remain = deadline.saturating_duration_since(Instant::now());
         // First launch downloads the server list through the WARP underlay
         // before a tunnel can be built; give it up to 65 s (Go's connect path
@@ -1522,7 +1524,7 @@ impl ExitDriver for PsiphonExit {
             None => false,
         };
         if !alive {
-            return Err("psiphon.exe 未运行或已退出".into());
+            return Err("纯 Rust Psiphon 未运行或已停止".into());
         }
         if self.using_xcore {
             self.xcore.health(deadline)
@@ -1531,11 +1533,7 @@ impl ExitDriver for PsiphonExit {
         }
     }
     fn is_running(&self) -> bool {
-        let p_ok = self
-            .proc
-            .as_ref()
-            .map(|p| xehnext_sys::proc::pid_alive(p.pid()))
-            .unwrap_or(false);
+        let p_ok = self.proc.as_ref().map(|p| p.is_alive()).unwrap_or(false);
         let core_ok = if self.using_xcore {
             self.xcore.is_running()
         } else {

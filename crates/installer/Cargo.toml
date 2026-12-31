@@ -1,0 +1,21 @@
+[package]
+name = "xehnext-installer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "xehn-setup"
+path = "src/setup.rs"
+
+[[bin]]
+name = "xehn-uninstall"
+path = "src/uninstall.rs"
+
+[dependencies]
+flate2 = "1"
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_Graphics_Gdi"] }
+
+[lints]
+workspace = true

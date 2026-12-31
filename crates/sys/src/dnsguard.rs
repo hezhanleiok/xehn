@@ -104,7 +104,8 @@ mod win {
     /// reject DNS configuration; IfType separates them from Ethernet (6),
     /// IEEE 802.11 (71), PPP (23), WWAN (243/244), WiMAX (237) and tunnels (131).
     fn iftype_relevant(if_type: u32) -> bool {
-        matches!(if_type, 6 | 71 | 23 | 243 | 244 | 237 | 131)
+        // Exclude tunnel pseudo-adapters (131) so we never hijack VPN/virtual tunnels.
+        matches!(if_type, 6 | 71 | 23 | 243 | 244 | 237)
     }
 
     /// Snapshot every non-virtual adapter's current DNS server lists via
@@ -275,6 +276,11 @@ mod win {
         apply_family(guid, true, v6)?;
         Ok(())
     }
+
+    pub fn apply_adapter_family(index: u32, v6: bool, servers: &[String]) -> Result<(), String> {
+        let guid = adapter_guid(index)?;
+        apply_family(guid, v6, servers)
+    }
 }
 
 #[cfg(not(windows))]
@@ -315,28 +321,56 @@ pub fn guard_dns(
     save_snapshot(snapshot_path, &snap)?;
     let v4 = vec![resolver_v4.to_string()];
     let v6 = vec![resolver_v6.to_string()];
+    let mut guarded: Vec<&AdapterDns> = Vec::new();
     let mut count = 0usize;
     #[cfg(windows)]
     for a in adapters.iter().filter(|a| adapter_has_resolvers(a)) {
-        if let Err(e) = win::apply_adapter(a.index, &v4, &v6) {
-            let _ = restore_dns(snapshot_path);
-            return Err(format!("设置适配器 {} DNS 失败: {e}", a.alias));
+        if !a.v4.is_empty() {
+            if let Err(e) = win::apply_adapter_family(a.index, false, &v4) {
+                for g in &guarded {
+                    if !g.v4.is_empty() {
+                        let _ = win::apply_adapter_family(g.index, false, &g.v4);
+                    }
+                    if !g.v6.is_empty() {
+                        let _ = win::apply_adapter_family(g.index, true, &g.v6);
+                    }
+                }
+                let _ = std::fs::remove_file(snapshot_path);
+                return Err(format!("设置适配器 {} IPv4 DNS 失败: {e}", a.alias));
+            }
         }
+        if !a.v6.is_empty() {
+            if let Err(e) = win::apply_adapter_family(a.index, true, &v6) {
+                if !a.v4.is_empty() {
+                    let _ = win::apply_adapter_family(a.index, false, &a.v4);
+                }
+                for g in &guarded {
+                    if !g.v4.is_empty() {
+                        let _ = win::apply_adapter_family(g.index, false, &g.v4);
+                    }
+                    if !g.v6.is_empty() {
+                        let _ = win::apply_adapter_family(g.index, true, &g.v6);
+                    }
+                }
+                let _ = std::fs::remove_file(snapshot_path);
+                return Err(format!("设置适配器 {} IPv6 DNS 失败: {e}", a.alias));
+            }
+        }
+        guarded.push(a);
         count += 1;
     }
     if count == 0 {
         let _ = std::fs::remove_file(snapshot_path);
         return Err("未找到已配置 DNS 的在线适配器".into());
     }
-    // Read-back verification: every guarded adapter must show exactly the
-    // two TUN-side resolvers, and no original resolver may remain.
+    // Read-back verification: only check the address families we actually modified.
     let after = snapshot_adapters().unwrap_or_default();
-    for a in adapters.iter().filter(|a| adapter_has_resolvers(a)) {
+    for a in &guarded {
         let Some(b) = after.iter().find(|b| b.index == a.index) else {
             let _ = restore_dns(snapshot_path);
             return Err(format!("适配器 {} 回读失败", a.alias));
         };
-        if b.v4 != v4 || b.v6 != v6 {
+        if (!a.v4.is_empty() && b.v4 != v4) || (!a.v6.is_empty() && b.v6 != v6) {
             let _ = restore_dns(snapshot_path);
             return Err(format!(
                 "适配器 {} 回读校验失败: v4={:?} v6={:?}",
@@ -355,8 +389,15 @@ pub fn restore_dns(snapshot_path: &Path) -> Result<(), String> {
     let mut first_err: Option<String> = None;
     #[cfg(windows)]
     for a in snap.adapters.iter().filter(|a| adapter_has_resolvers(a)) {
-        if let Err(e) = win::apply_adapter(a.index, &a.v4, &a.v6) {
-            first_err.get_or_insert(format!("{}: {e}", a.alias));
+        if !a.v4.is_empty() {
+            if let Err(e) = win::apply_adapter_family(a.index, false, &a.v4) {
+                first_err.get_or_insert(format!("{}: {e}", a.alias));
+            }
+        }
+        if !a.v6.is_empty() {
+            if let Err(e) = win::apply_adapter_family(a.index, true, &a.v6) {
+                first_err.get_or_insert(format!("{}: {e}", a.alias));
+            }
         }
     }
     #[cfg(not(windows))]

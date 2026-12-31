@@ -305,9 +305,15 @@ impl OutboundManager {
                     target.as_str()
                 ));
                 self.exits[tidx].stop(log);
+                if target == ExitKind::OpenVpn && last_err.contains("AUTH_FAILED") {
+                    break;
+                }
                 continue;
             }
-            match self.exits[tidx].health(deadline) {
+            // Give the final health probe a small independent budget when `start`
+            // already consumed most of `per_attempt` (common on OpenVPN TCP relays).
+            let health_deadline = deadline.max(Instant::now() + Duration::from_secs(5));
+            match self.exits[tidx].health(health_deadline) {
                 Ok(ms) => {
                     // Target verified: now retire the previous exit.
                     if let Some(prev_kind) = prev

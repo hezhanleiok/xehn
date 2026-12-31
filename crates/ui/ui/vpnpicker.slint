@@ -12,6 +12,9 @@ export component VpnPicker inherits Rectangle {
     in property <string> mode: "openvpn";
     in property <string> status-text: "";
     in property <bool> busy: false;
+    // Normalized 0.0..=1.0 progress while `busy` is true; <= 0 shows a smooth
+    // left-to-right indeterminate sweep.
+    in property <float> progress: 0.0;
     in property <string> selected: "";
     in property <[string]> ids;
     in property <[string]> flags;
@@ -61,9 +64,16 @@ export component VpnPicker inherits Rectangle {
         x: root.width - 16px - 96px - 8px - 82px; y: 10px;
         width: 82px; height: 26px;
         border-radius: Theme.radius-ctrl;
-        background: delay-ta.has-hover ? Theme.accent.with-alpha(0.14) : Theme.accent-soft;
-        Text { width: 100%; height: 100%; text: Tr.pick(Tr.en, "延迟测试", "Latency Test"); color: Theme.accent; font-size: Theme.f-label; horizontal-alignment: center; vertical-alignment: center; }
-        delay-ta := TouchArea { mouse-cursor: pointer; clicked => { if (!root.busy) { root.delay-test(); } } }
+        background: root.busy ? Theme.accent-soft.with-alpha(0.55) : (delay-ta.has-hover ? Theme.accent.with-alpha(0.14) : Theme.accent-soft);
+        Text {
+            width: 100%; height: 100%;
+            text: root.busy ? Tr.pick(Tr.en, "测试中…", "Testing…") : Tr.pick(Tr.en, "延迟测试", "Latency Test");
+            color: root.busy ? Theme.accent.with-alpha(0.65) : Theme.accent;
+            font-size: Theme.f-label;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        delay-ta := TouchArea { mouse-cursor: root.busy ? default : pointer; clicked => { if (!root.busy) { root.delay-test(); } } }
     }
     if root.mode == "openvpn" : Rectangle {
         x: root.width - 16px - 96px; y: 10px;
@@ -87,27 +97,54 @@ export component VpnPicker inherits Rectangle {
         x: 16px; y: 41px;
         width: root.width - 32px; height: 22px;
         border-radius: 5px;
-        background: Theme.chip;
+        background: root.busy ? Theme.accent-soft.with-alpha(0.75) : Theme.chip;
         Text {
             x: 8px; y: 0;
-            width: parent.width - 16px; height: 22px;
+            width: parent.width - ((root.busy && root.progress > 0.0) ? 54px : 16px);
+            height: 22px;
             text: root.status-text;
             color: root.busy ? Theme.accent : Theme.text;
             font-size: Theme.f-label;
             vertical-alignment: center;
             overflow: elide;
         }
+        if root.busy && root.progress > 0.0 : Text {
+            x: parent.width - 46px; y: 0;
+            width: 38px; height: 22px;
+            text: Math.round(max(0.0, min(1.0, root.progress)) * 100) + "%";
+            color: Theme.accent;
+            font-size: Theme.f-caption;
+            font-weight: 700;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
     }
+    // Left-to-right progress bar (clipped so sweeps never overflow or expand from center).
     Rectangle {
         x: 16px; y: 66px;
-        width: root.width - 32px; height: 3px;
-        border-radius: 1.5px;
-        background: Theme.card-hover;
-        Rectangle {
-            width: root.busy ? 40% : 100%;
-            height: 100%;
-            border-radius: 1.5px;
+        width: root.width - 32px; height: 4px;
+        border-radius: 2px;
+        background: Theme.line2.with-alpha(0.45);
+        clip: true;
+
+        // Determinate fill anchored at x=0.
+        if root.busy && root.progress > 0.0 : Rectangle {
+            x: 0px; y: 0px;
+            width: parent.width * max(0.04, min(1.0, root.progress));
+            height: parent.height;
+            border-radius: 2px;
             background: Theme.accent;
+            animate width { duration: 220ms; easing: ease-out; }
+        }
+        // Smooth left-to-right indeterminate sweep while phase starts.
+        if root.busy && root.progress <= 0.0 : Rectangle {
+            property <float> t: Math.mod(animation-tick() / 1s, 1.35) / 1.35;
+            x: parent.width * (self.t * 1.32 - 0.32);
+            y: 0px;
+            width: parent.width * 0.32;
+            height: parent.height;
+            border-radius: 2px;
+            background: Theme.accent.with-alpha(0.85);
         }
     }
 

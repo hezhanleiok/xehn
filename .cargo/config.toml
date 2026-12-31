@@ -1,5 +1,12 @@
-﻿# Linker fix: the default windows-gnu self-contained GNU ld produces binaries
+# Linker fix: the default windows-gnu self-contained GNU ld produces binaries
 # that crash before main() on larger dependency graphs (tokio/gotatun, Slint).
+# rust-lld produces correct binaries (verified in warp-poc).
 [target.x86_64-pc-windows-gnu]
 linker = "rust-lld"
 rustflags = ["-C", "linker-flavor=ld.lld"]
+
+# C compiler for -sys crates; w64devkit (MinGW-w64 GCC) lives in D:/soft/w64devkit.
+[env]
+CC_x86_64_pc_windows_gnu = "D:/soft/w64devkit/bin/gcc.exe"
+AR_x86_64_pc_windows_gnu = "D:/soft/w64devkit/bin/ar.exe"
+CXX_x86_64_pc_windows_gnu = "D:/soft/w64devkit/bin/g++.exe"

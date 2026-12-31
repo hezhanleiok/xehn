@@ -1,0 +1,18 @@
+[package]
+name = "sing"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/hdjfhfjejrjfjs-byte/sing"
+description = "Unified Tokio async networking, buffer, metadata, socket control, domain/IPSet, TLS (rustls + BoringSSL uTLS), UoT, NTP, SOCKS, and HTTP proxy foundation library"
+
+[dependencies]
+sing-core = { path = "../sing-core" }
+sing-domain = { path = "../sing-domain" }
+sing-io = { path = "../sing-io" }
+sing-control = { path = "../sing-control" }
+sing-tls = { path = "../sing-tls" }
+sing-uot = { path = "../sing-uot" }
+sing-ntp = { path = "../sing-ntp" }
+sing-socks = { path = "../sing-socks" }
+sing-http-proxy = { path = "../sing-http-proxy" }

@@ -149,7 +149,7 @@ export component SettingsPage inherits Rectangle {
     in-out property <string> drop-open: "";
     // Current choice indexes (Go settings model; Phase 2 demo defaults match
     // the approved settings mock: light / 简体中文 / medium / IPv4 / 全局).
-    in-out property <int> theme-index: 0;
+    in-out property <int> theme-index: 2;
     in-out property <int> lang-index: 0;
     in-out property <int> font-index: 1;
     in-out property <int> family-index: 0;
@@ -160,8 +160,10 @@ export component SettingsPage inherits Rectangle {
     in-out property <string> vpn-region-label: Tr.pick(Tr.en, "自动选择", "Auto Select");
     in-out property <string> psiphon-region-text: Tr.pick(Tr.en, "自动选择", "Auto Select");
     in-out property <string> mixed-port-text: "7890";
+    in-out property <string> lan-addr-text: "";
     in-out property <string> lan-user-text: "";
     in-out property <string> lan-pass-text: "";
+    in-out property <string> core-version-text: Tr.pick(Tr.en, "未探测", "Not probed");
     in-out property <string> domain-direct-text: "";
     in-out property <string> domain-proxy-text: "";
     in-out property <string> default-node-text: Tr.pick(Tr.en, "自动（延迟最低）", "Auto (lowest latency)");
@@ -216,11 +218,14 @@ export component SettingsPage inherits Rectangle {
     callback settings-changed();
     callback geo-download();
     callback edit-requested(field: string);
+    callback reset-requested();
+    callback core-check-requested();
+    callback lan-copy-requested();
 
     property <length> card-x: 26px;
     property <length> card-w: root.width - 52px;
     property <length> card-net-y: 368px;
-    property <length> net-h: root.t-allowlan ? 300px : 200px;
+    property <length> net-h: root.t-allowlan ? 350px : 200px;
     property <length> card-exit-y: root.card-net-y + root.net-h + 20px + 24px;
     property <length> exit-h: 100px + ((root.t-psiphon && root.exit-allowed) ? 50px : 0px) + ((root.t-openvpn && root.exit-allowed) ? 50px : 0px);
     property <length> card-route-y: root.card-exit-y + root.exit-h + 20px + 24px;
@@ -243,7 +248,7 @@ export component SettingsPage inherits Rectangle {
     // ---- Page head -------------------------------------------------------
     Text { x: 26px; y: 38px; width: 44px; height: 20px; text: Tr.pick(Tr.en, "设置", "Settings"); color: Theme.text; font-size: Theme.f-title; font-weight: 700; vertical-alignment: center; }
     Text { x: 84px; y: 40px; width: 200px; height: 16px; text: Tr.pick(Tr.en, "改动即时保存", "Changes save instantly"); color: Theme.faint; font-size: Theme.f-label; vertical-alignment: center; }
-    HeadButton { x: root.width - 26px - 104px; y: 38px; btn-w: 104px; btn-h: 32px; label: Tr.pick(Tr.en, "恢复默认", "Restore Defaults"); icon: "refresh"; }
+    HeadButton { x: root.width - 26px - 104px; y: 38px; btn-w: 104px; btn-h: 32px; label: Tr.pick(Tr.en, "恢复默认", "Restore Defaults"); icon: "refresh"; clicked => { root.reset-requested(); } }
     Rectangle { x: 26px; y: 85px; width: root.width - 52px; height: 1px; background: Theme.line; }
 
     // ---- Scrolling body --------------------------------------------------
@@ -272,13 +277,14 @@ export component SettingsPage inherits Rectangle {
         SetRow { x: 0; y: 418px; width: root.card-w; label: Tr.pick(Tr.en, "TUN 模式", "TUN Mode"); kind: "toggle"; checked <=> root.t-tun; toggled(v) => { root.settings-changed(); } }
         SetRow { x: 0; y: 468px; width: root.card-w; label: Tr.pick(Tr.en, "混合端口", "Mixed Port"); kind: "edit"; value: root.mixed-port-text; ctrl-w: 148px; clicked => { root.edit-requested("mixed_port"); } }
         SetRow { x: 0; y: 518px; width: root.card-w; label: Tr.pick(Tr.en, "局域网共享", "LAN Sharing"); kind: "toggle"; checked <=> root.t-allowlan; divider: root.t-allowlan; toggled(v) => { root.settings-changed(); } }
-        if root.t-allowlan : SetRow { x: 0; y: 568px; width: root.card-w; label: Tr.pick(Tr.en, "共享认证用户名", "Shared Auth Username"); sub: Tr.pick(Tr.en, "留空不验证", "Leave blank for no auth"); kind: "edit"; value: root.lan-user-text; ctrl-w: 228px; clicked => { root.edit-requested("lan_user"); } }
-        if root.t-allowlan : SetRow { x: 0; y: 618px; width: root.card-w; label: Tr.pick(Tr.en, "共享认证密码", "Shared Auth Password"); sub: Tr.pick(Tr.en, "留空不验证", "Leave blank for no auth"); kind: "edit"; value: root.lan-pass-text; ctrl-w: 228px; divider: false; clicked => { root.edit-requested("lan_pass"); } }
+        if root.t-allowlan : SetRow { x: 0; y: 568px; width: root.card-w; label: Tr.pick(Tr.en, "共享地址", "Shared Address"); sub: Tr.pick(Tr.en, "HTTP + SOCKS5 混合模式，点击复制（http:// 或 socks5://）", "HTTP + SOCKS5 mixed mode, click to copy (http:// or socks5://)"); kind: "action"; value: root.lan-addr-text != "" ? root.lan-addr-text : Tr.pick(Tr.en, "未检测到局域网 IP", "No LAN IP found"); ctrl-w: 228px; enabled: root.lan-addr-text != ""; clicked => { root.lan-copy-requested(); } }
+        if root.t-allowlan : SetRow { x: 0; y: 618px; width: root.card-w; label: Tr.pick(Tr.en, "共享认证用户名", "Shared Auth Username"); sub: Tr.pick(Tr.en, "留空不验证", "Leave blank for no auth"); kind: "edit"; value: root.lan-user-text; ctrl-w: 228px; clicked => { root.edit-requested("lan_user"); } }
+        if root.t-allowlan : SetRow { x: 0; y: 668px; width: root.card-w; label: Tr.pick(Tr.en, "共享认证密码", "Shared Auth Password"); sub: Tr.pick(Tr.en, "留空不验证", "Leave blank for no auth"); kind: "edit"; value: root.lan-pass-text != "" ? "••••••••" : ""; ctrl-w: 228px; divider: false; clicked => { root.edit-requested("lan_pass"); } }
 
         // 出口
         Text { x: 2px; y: root.card-exit-y - 24px; width: root.card-w - 4px; height: 16px; text: Tr.pick(Tr.en, "出口", "Exit"); color: Theme.faint; font-size: Theme.f-caption; vertical-alignment: center; }
         Rectangle { x: 0; y: root.card-exit-y; width: root.card-w; height: root.exit-h; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
-        SetRow { x: 0; y: root.card-exit-y; width: root.card-w; label: Tr.pick(Tr.en, "Psiphon 出口", "Psiphon Exit"); kind: "toggle"; enabled: root.exit-allowed; sub: root.exit-allowed ? "" : Tr.pick(Tr.en, "GOOL / MASQUE in MASQUE does not use exits", "GOOL / MASQUE in MASQUE 不使用出口"); checked <=> root.t-psiphon; toggled(v) => { if (v) { root.t-openvpn = false; } root.settings-changed(); } }
+        SetRow { x: 0; y: root.card-exit-y; width: root.card-w; label: Tr.pick(Tr.en, "Psiphon 出口", "Psiphon Exit"); kind: "toggle"; enabled: root.exit-allowed; sub: root.exit-allowed ? "" : Tr.pick(Tr.en, "GOOL / MASQUE in MASQUE 不使用出口", "GOOL / MASQUE in MASQUE does not use exits"); checked <=> root.t-psiphon; toggled(v) => { if (v) { root.t-openvpn = false; } root.settings-changed(); } }
         if root.t-psiphon && root.exit-allowed : SetRow {
             x: 0; y: root.card-exit-y + 50px; width: root.card-w;
             label: Tr.pick(Tr.en, "赛风出口地区", "Psiphon Exit Region"); kind: "select";
@@ -289,7 +295,7 @@ export component SettingsPage inherits Rectangle {
                 root.vpn-region-toggled(root.drop-open == "psiphonregion", root.vpn-anchor-x, root.psiphon-anchor-y, "psiphon");
             }
         }
-        SetRow { x: 0; y: root.ovpn-row-y; width: root.card-w; label: Tr.pick(Tr.en, "OpenVPN 出口", "OpenVPN Exit"); kind: "toggle"; enabled: root.exit-allowed; sub: root.exit-allowed ? "" : Tr.pick(Tr.en, "GOOL / MASQUE in MASQUE does not use exits", "GOOL / MASQUE in MASQUE 不使用出口"); checked <=> root.t-openvpn; divider: root.t-openvpn; toggled(v) => { if (v) { root.t-psiphon = false; } root.settings-changed(); } }
+        SetRow { x: 0; y: root.ovpn-row-y; width: root.card-w; label: Tr.pick(Tr.en, "OpenVPN 出口", "OpenVPN Exit"); kind: "toggle"; enabled: root.exit-allowed; sub: root.exit-allowed ? "" : Tr.pick(Tr.en, "GOOL / MASQUE in MASQUE 不使用出口", "GOOL / MASQUE in MASQUE does not use exits"); checked <=> root.t-openvpn; divider: root.t-openvpn; toggled(v) => { if (v) { root.t-psiphon = false; } root.settings-changed(); } }
         if root.t-openvpn && root.exit-allowed : SetRow {
             x: 0; y: root.vpn-row-y; width: root.card-w;
             label: Tr.pick(Tr.en, "OpenVPN 出口地区", "OpenVPN Exit Region"); kind: "select"; value: root.vpn-region-label; ctrl-w: 176px;
@@ -315,8 +321,8 @@ export component SettingsPage inherits Rectangle {
         Rectangle { x: 0; y: root.card-engine-y; width: root.card-w; height: 200px; border-radius: Theme.radius-card; background: Theme.card; border-width: 1px; border-color: Theme.line; }
         SetRow { x: 0; y: root.card-engine-y; width: root.card-w; label: Tr.pick(Tr.en, "端点选择", "Endpoint Selection"); kind: "select"; value: root.rank-label; ctrl-w: 176px; sub: root.rank-hint; open: root.drop-open == "rank"; clicked => { root.drop-open = root.drop-open == "rank" ? "" : "rank"; root.vpn-picker-dismiss(); } }
         SetRow { x: 0; y: root.card-engine-y + 50px; width: root.card-w; label: Tr.pick(Tr.en, "默认节点", "Default Node"); kind: "edit"; value: root.default-node-text; ctrl-w: 228px; clicked => { root.edit-requested("default_node"); } }
-        SetRow { x: 0; y: root.card-engine-y + 100px; width: root.card-w; label: Tr.pick(Tr.en, "内核版本", "Core Version"); kind: "static"; value: Tr.pick(Tr.en, "未探测", "Not probed"); ctrl-w: 176px; }
-        SetRow { x: 0; y: root.card-engine-y + 150px; width: root.card-w; label: Tr.pick(Tr.en, "检查内核更新", "Check Core Updates"); kind: "action"; value: Tr.pick(Tr.en, "检查", "Check"); ctrl-w: 228px; divider: false; }
+        SetRow { x: 0; y: root.card-engine-y + 100px; width: root.card-w; label: Tr.pick(Tr.en, "内核版本", "Core Version"); kind: "static"; value: root.core-version-text; ctrl-w: 176px; }
+        SetRow { x: 0; y: root.card-engine-y + 150px; width: root.card-w; label: Tr.pick(Tr.en, "检查内核更新", "Check Core Updates"); kind: "action"; value: Tr.pick(Tr.en, "检查", "Check"); ctrl-w: 228px; divider: false; clicked => { root.core-check-requested(); } }
     }
 
     // Scrollbar on the outer margin (4px bar, Go paintSetScrollbar).

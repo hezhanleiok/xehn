@@ -131,8 +131,9 @@ pub fn probe_url_via_http_proxy(
 }
 
 /// GET `url` through the mixed-port HTTP proxy and return the response body as
-/// UTF-8 text (used for the post-connect exit-IP lookup). Handles
-/// `Content-Length`, `Transfer-Encoding: chunked` and close-delimited bodies.
+/// UTF-8 text (used for the post-connect exit-IP lookup). Returns as soon as
+/// `Content-Length` bytes or the terminating chunk of `Transfer-Encoding:
+/// chunked` arrive — never blocks until EOF on WebSocket/keep-alive tunnels.
 pub fn fetch_via_http_proxy(
     proxy_port: u16,
     url: &str,
@@ -148,34 +149,84 @@ pub fn fetch_via_http_proxy(
     let mut stream = TcpStream::connect_timeout(&addr, remaining)
         .map_err(|e| format!("connect proxy 127.0.0.1:{proxy_port}: {e}"))?;
     apply_timeouts(&stream, deadline)?;
-    let absolute = format!("http://{host}:{port}{path}");
+    let host_hdr = if port == 80 {
+        host.clone()
+    } else {
+        format!("{host}:{port}")
+    };
+    let absolute = if port == 80 {
+        format!("http://{host}{path}")
+    } else {
+        format!("http://{host}:{port}{path}")
+    };
     let request = format!(
-        "GET {absolute} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: xehn/1\r\nAccept: */*\r\nProxy-Connection: close\r\nConnection: close\r\n\r\n"
+        "GET {absolute} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: xehn/1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     );
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("send: {e}"))?;
     let mut raw: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
+    let mut head_end: Option<usize> = None;
+    let mut content_len: Option<usize> = None;
+    let mut chunked = false;
     loop {
+        if let Some(split) = head_end {
+            let body = &raw[split + 4..];
+            if let Some(cl) = content_len
+                && body.len() >= cl
+            {
+                break;
+            }
+            if chunked && is_chunked_complete(body) {
+                break;
+            }
+        }
+        if raw.len() >= max_bytes + 8192 {
+            break;
+        }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
-                if raw.len() > max_bytes + 8192 {
-                    break;
+                if head_end.is_none()
+                    && let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    head_end = Some(split);
+                    let head = String::from_utf8_lossy(&raw[..split]);
+                    for l in head.lines().skip(1) {
+                        let lower = l.to_ascii_lowercase();
+                        if let Some(v) = lower.strip_prefix("content-length:") {
+                            content_len = v.trim().parse::<usize>().ok();
+                        } else if lower.starts_with("transfer-encoding:")
+                            && lower.contains("chunked")
+                        {
+                            chunked = true;
+                        }
+                    }
                 }
             }
-            Err(e) => return Err(format!("read: {e}")),
+            Err(e) => {
+                // If headers + a complete body already arrived before a read
+                // timeout waiting for EOF, keep the response instead of losing it.
+                if let Some(split) = head_end {
+                    let body = &raw[split + 4..];
+                    let complete = content_len.is_some_and(|cl| body.len() >= cl)
+                        || (chunked && is_chunked_complete(body))
+                        || (!chunked && content_len.is_none() && !body.is_empty());
+                    if complete {
+                        break;
+                    }
+                }
+                return Err(format!("read: {e}"));
+            }
         }
     }
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
+    let split = head_end
+        .or_else(|| raw.windows(4).position(|w| w == b"\r\n\r\n"))
         .ok_or_else(|| "malformed proxy response".to_string())?;
     let head = String::from_utf8_lossy(&raw[..split]).to_string();
-    let mut lines = head.lines();
-    let status_line = lines.next().unwrap_or("");
+    let status_line = head.lines().next().unwrap_or("");
     let code = status_line
         .split_whitespace()
         .nth(1)
@@ -184,20 +235,19 @@ pub fn fetch_via_http_proxy(
     if code != 200 {
         return Err(format!("HTTP {code}"));
     }
-    let mut chunked = false;
-    for l in lines {
-        let lower = l.to_ascii_lowercase();
-        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
-            chunked = true;
-        }
-    }
     let body = &raw[split + 4..];
     let bytes = if chunked {
         decode_chunked(body, max_bytes)
+    } else if let Some(cl) = content_len {
+        body[..body.len().min(cl).min(max_bytes)].to_vec()
     } else {
         body[..body.len().min(max_bytes)].to_vec()
     };
     Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn is_chunked_complete(body: &[u8]) -> bool {
+    body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n")
 }
 
 fn decode_chunked(mut body: &[u8], max_bytes: usize) -> Vec<u8> {
@@ -254,4 +304,41 @@ pub fn probe_control(
 /// Whether an HTTP status counts as healthy (`2xx` or `3xx`).
 pub fn is_ok_status(code: u16) -> bool {
     (200..400).contains(&code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn fetch_via_http_proxy_returns_on_content_length_without_eof() {
+        let lst = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = lst.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = lst.accept().unwrap();
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req);
+            let body = r#"{"status":"success","query":"1.2.3.4"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+            s.flush().unwrap();
+            // Deliberately hold socket open (mimics WebSocket proxy not sending FIN).
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let t0 = Instant::now();
+        let out = fetch_via_http_proxy(
+            port,
+            "http://ip-api.com/json/",
+            Instant::now() + Duration::from_secs(5),
+            8192,
+        )
+        .unwrap();
+        assert!(out.contains("1.2.3.4"), "got {out}");
+        assert!(t0.elapsed() < Duration::from_secs(1), "took {:?}", t0.elapsed());
+        let _ = srv.join();
+    }
 }

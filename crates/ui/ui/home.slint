@@ -513,6 +513,9 @@ export component HomePage inherits Rectangle {
     in property <bool> proto-probed: false;
     in property <string> error-text: "";
     in property <string> notice-text: "";
+    in property <string> lan-banner: "";
+    in property <bool> lan-copied: false;
+    callback lan-copy-clicked();
 
     background: transparent;
 
@@ -626,6 +629,43 @@ export component HomePage inherits Rectangle {
             width: parent.width * 0.95; height: 220px;
             border-radius: 110px;
             background: #BDEFFF.with-alpha(0.32);
+        }
+    }
+
+    // Connected LAN sharing badge inside top edge of hero card (one-click copy, HTTP + SOCKS5 mixed).
+    if root.connected && root.lan-banner != "" : Rectangle {
+        property <length> bw: min(root.gw - 32px, 340px);
+        x: root.cx - self.bw / 2;
+        y: root.hero-y + 10px;
+        width: self.bw;
+        height: 24px;
+        border-radius: 12px;
+        background: lan-ta.has-hover ? Theme.card-hover : Theme.chip;
+        border-width: 1px;
+        border-color: root.lan-copied ? Theme.ok2.with-alpha(0.6) : Theme.line;
+        HorizontalLayout {
+            width: 100%; height: 100%;
+            alignment: center;
+            spacing: 6px;
+            Icon {
+                width: 12px; height: 12px;
+                kind: root.lan-copied ? "check" : "copy";
+                tint: root.lan-copied ? Theme.ok2 : Theme.accent2;
+                sw: 1.9px;
+            }
+            Text {
+                text: root.lan-copied
+                    ? Tr.pick(Tr.en, "已复制局域网共享地址", "Copied LAN proxy address")
+                    : Tr.pick(Tr.en, "局域网共享（HTTP/SOCKS5）：\{root.lan-banner}", "LAN (HTTP/SOCKS5): \{root.lan-banner}");
+                color: root.lan-copied ? Theme.ok2 : Theme.dim;
+                font-size: Theme.f-caption;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+        lan-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.lan-copy-clicked(); }
         }
     }
 
